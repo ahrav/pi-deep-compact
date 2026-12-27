@@ -224,6 +224,9 @@ test("stops stay by each directory of a session, by that of the process, and by 
   for (const at of [legacy, join(work, "work")]) assert.equal(stopsStay(session(at), () => listing(`${base}/current/../work`)), true, at);
   // A header can hold such a path as well.
   for (const line of [join(work, "work"), legacy, join(base, "work")]) assert.equal(stopsStay(session(plain, { header: `${base}/current/../work` }), () => listing(line)), true, line);
+  symlinkSync(plain, join(work, "work", "out"));
+  mkdirSync(join(legacy, "out"));
+  assert.equal(stopsStay(session(plain, { header: `${base}/current/../work/out` }), () => listing(join(work, "work"))), true);
   mkdirSync(`${work}-other`);
   for (const agent of [listing(`${work}-other`), listing(join(work, "none"), "~/none", `# ${work}`), listing("# no directory", ""), dir()]) assert.equal(within(work, () => stopsStay(session(work), () => agent)), false);
 });

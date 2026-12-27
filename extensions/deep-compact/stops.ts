@@ -128,12 +128,12 @@ const pathsOf = (line: string): string[] => {
   return [resolve(path), follow(resolve(path)), follow(path)];
 };
 
-/** A directory and each one above it, by its own words, by the real path of each, and by the way of the kernel through its `..`. */
+/** A directory and each one above it: by its words with `..` taken out, by its words as they are, which the kernel follows, and by the real path of each. */
 const upFrom = (dir: string): string[] => {
   if (!statSync(dir).isDirectory()) throw new Error("the path names no directory");
   const up = (path: string): string[] => [path, ...(dirname(path) === path ? [] : up(dirname(path)))];
-  const own = up(resolve(dir));
-  return [...own, ...up(real(dir)), ...own.flatMap((path) => up(real(path)))];
+  const own = [...up(resolve(dir)), ...up(dir)];
+  return [...own, ...own.flatMap((path) => up(real(path)))];
 };
 
 /**
