@@ -212,6 +212,16 @@ test("stops stay by each directory of a session, by that of the process, and by 
   symlinkSync(plain, out);
   symlinkSync(work, alias);
   for (const at of [out, join(alias, "out")]) assert.equal(stopsStay(session(at), () => listing(work)), true, at);
+  // The same behind a link to a directory below the listed one.
+  const entry = join(dir(), "entry"), base = dir(), legacy = dir();
+  symlinkSync(below, entry);
+  symlinkSync(plain, join(below, "out"));
+  assert.equal(stopsStay(session(join(entry, "out")), () => listing(work)), true);
+  // By its words such a line can name another directory than by the kernel, and both are held.
+  symlinkSync(below, join(base, "current"));
+  symlinkSync(legacy, join(base, "work"));
+  mkdirSync(join(work, "work"));
+  for (const at of [legacy, join(work, "work")]) assert.equal(stopsStay(session(at), () => listing(`${base}/current/../work`)), true, at);
   mkdirSync(`${work}-other`);
   for (const agent of [listing(`${work}-other`), listing(join(work, "none"), "~/none", `# ${work}`), listing("# no directory", ""), dir()]) assert.equal(within(work, () => stopsStay(session(work), () => agent)), false);
 });
@@ -279,6 +289,16 @@ test("the word that stops stay is asked at each send, and a stop from before it 
     const { error, models } = await run([fault, GOOD], { stay: true });
     assert.ok(error instanceof Stopped);
     assert.equal(models, "m");
+    // It throws at the second look alone, which comes once stops stay. The other request of the sender asks a third time.
+    const later = (process.env.PI_CODING_AGENT_DIR = dir());
+    mkdirSync(join(later, "extensions"));
+    writeFileSync(join(later, "extensions/model-fallback.ts"), "let asked = 0; export const stopped = (): boolean => { if (asked++ === 2) throw new Error('no'); return false; };");
+    let held = false;
+    const { stream, requests } = scriptedStream((n) => { if (n === 1) held = true; return n < 2 ? fault : GOOD; });
+    const send = sender({ stream, baseDelayMs: 5, stay: () => held });
+    const both = await Promise.allSettled([send(MODEL, context, {}), new Promise((next) => setTimeout(next, 1)).then(() => send(MODEL, context, {}))]);
+    assert.ok(both.every(({ reason }) => reason instanceof Stopped));
+    assert.equal(requests.length, 2);
   } finally {
     process.env.PI_CODING_AGENT_DIR = before;
   }

@@ -114,21 +114,26 @@ const textAt = (file: string): string | undefined => {
   }
 };
 
-/** The paths of a line of the list: its own words and its real path. A line may name a directory that this host lacks, and the part of it that stands has to read. */
+/** The real path of a directory that this host may lack. The part of it that stands has to read. */
+const follow = (path: string): string => {
+  let stands = path;
+  while (!lstatSync(stands, { throwIfNoEntry: false }) && dirname(stands) !== stands) stands = dirname(stands);
+  return resolve(real(stands), `./${path.slice(stands.length)}`);
+};
+
+/** The directories that a line of the list can mean: its own words, and the real path with `..` behind a link read by the words and by the kernel. */
 const pathsOf = (line: string): string[] => {
   const path = line.replace(/^~(?=\/|$)/, homedir()).replace(/(?<=.)\/+$/, "");
   if (!isAbsolute(path)) throw new Error("the line names no whole path");
-  // The line is walked as it is written: `..` behind a link leaves the directory that the link leads to.
-  let stands = path;
-  while (!lstatSync(stands, { throwIfNoEntry: false }) && dirname(stands) !== stands) stands = dirname(stands);
-  return [resolve(path), resolve(real(stands), `./${path.slice(stands.length)}`)];
+  return [resolve(path), follow(resolve(path)), follow(path)];
 };
 
-/** A directory and each one above it, by its own words and by its real path. */
+/** A directory and each one above it, by its own words and by the real path of each. */
 const upFrom = (dir: string): string[] => {
   if (!statSync(dir).isDirectory()) throw new Error("the path names no directory");
   const up = (path: string): string[] => [path, ...(dirname(path) === path ? [] : up(dirname(path)))];
-  return [...up(resolve(dir)), ...up(real(dir))];
+  const own = up(resolve(dir));
+  return [...own, ...own.flatMap((path) => up(real(path)))];
 };
 
 /**
@@ -148,7 +153,7 @@ export function stopsStay(ctx: Session, agentDir: () => string = getAgentDir): b
     const held = new Set(named.flatMap(pathsOf));
     const header = ctx.sessionManager.getHeader()?.cwd;
     const dirs = [process.cwd(), ctx.cwd, ctx.sessionManager.getCwd(), ...(header ? [header] : [])];
-    return dirs.flatMap(upFrom).some((path) => held.has(path) || held.has(real(path)));
+    return dirs.flatMap(upFrom).some((path) => held.has(path));
   } catch {
     return true;
   }
@@ -232,7 +237,10 @@ export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_0
   const hold = (reads: Reads) => {
     // An end in doubt is a stop only where stops stay, so it is read again. A stop remains one.
     const end = stays() && ends.find(({ answer, text, stop }) => stop || isStop(answer, text, reads));
-    if (end) throw stoppedBy(end.answer);
+    if (end) {
+      end.stop = true;
+      throw stoppedBy(end.answer);
+    }
     bar?.();
   };
   return async (first, context, options) => {
