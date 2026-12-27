@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "n
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { followers, Stopped, sender, stopsStay, TooLong } from "../extensions/deep-compact/stops.ts";
+import { followers, isListed, list, Stopped, sender, stopsStay, TooLong } from "../extensions/deep-compact/stops.ts";
 import { MODEL, scriptedStream } from "./support.mjs";
 
 const GOOD = "## Goal\n- one";
@@ -127,6 +127,17 @@ test("a list that stands and cannot be read holds for every directory", () => {
   mkdirSync(join(agent, "stops-stay-dirs.txt"));
   assert.equal(stopsStay(agent, tmpdir(), {}), true);
   chmodSync(agent, 0o700);
+});
+
+test("the list of stopped sessions", () => {
+  const agent = dir();
+  assert.equal(isListed(agent, "a"), false);
+  list(agent, "a"); list(agent, "b"); list(agent, undefined);
+  assert.deepEqual(["a", "b", "c", "", undefined].map((id) => isListed(agent, id)).slice(0, 3), [true, true, false]);
+  assert.equal(isListed(agent, undefined), false);
+  const broken = dir();
+  mkdirSync(join(broken, "deep-compact-stops.txt"));
+  assert.equal(isListed(broken, "a"), true);
 });
 
 test("the models that follow come from the variable, else from the file, else there are none", () => {

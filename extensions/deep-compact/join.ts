@@ -36,33 +36,63 @@ export function sections(text: string): Map<string, string[]> {
   return found;
 }
 
+type Section = { heading: string; lines: string[] };
+
 /**
- * Joins one group of sections with no model: each line once, the newest lines first in the claim on the room, printed
- * oldest first. It serves where the time limit or a fault ended the request for this group.
+ * Prints sections in at most `limit` characters. A short section leaves its room to the longer ones, and a section that
+ * does not fit loses its oldest lines and says how many.
+ */
+function fit(parts: readonly Section[], limit: number): string {
+  const NOTE = 60;
+  const sizes = parts.map(({ heading, lines }) => lines.reduce((sum, line) => sum + line.length + 1, heading.length + 2));
+  const share = new Array<number>(parts.length).fill(0);
+  let room = limit;
+  // The shortest sections take their room first, so what they leave goes to the rest in equal shares.
+  for (const [at, index] of parts.map((_, i) => i).sort((a, b) => (sizes[a] ?? 0) - (sizes[b] ?? 0)).entries()) {
+    share[index] = Math.min(sizes[index] ?? 0, Math.floor(room / (parts.length - at)));
+    room -= share[index] ?? 0;
+  }
+  return parts
+    .map(({ heading, lines }, index) => {
+      if ((sizes[index] ?? 0) <= (share[index] ?? 0)) return [heading, ...lines].join("\n");
+      let size = heading.length + 2 + NOTE;
+      let first = lines.length;
+      while (first > 0 && size + (lines[first - 1]?.length ?? 0) + 1 <= (share[index] ?? 0)) size += (lines[--first]?.length ?? 0) + 1;
+      return [heading, `[${first} older lines are left out here.]`, ...lines.slice(first)].join("\n");
+    })
+    .join("\n\n");
+}
+
+/**
+ * Joins one group of sections with no model, oldest first. An item that stands in several notes is printed where it stands
+ * last. It serves where the time limit or a fault ended the request for this group.
  */
 export function joinPlainly(notes: readonly string[], headings: readonly string[], limit: number): string {
   const parsed = notes.map(sections);
   const known = new Set(GROUPS.flatMap((group) => group.headings));
-  const room = Math.floor(limit / headings.length);
-  return headings
-    .map((heading, at) => {
-      // Text under a heading of its own, or under none, belongs to the last section of the last group.
-      const rest = heading === "## Critical Context" && at === headings.length - 1;
-      const lines = parsed.flatMap((part) => [...(part.get(heading) ?? []), ...(rest ? [...part].filter(([name]) => !known.has(name)).flatMap(([, extra]) => extra) : [])]);
-      const last = new Map(lines.map((line, index) => [line.trim(), index]));
-      // A sub-heading stays with the lines below it, so it can stand more than once.
-      const once = lines.filter((line, index) => line.startsWith("### ") || last.get(line.trim()) === index);
-      const kept: string[] = [];
-      let size = heading.length + 60;
-      while (once.length > 0 && size + (once.at(-1)?.length ?? 0) + 1 <= room) {
-        const line = once.pop() ?? "";
-        size += line.length + 1;
-        kept.unshift(line);
-      }
-      if (once.length > 0) kept.unshift(`[${once.length} older lines are left out here.]`);
-      return [heading, ...kept].join("\n");
-    })
-    .join("\n\n");
+  const parts = headings.map((heading): Section => {
+    // Text under a heading of its own, or under none, belongs to the last section of all.
+    const rest = heading === "## Critical Context";
+    const lines = parsed.flatMap((part) => [...(part.get(heading) ?? []), ...(rest ? [...part].filter(([name]) => !known.has(name)).flatMap(([name, extra]) => (name && extra.length ? [`#${name}`, ...extra] : extra)) : [])]);
+    const last = new Map(lines.map((line, index) => [line, index]));
+    // Only whole items of a list count as the same. A sub-item or a fence belongs to the lines around it.
+    return { heading, lines: lines.filter((line, index) => !/^(?:[-*]|\d+\.) /.test(line) || last.get(line) === index) };
+  });
+  return fit(parts, limit);
+}
+
+/** One text of at most `limit` characters with each heading once, whatever its headings are. */
+export function tidy(text: string, limit: number): string {
+  const parts = new Map<string, string[]>();
+  for (const part of text.split(/^(?=## \S)/m)) {
+    const heading = /^## \S/.test(part) ? (part.split("\n", 1)[0] ?? "").trim() : "";
+    const body = heading ? part.slice(part.indexOf("\n") + 1 || part.length) : part;
+    if (heading || body.trim()) parts.set(heading, [...(parts.get(heading) ?? []), body.trim()]);
+  }
+  const whole = [...parts].map(([heading, bodies]) => [heading, ...bodies].filter(Boolean).join("\n")).join("\n\n");
+  if (whole.length <= limit) return whole;
+  const lines = [...parts].map(([heading, bodies]) => ({ heading, lines: bodies.join("\n").split("\n").filter((line) => line.trim()) }));
+  return parts.size > 1 ? fit(lines, limit) : clip(whole, limit);
 }
 
 /**
@@ -73,7 +103,7 @@ export function joinPlainly(notes: readonly string[], headings: readonly string[
 export function pick(answer: string, headings: readonly string[]): string | undefined {
   const known = GROUPS.flatMap((group) => group.headings);
   const found = new Map<string, string[]>(headings.map((heading) => [heading, []]));
-  let into: string[] | undefined;
+  let into = found.get(headings[0] ?? "");
   for (const part of answer.split(/^(?=## \S)/m)) {
     const line = part.split("\n", 1)[0]?.trim() ?? "";
     if (!line.startsWith("## ")) continue;

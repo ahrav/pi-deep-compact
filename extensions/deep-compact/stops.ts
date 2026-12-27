@@ -2,7 +2,7 @@
  * What follows a request that brings no summary. A provider's stop on the request's content, an ordinary fault, and
  * every other failure have rules of their own, see `sender`.
  */
-import { closeSync, openSync, readFileSync, readSync, realpathSync } from "node:fs";
+import { appendFileSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { type AssistantMessage, isRetryableAssistantError, type Model } from "@earendil-works/pi-ai";
@@ -61,46 +61,22 @@ export function stopsStay(agentDir: string, cwd: string, env: NodeJS.ProcessEnv 
   return lines.some((line) => at.startsWith(`${real(line.replace(/^~(?=\/|$)/, homedir())).replace(/\/+$/, "")}/`));
 }
 
-/** True where one of the files holds `text`. A file that stands and cannot be read counts as one that does. */
-export function holds(files: Iterable<string>, text: string): boolean {
-  const block = Buffer.alloc(1 << 20);
-  for (const file of files) {
-    let handle: number | undefined;
-    try {
-      handle = openSync(file, "r");
-      let carry = "";
-      for (let size = readSync(handle, block); size > 0; size = readSync(handle, block)) {
-        const seen = carry + block.toString("latin1", 0, size);
-        if (seen.includes(text)) return true;
-        carry = seen.slice(-text.length);
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return true;
-    } finally {
-      if (handle !== undefined) closeSync(handle);
-    }
+/**
+ * The sessions with a stopped summary, by the id of their first entry. A fork keeps that id, so the list covers a session,
+ * its source and each other fork of it. A list that stands and cannot be read covers every session.
+ */
+const listOf = (agentDir: string) => join(agentDir, "deep-compact-stops.txt");
+
+export function isListed(agentDir: string, id: string | undefined): boolean {
+  try {
+    return id !== undefined && readFileSync(listOf(agentDir), "utf8").split("\n").includes(id);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ENOENT";
   }
-  return false;
 }
 
-/** The files that a session was forked from, nearest first. Each names its own source in its first line. */
-export function* sourcesOf(parent: string | undefined): Generator<string> {
-  const seen = new Set<string>();
-  for (let file = parent; file && !seen.has(file); ) {
-    seen.add(file);
-    yield file;
-    try {
-      const handle = openSync(file, "r");
-      try {
-        const head = Buffer.alloc(1 << 16);
-        file = JSON.parse(head.toString("utf8", 0, readSync(handle, head)).split("\n", 1)[0] ?? "").parentSession;
-      } finally {
-        closeSync(handle);
-      }
-    } catch {
-      return;
-    }
-  }
+export function list(agentDir: string, id: string | undefined): void {
+  if (id !== undefined) appendFileSync(listOf(agentDir), `${id}\n`);
 }
 
 /**

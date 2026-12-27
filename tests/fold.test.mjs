@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import fc from "fast-check";
 import { addUsage, fileLists, foldCompaction, NOTES_SHARE, SEGMENT_CHARS, segment, segmentLimit, splitFileLists, TOOL_RESULT_CHARS, widenToolResults } from "../extensions/deep-compact/fold.ts";
-import { GROUPS, joinPlainly, pick } from "../extensions/deep-compact/join.ts";
+import { GROUPS, joinPlainly, pick, tidy } from "../extensions/deep-compact/join.ts";
 import { Stopped, sender } from "../extensions/deep-compact/stops.ts";
 import { assistant, files, MODEL, preparation, result, scriptedStream, serialize, usage, user } from "./support.mjs";
 
@@ -293,6 +293,7 @@ test("a text of one request keeps its last sections past the bound, and joins a 
   const long = HEADINGS.map((heading) => `${heading}\n${"- a line of the notes\n".repeat(900)}- last of ${heading.slice(3)}`).join("\n\n");
   const out = await foldCompaction(preparation([user("a")]), options(scriptedStream([long]).stream, { maxChars: 20_000 }));
   assert.ok(out.summary.length <= 20_000);
+  assert.ok(out.summary.length > 19_000);
   for (const heading of HEADINGS) { assert.equal(out.summary.split(`${heading}\n`).length, 2, heading); assert.ok(out.summary.includes(`- last of ${heading.slice(3)}`), heading); }
   const twice = await foldCompaction(preparation([user("a")]), options(scriptedStream(["## Goal\n- one\n\n## Progress\n- x\n\n## Goal\n- two"]).stream));
   assert.equal(twice.summary.split("## Goal\n").length, 2);
@@ -301,6 +302,7 @@ test("a text of one request keeps its last sections past the bound, and joins a 
 
 test("a join keeps a section of a name of its own, and leaves the sections of the others", () => {
   assert.equal(pick("intro\n## Critical Context\n- a\n## Environment\n- port 8080\n## Goal\n- not mine\n### x\n## Critical Context\n- b", ["## Critical Context"]), "## Critical Context\n- a\n### Environment\n- port 8080\n- b");
+  assert.equal(pick("## Environment\n- port 8080\n\n## Critical Context\n- a", ["## Critical Context"]), "## Critical Context\n### Environment\n- port 8080\n- a");
 });
 
 test("a join that ends on its length is asked for once more, and then made from the notes", async () => {
@@ -317,6 +319,32 @@ test("notes that end on their length twice fail the compaction", async () => {
   const { stream, requests } = scriptedStream(() => ({ stopReason: "length" }));
   await assert.rejects(foldCompaction(preparation([user("a")]), options(sender({ stream }))), /length/);
   assert.equal(requests.length, 2);
+});
+
+test("tidying loses nothing that fits, and gives long sections the room that short ones leave", () => {
+  const rows = (name, n) => Array.from({ length: n }, (_, i) => `- ${name} ${i}\n  - status: open`).join("\n");
+  const body = `## Goal\n- one\n\n## Progress\n${rows("p", 600)}\n\n## Goal\n- two\n\n## Notes\n\`\`\`\ncode\n\`\`\``;
+  const whole = tidy(body, 60_000);
+  assert.equal(whole.split("## Goal").length, 2);
+  assert.equal(whole.match(/status: open/g).length, 600);
+  assert.equal(whole.split("```").length, 3);
+  const cut = tidy(body, 5_000);
+  assert.ok(cut.length <= 5_000 && cut.length > 4_800, String(cut.length));
+  assert.ok(cut.includes("- one\n- two") && cut.includes("- p 599") && cut.includes("code"));
+  assert.match(cut, /older lines are left out here/);
+  const plain = tidy("a line with no heading\n".repeat(900), 5_000);
+  assert.ok(plain.length <= 5_000 && plain.startsWith("a line"));
+  assert.equal(tidy("just text", 100), "just text");
+});
+
+test("a tidied text holds its bound and each heading stands once", () => {
+  const part = fc.record({ heading: fc.constantFrom("", ...HEADINGS, "## Other"), lines: fc.array(fc.string({ maxLength: 60, unit: fc.constantFrom("a", "- ", " ", "é", "x") }), { maxLength: 40 }) });
+  fc.assert(fc.property(fc.array(part, { maxLength: 9 }), fc.integer({ min: 900, max: 4_000 }), (parts, limit) => {
+    const out = tidy(parts.map(({ heading, lines }) => [heading, ...lines].join("\n")).join("\n"), limit);
+    assert.ok(out.length <= limit, `${out.length} > ${limit}`);
+    const headings = out.split("\n").filter((line) => /^## \S/.test(line));
+    assert.equal(new Set(headings).size, headings.length);
+  }));
 });
 
 test("the plain join leaves a sub-heading with its lines", () => {

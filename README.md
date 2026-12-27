@@ -101,7 +101,7 @@ passed on to every request.
 - **An ordinary fault**, such as a rate limit or a cut connection: the request goes out up to three more times, then to the
   next model.
 - **A provider stops the request because of its content:** the same words go out up to three more times, then to the next
-  model. Where stops have to stay, the request is sent once, and no later compaction of the session or of its forks sends one. That holds
+  model. Where stops have to stay, the request is sent once, and no later compaction of the session, its source or its forks sends one. `~/.pi/agent/deep-compact-stops.txt` lists these sessions by the id of their first entry. That holds
   where `PI_STOPS_STAY` is set to anything but an empty value or `0`, and at or below each directory that
   `~/.pi/agent/stops-stay-dirs.txt` names, one a line.
 - **The next models** are the words `provider/model` of `FILTER_RECOVERY_ORDER`, else the model ids in the JSON list

@@ -7,14 +7,12 @@ import { join } from "node:path";
 import { type CompactionEntry, type ExtensionAPI, getAgentDir, type SessionBeforeCompactEvent, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { type Config, DEFAULT_CONFIG, readConfig } from "./config.ts";
 import { type Compaction, type Details, foldCompaction, type Preparation, splitFileLists } from "./fold.ts";
-import { followers, holds, Stopped, sender, sourcesOf, stopsStay } from "./stops.ts";
+import { followers, isListed, list, Stopped, sender, stopsStay } from "./stops.ts";
 
 const STATUS_KEY = "deep-compact";
 /** The entry that a failure leaves in the session. An older bounded writer of summaries left the same one. */
 const ENTRY = "compaction-cap";
 type Failure = { stop: boolean; tokens: number };
-/** The mark of a stop in the bytes that pi writes. */
-const STOP_MARK = `"customType":"${ENTRY}","data":{"stop":true`;
 
 const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter((item) => typeof item === "string") : []);
 
@@ -54,9 +52,9 @@ export default function deepCompact(pi: ExtensionAPI): void {
     const agentDir = getAgentDir();
     const stay = stopsStay(agentDir, ctx.cwd);
     const marks = (entries: readonly SessionEntry[]) => entries.flatMap((entry) => (entry.type === "custom" && entry.customType === ENTRY ? [(entry.data ?? {}) as Partial<Failure>] : []));
-    // A stop holds for the whole file and for its forks, so no move to another branch sends the request again.
-    const inSource = () => holds(sourcesOf(ctx.sessionManager.getHeader()?.parentSession), STOP_MARK);
-    if (stay && (marks(ctx.sessionManager.getEntries()).some((mark) => mark.stop) || inSource())) return failed("the provider stopped a summary of this session, and it is not sent again. Go on in a new session.");
+    // A stop holds for every branch and every fork, so a move to another one does not send the request again.
+    const origin = branchEntries[0]?.id;
+    if (stay && (marks(ctx.sessionManager.getEntries()).some((mark) => mark.stop) || isListed(agentDir, origin))) return failed("the provider stopped a summary of this session, and it is not sent again. Go on in a new session.");
     const since = branchEntries.slice(branchEntries.findLastIndex((entry) => entry.type === "compaction") + 1);
     const next = (marks(since).at(-1)?.tokens ?? 0) * 1.1;
     if (event.reason === "threshold" && tokensBefore < next) return failed(`the last summary failed. The next try comes at ${Math.ceil(next)} tokens of context, or by /compact.`);
@@ -98,6 +96,11 @@ export default function deepCompact(pi: ExtensionAPI): void {
       const stop = error instanceof Stopped;
       // A cancelled compaction leaves no mark, except for a stop that must stay.
       if (!event.signal.aborted || (stop && stay)) {
+        try {
+          if (stop && stay) list(agentDir, origin);
+        } catch {
+          // The entry below holds the stop for this session.
+        }
         try {
           pi.appendEntry(ENTRY, { stop, tokens: tokensBefore } satisfies Failure);
         } catch {

@@ -6,7 +6,7 @@
 import { normalizeContext, type Usage } from "@earendil-works/pi-ai";
 import { compact, convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
 import { JOIN_RULES, NOTES, SYSTEM } from "./instructions.ts";
-import { clip, GROUPS, joinPlainly, joinPrompt, pick, wordsFor } from "./join.ts";
+import { clip, GROUPS, joinPlainly, joinPrompt, pick, tidy, wordsFor } from "./join.ts";
 import { Stopped, type Stream, TooLong } from "./stops.ts";
 
 type CompactArgs = Parameters<typeof compact>;
@@ -192,7 +192,7 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
     hard.throwIfAborted();
     // A timer can fire a millisecond early.
     if (Date.now() >= until - 1) return { text: "", cut: true };
-    const clock = AbortSignal.timeout(Math.max(1, Math.round(until - Date.now())));
+    const clock = AbortSignal.timeout(Math.max(1, Math.ceil(until - Date.now())));
     const signal = AbortSignal.any([hard, clock]);
     const asked = request(signal);
     running.add(asked);
@@ -261,12 +261,7 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
     });
     const lost = notes.map((note) => note.lost).filter(Boolean);
     let body: string;
-    if (alone && lost.length === 0) {
-      body = notes[0]?.text ?? "";
-      const headings = body.split("\n").filter((line) => /^## \S/.test(line)).map((line) => line.trim());
-      // A text past the bound loses the oldest lines of each section, so its last sections stay.
-      if (body.length > room || new Set(headings).size < headings.length) body = GROUPS.map((group) => joinPlainly([body], group.headings, Math.floor((room - 10) * group.share))).join("\n\n");
-    }
+    if (alone && lost.length === 0) body = tidy(notes[0]?.text ?? "", room);
     else {
       const all = [...(earlier ? [{ label: "the checkpoint of the time before", text: earlier }] : []), ...notes];
       const claim = room - lost.reduce((sum, line) => sum + line.length + 4, 0) - 4;
@@ -295,10 +290,7 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
         }),
       );
       body = [...groups, ...lost.map((line) => `- ${line}`)].join("\n\n");
-      if (body.length > room) {
-        const over = GROUPS.map(({ headings, share }, index) => joinPlainly([groups[index] ?? ""], headings, Math.floor(claim * share)));
-        body = [...over, ...lost.map((line) => `- ${line}`)].join("\n\n");
-      }
+      if (body.length > room) body = [tidy(groups.join("\n\n"), claim), ...lost.map((line) => `- ${line}`)].join("\n\n");
     }
     if (!body.trim()) throw new Error("the model returned an empty summary");
     const summary = [clip(body, room), lists].filter(Boolean).join("\n\n");

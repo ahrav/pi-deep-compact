@@ -33,7 +33,7 @@ Tests fail when one of these breaks.
 - Each section stands once.
 - The whole ends inside `timeLimit`. Behind it the summary says which messages have no notes and which file holds them.
 - After one failure or an abort by the user no request starts, no partial answer is taken, and no progress is reported.
-- Where stops stay, a stopped request is sent once, and no later compaction of the session sends one. Doubt counts as a stop.
+- Where stops stay, a stopped request is sent once, and no later compaction of the session, its source or its forks sends one. Doubt counts as a stop.
 - This extension is the one writer. A failure ends the compaction as pi's own failure does and leaves one entry, `compaction-cap`. The next automatic try comes at a tenth more context.
 - A cancelled compaction returns `{ cancel: true }`.
 - An empty answer is a failure.
