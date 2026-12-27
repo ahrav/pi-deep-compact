@@ -5,16 +5,18 @@ messages stay.
 
 | Path | Role |
 |---|---|
-| `extensions/deep-compact/index.ts` | The `session_before_compact` handler: config, model, status, fallback |
-| `extensions/deep-compact/fold.ts` | Segments, requests, parts, merge |
-| `extensions/deep-compact/instructions.ts` | Text appended to pi's summary prompt |
+| `extensions/deep-compact/index.ts` | The `session_before_compact` handler: config, model, status, the mark of a failure |
+| `extensions/deep-compact/fold.ts` | Segments, notes, time limit, the final text |
+| `extensions/deep-compact/join.ts` | The sections, the request that joins notes, the join with no model |
+| `extensions/deep-compact/stops.ts` | A provider's stop, retries, the next models |
+| `extensions/deep-compact/instructions.ts` | Text appended to pi's summary prompt, and the rules of the join |
 | `extensions/deep-compact/config.ts` | `deep-compact.json` |
 | `tests/` | Unit and property tests, and a real pi process with a scripted provider |
 | `evals/` | Retention eval on a user's own sessions |
 
 - Node runs the TypeScript sources with type stripping. Use only erasable syntax.
 - After code changes, run `npm test` and `npm run typecheck`.
-- `instructions.ts` and the limits in `fold.ts` change only through the eval, on sessions that did not shape the change.
+- `instructions.ts`, the prompt and the shares in `join.ts`, and the limits in `fold.ts` and `config.ts` change only through the eval, on sessions that did not shape the change.
 - Eval output holds text of private sessions. Keep it outside this repository.
 - `evals/run.mjs` calls real models.
 - Never stash or discard working changes. Preserve concurrent user edits.
@@ -27,10 +29,13 @@ Tests fail when one of these breaks.
 
 - Each message of the span reaches exactly one request, in order, with up to 20,000 characters of a tool result.
 - A tool result stays in the segment of the message before it.
-- The parts of earlier compactions stay byte for byte until all parts pass `historyLimit`.
-- The session's window bounds the parts. The summarizer's window bounds a request.
-- After one failure or an abort no request starts, no partial answer is taken, and no progress is reported.
-- A failure gives the compaction back to pi. A cancelled compaction returns `{ cancel: true }`.
+- The summary, with its file lists, never passes `maxChars`, whatever the model writes and however many compactions came before.
+- Each section stands once.
+- The whole ends inside `timeLimit`. Behind it the summary says which messages have no notes and which file holds them.
+- After one failure or an abort by the user no request starts, no partial answer is taken, and no progress is reported.
+- Where stops stay, a stopped request is sent once, and no later compaction of the session, its source or its forks sends one. Doubt counts as a stop.
+- This extension is the one writer. A failure ends the compaction as pi's own failure does and leaves one entry, `compaction-cap`. The next automatic try comes at a tenth more context.
+- A cancelled compaction returns `{ cancel: true }`.
 - An empty answer is a failure.
 
 ## Writing

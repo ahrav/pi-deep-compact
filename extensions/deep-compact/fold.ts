@@ -1,9 +1,13 @@
 /**
- * Compacts a long span with pi's own `compact()`, one request for each segment. A segment's summary is written
- * once, from the messages themselves, so later compactions do not wear it down.
+ * Writes one checkpoint of a long span. Notes on each segment are written at the same time, each from the messages
+ * themselves. Then the notes and the earlier checkpoint are joined into one text of at most `maxChars` characters, and
+ * all of it ends inside `timeLimitMs`.
  */
-import type { Usage } from "@earendil-works/pi-ai";
+import { normalizeContext, type Usage } from "@earendil-works/pi-ai";
 import { compact, convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
+import { JOIN_RULES, NOTES, SYSTEM } from "./instructions.ts";
+import { clip, GROUPS, joinPlainly, joinPrompt, pick, tidy, wordsFor } from "./join.ts";
+import { Stopped, type Stream, TooLong } from "./stops.ts";
 
 type CompactArgs = Parameters<typeof compact>;
 export type Preparation = CompactArgs[0];
@@ -18,7 +22,16 @@ export const TOOL_RESULT_CHARS = 20_000;
 /** Serialized characters of one segment: about 85k tokens of agent transcript. */
 export const SEGMENT_CHARS = 200_000;
 const PARALLEL_REQUESTS = 8;
-const RETRY = { enabled: true, maxRetries: 4, baseDelayMs: 2_000 };
+/** The notes on one segment may take this share of the summary's length. */
+export const NOTES_SHARE = 0.4;
+/** The share of the time limit that the notes may use. The join has the rest. */
+const NOTES_TIME = 0.6;
+/** The time inside the limit that a request behind its abort and the plain join may use. */
+const MARGIN_MS = 3_000;
+/** How long a failed compaction waits for its other requests, since one of them can still report a stop. */
+const SETTLE_MS = 1_500;
+/** The share of the summary that pi's file lists may take. */
+const LISTS_SHARE = 0.1;
 
 /** The end of a slice of at most `size` characters from `start` that keeps a surrogate pair whole. */
 function sliceEnd(text: string, start: number, size: number): number {
@@ -116,101 +129,186 @@ export function splitFileLists(summary: string): { body: string; lists: string }
   return { body: summary.slice(0, start), lists: summary.slice(start) };
 }
 
-const PARTS_NOTE = "This summary is in parts, oldest first. Each part covers its own stretch of the work. Where two parts disagree, the later part is current.";
-
-export function joinParts(parts: readonly string[]): string {
-  if (parts.length === 1) return parts[0] ?? "";
-  return [PARTS_NOTE, ...parts.map((part, index) => `# Part ${index + 1} of ${parts.length}\n\n${part}`)].join("\n\n---\n\n");
+/** Pi's file lists in at most `limit` characters. Modified files come first in the claim on the room. */
+export function fileLists({ readFiles, modifiedFiles }: Details, limit: number): string {
+  let room = limit;
+  const list = (tag: string, files: readonly string[]) => {
+    if (files.length === 0) return "";
+    room -= 2 * tag.length + 60;
+    const kept = files.filter((file) => (room -= file.length + 1) >= 0);
+    const left = files.length - kept.length;
+    return `<${tag}>\n${[...kept, ...(left ? [`[${left} more]`] : [])].join("\n")}\n</${tag}>`;
+  };
+  const modified = list("modified-files", modifiedFiles);
+  return [list("read-files", readFiles), modified].filter(Boolean).join("\n\n");
 }
 
-/** Characters that the parts may take before the oldest are merged: about a tenth of the session's window. */
-export function historyLimit(contextWindow: number): number {
-  return Math.floor(contextWindow * 0.4);
-}
-
-/** How many of the oldest parts to merge so that the rest take at most half of `limit`. 0 while all fit. */
-export function partsToMerge(parts: readonly string[], limit: number): number {
-  const total = parts.reduce((sum, part) => sum + part.length, 0);
-  if (total <= limit || parts.length < 2) return 0;
-  let kept = 0;
-  let first = parts.length;
-  while (first > 0 && kept + (parts[first - 1]?.length ?? 0) <= limit / 2) kept += parts[--first]?.length ?? 0;
-  return first < 2 ? 2 : first;
-}
-
-/** What a compaction of this extension stores beside pi's file lists. */
+/** What a compaction of this extension stores: pi's file lists, whole. */
 export interface Details {
   readFiles: string[];
   modifiedFiles: string[];
-  parts: string[];
 }
 
 export interface FoldOptions {
   model: CompactArgs[1];
-  /** Context window of the session that reads the summary, which can be smaller than the summarizer's. */
-  sessionWindow: number;
   effort: CompactArgs[6];
-  instructions: string;
-  stream: NonNullable<CompactArgs[7]>;
+  /** Characters of the whole summary, file lists included. */
+  maxChars: number;
+  timeLimitMs: number;
+  /** Text that a person typed behind /compact. */
+  focus?: string;
+  stream: Stream;
   signal?: AbortSignal;
-  /** Parts of the earlier compactions, oldest first. */
-  earlier?: readonly string[];
+  /** The checkpoint of the last compaction, without its file lists. */
+  earlier?: string;
+  /** The session's file, named where a stretch has no notes. */
+  sessionFile?: string;
   onProgress?: (done: number, count: number) => void;
 }
 
+const time = (message: Message | undefined) => (message?.timestamp ? new Date(message.timestamp).toISOString().slice(0, 16) : "unknown");
+
 /**
- * Summarizes the span of `preparation` and returns pi's compaction result for it. Every segment is summarized
- * from its own messages, at the same time as the others. The answers stand behind the earlier parts, whose text
- * stays as it is until all parts together pass `historyLimit`.
+ * Summarizes the span of `preparation` and returns pi's compaction result for it. A failure of one request ends the
+ * others and rejects. A request that the time limit ends does not: its stretch stands with the notes written by then,
+ * and a join that is not finished is made from the notes with no model.
  */
 export async function foldCompaction(preparation: Preparation, options: FoldOptions): Promise<Compaction & { details: Details }> {
+  const { model, effort, maxChars, focus, earlier = "", onProgress } = options;
+  const end = Date.now() + options.timeLimitMs - MARGIN_MS;
   const messages = widenToolResults([...preparation.messagesToSummarize, ...preparation.turnPrefixMessages]);
-  const segments = segment(messages, segmentLimit(options.model.contextWindow));
+  const segments = segment(messages, segmentLimit(model.contextWindow));
   if (segments.length === 0) throw new Error("there is nothing to summarize");
 
   // One failed request makes the compaction fail, so it also stops the others.
   const failure = new AbortController();
-  const signal = options.signal ? AbortSignal.any([options.signal, failure.signal]) : failure.signal;
+  const hard = options.signal ? AbortSignal.any([options.signal, failure.signal]) : failure.signal;
   let usage: Usage | undefined;
-  const summarize = async (part: Message[], fileOps: FileOps): Promise<Compaction> => {
-    signal.throwIfAborted();
-    const result = await compact(
-      { ...preparation, messagesToSummarize: part, turnPrefixMessages: [], isSplitTurn: false, previousSummary: undefined, fileOps },
-      options.model, undefined, undefined, options.instructions, signal, options.effort, options.stream, undefined, RETRY,
-    );
-    // Pi's compact() returns the partial text of an aborted answer as a summary.
-    signal.throwIfAborted();
-    if (!splitFileLists(result.summary).body.trim()) throw new Error("the model returned an empty summary");
-    usage = addUsage(usage, result.usage);
-    return result;
+  let stop: Stopped | undefined;
+  const running = new Set<Promise<unknown>>();
+
+  /** Text of one request, or what it had by `until`. `cut` tells which. */
+  const ask = async (until: number, request: (signal: AbortSignal) => Promise<{ text: string; usage?: Usage }>) => {
+    hard.throwIfAborted();
+    // A timer can fire a millisecond early.
+    if (Date.now() >= until - 1) return { text: "", cut: true };
+    const clock = AbortSignal.timeout(Math.max(1, Math.ceil(until - Date.now())));
+    const signal = AbortSignal.any([hard, clock]);
+    const asked = request(signal);
+    running.add(asked);
+    try {
+      const answer = await asked;
+      hard.throwIfAborted();
+      usage = addUsage(usage, answer.usage);
+      return { text: answer.text.trim(), cut: signal.aborted };
+    } catch (error) {
+      if (error instanceof Stopped) {
+        stop ??= error;
+        failure.abort();
+      }
+      if (error instanceof Stopped || hard.aborted || !clock.aborted) throw error;
+      return { text: "", cut: true };
+    } finally {
+      running.delete(asked);
+    }
   };
 
-  const results: Compaction[] = [];
-  let next = 0;
-  let done = 0;
-  options.onProgress?.(0, segments.length);
-  const worker = async (): Promise<void> => {
-    for (let index = next++; index < segments.length; index = next++) {
-      const part = segments[index] ?? [];
-      // Pi formats the file lists behind the answer that carries the file operations.
-      results[index] = await summarize(part, index === segments.length - 1 ? preparation.fileOps : noFiles());
-      options.onProgress?.(++done, segments.length);
+  const lines = focus ? `\nThe user also asks: ${focus}` : "";
+  const summarizeAt = (level: CompactArgs[6], part: Message[], until: number, limit: number, previousSummary?: string) =>
+    ask(until, async (signal) => {
+      const instructions = `${NOTES(wordsFor(limit))}${lines}`;
+      const result = await compact(
+        { ...preparation, messagesToSummarize: part, turnPrefixMessages: [], isSplitTurn: false, previousSummary, fileOps: noFiles() },
+        model, undefined, undefined, instructions, signal, level, options.stream, undefined, { enabled: false, maxRetries: 0, baseDelayMs: 0 },
+      );
+      return { text: result.summary, usage: result.usage };
+    });
+  /** An answer that reached the output limit gets one more try at half the length and low effort. */
+  const summarize = async (part: Message[], until: number, limit: number, previousSummary?: string) => {
+    try {
+      return await summarizeAt(effort, part, until, limit, previousSummary);
+    } catch (error) {
+      if (!(error instanceof TooLong)) throw error;
+      return await summarizeAt("low", part, until, Math.floor(limit / 2), previousSummary);
     }
   };
+
   try {
+    const { readFiles, modifiedFiles } = filesOf(preparation.fileOps);
+    const lists = fileLists({ readFiles, modifiedFiles }, maxChars * LISTS_SHARE);
+    const room = maxChars - (lists ? lists.length + 2 : 0);
+    const results: { text: string; cut: boolean }[] = [];
+    // One request does for a short span, with the earlier checkpoint beside it.
+    const alone = segments.length === 1 && earlier.length <= SEGMENT_CHARS;
+    const until = alone ? end : Date.now() + (end - Date.now()) * NOTES_TIME;
+    let next = 0;
+    let done = 0;
+    onProgress?.(0, segments.length);
+    const worker = async (): Promise<void> => {
+      for (let index = next++; index < segments.length; index = next++) {
+        results[index] = await summarize(segments[index] ?? [], until, alone ? room : maxChars * NOTES_SHARE, alone ? earlier || undefined : undefined);
+        onProgress?.(++done, segments.length);
+      }
+    };
     await Promise.all(Array.from({ length: Math.min(PARALLEL_REQUESTS, segments.length) }, worker));
-    const last = results[results.length - 1] as Compaction;
-    const lists = splitFileLists(last.summary).lists.trim();
-    let parts = [...(options.earlier ?? []), ...results.map((result) => splitFileLists(result.summary).body.trim())];
-    const merge = partsToMerge(parts, historyLimit(options.sessionWindow));
-    if (merge > 0) {
-      const merged = await summarize([{ role: "compactionSummary", summary: joinParts(parts.slice(0, merge)), tokensBefore: 0, timestamp: Date.now() }], noFiles());
-      parts = [merged.summary.trim(), ...parts.slice(merge)];
+    if (results.every(({ text }) => !text)) throw new Error("no summary came inside the time limit");
+
+    const notes = results.map(({ text, cut }, index) => {
+      const part = segments[index] ?? [];
+      const span = `messages from ${time(part[0])} to ${time(part.at(-1))} UTC`;
+      const lost = `The time limit ended the notes on the ${span} here. ${options.sessionFile ? `Those messages stand in ${options.sessionFile}.` : ""}`.trim();
+      return { label: `${index + 1} of ${results.length}, ${span}`, text: cut ? `${text}\n\n## Critical Context\n- ${lost}`.trim() : text, lost: cut ? lost : "" };
+    });
+    const lost = notes.map((note) => note.lost).filter(Boolean);
+    let body: string;
+    if (alone && lost.length === 0) body = tidy(notes[0]?.text ?? "", room);
+    else {
+      const all = [...(earlier ? [{ label: "the checkpoint of the time before", text: earlier }] : []), ...notes];
+      const claim = room - lost.reduce((sum, line) => sum + line.length + 4, 0) - 4;
+      const fits = all.reduce((sum, { text }) => sum + text.length + 2, 0) <= claim;
+      const groups = await Promise.all(
+        GROUPS.map(async ({ headings, share }) => {
+          const limit = Math.floor(claim * share);
+          const plain = () => joinPlainly(all.map(({ text }) => text), headings, fits ? Number.POSITIVE_INFINITY : limit);
+          const joined = (level: CompactArgs[6], length: number) =>
+            ask(end, async (signal) => {
+              const prompt = joinPrompt(all, headings, length, headings.includes("## Constraints & Preferences") ? `${JOIN_RULES}${lines}\n` : lines);
+              const context = normalizeContext({ systemPrompt: SYSTEM, messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }] });
+              const reasoning = model.reasoning && level && level !== "off" ? { reasoning: level } : {};
+              const answer = await (await options.stream(model, context, { signal, cacheRetention: "none", ...reasoning })).result();
+              return { text: answer.content.map((block) => (block.type === "text" ? block.text : "")).join(""), usage: answer.usage };
+            });
+          try {
+            const { text, cut } = await joined(effort, limit).catch((error: unknown) => {
+              if (error instanceof TooLong) return joined("low", Math.floor(limit / 2));
+              throw error;
+            });
+            return (cut ? undefined : pick(text, headings)) ?? plain();
+          } catch (error) {
+            if (error instanceof Stopped || hard.aborted) throw error;
+            return plain();
+          }
+        }),
+      );
+      body = [...groups, ...lost.map((line) => `- ${line}`)].join("\n\n");
+      if (body.length > room) body = [tidy(groups.join("\n\n"), claim), ...lost.map((line) => `- ${line}`)].join("\n\n");
     }
-    const { readFiles, modifiedFiles } = last.details as Omit<Details, "parts">;
-    return { ...last, summary: [joinParts(parts), lists].filter(Boolean).join("\n\n"), usage, details: { readFiles, modifiedFiles, parts } };
+    if (!body.trim()) throw new Error("the model returned an empty summary");
+    const summary = [clip(body, room), lists].filter(Boolean).join("\n\n");
+    return { summary, firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore, ...(usage ? { usage } : {}), details: { readFiles, modifiedFiles } };
   } catch (error) {
     failure.abort();
-    throw error;
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([Promise.allSettled([...running]), new Promise((resolve) => { timer = setTimeout(resolve, SETTLE_MS); })]);
+    clearTimeout(timer);
+    // The handlers of the requests above run ahead of this line, so a stop among them is known here.
+    await new Promise((resolve) => setImmediate(resolve));
+    throw stop ?? error;
   }
+}
+
+/** Pi's split of the touched files: a file that was changed counts as modified alone. */
+function filesOf({ read, written, edited }: FileOps): Details {
+  const modified = new Set([...written, ...edited]);
+  return { readFiles: [...read].filter((file) => !modified.has(file)).sort(), modifiedFiles: [...modified].sort() };
 }

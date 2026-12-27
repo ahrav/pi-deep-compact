@@ -9,7 +9,8 @@ import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
 import { buildSessionProjection, convertToLlm, compact, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { foldCompaction } from "../extensions/deep-compact/fold.ts";
-import { INSTRUCTIONS } from "../extensions/deep-compact/instructions.ts";
+import { DEFAULT_CONFIG } from "../extensions/deep-compact/config.ts";
+import { sender } from "../extensions/deep-compact/stops.ts";
 import { CONSTRAINT_RECALL, CATEGORIES, GRADE, GRADE_RECALL, QUESTIONS, VERIFY } from "./prompts.mjs";
 
 // Pi does not export the function that picks the span, so the eval loads it by path.
@@ -17,7 +18,7 @@ const { prepareCompaction } = await import(new URL("../node_modules/@earendil-wo
 
 const { values: args } = parseArgs({ options: {
   sessions: { type: "string" }, out: { type: "string" }, count: { type: "string", default: "12" }, "min-context": { type: "string", default: "600000" }, replicates: { type: "string", default: "2" },
-  writer: { type: "string", default: "amazon-bedrock/global.anthropic.claude-fable-5-2" }, agent: { type: "string", default: "amazon-bedrock/global.anthropic.claude-opus-5-6" }, grader: { type: "string", default: "amazon-bedrock/global.openai.gpt-6.2-astra" },
+  writer: { type: "string", default: "amazon-bedrock/global.anthropic.claude-fable-5-2" }, agent: { type: "string", default: "amazon-bedrock/global.anthropic.claude-opus-5-6" }, "max-chars": { type: "string", default: String(DEFAULT_CONFIG.maxChars) }, grader: { type: "string", default: "amazon-bedrock/global.openai.gpt-6.2-astra" },
 } });
 if (!args.sessions || !args.out) { console.error("usage: node evals/run.mjs --sessions DIR --out DIR"); process.exit(2); }
 const REPO = fileURLToPath(new URL("..", import.meta.url));
@@ -93,7 +94,7 @@ log(sessions.length, "sessions");
 const ARMS = {
   pi: (p) => compact(p, models.agent, undefined, undefined, undefined, undefined, "medium", stream, undefined, { enabled: true, maxRetries: 6, baseDelayMs: 4_000 }),
   "pi-high": (p) => compact(p, models.agent, undefined, undefined, undefined, undefined, "high", stream, undefined, { enabled: true, maxRetries: 6, baseDelayMs: 4_000 }),
-  deep: (p) => foldCompaction(p, { model: models.agent, sessionWindow: models.agent.contextWindow, effort: "high", instructions: INSTRUCTIONS, stream }),
+  deep: (p) => foldCompaction(p, { model: models.agent, effort: DEFAULT_CONFIG.effort, maxChars: Number(args["max-chars"]), timeLimitMs: DEFAULT_CONFIG.timeLimit * 1_000, stream: sender({ stream, stay: true }) }),
 };
 const flat = (text) => text.replace(/\s+/g, " ").trim().toLowerCase();
 const shuffled = (list, seed) => list.map((item, i) => [[...`${seed}${item}${i}`].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7), item]).sort((a, b) => a[0] - b[0]).map(([, item]) => item);
@@ -156,7 +157,6 @@ function interval(differences) {
 if (done.length) {
   console.log(`\n${done.length} sessions, ${done.reduce((n, s) => n + Object.keys(s.grades).length, 0)} questions; categories: ${Object.keys(CATEGORIES).join(", ")}`);
   for (const arm of ["full", ...Object.keys(ARMS), "recent"]) console.log(arm.padEnd(8), "correct", (100 * mean(done.map((s) => share(s, arm, (g) => g === "correct")))).toFixed(1).padStart(5), " wrong", (100 * mean(done.map((s) => share(s, arm, (g) => g === "wrong" || g === "obsolete")))).toFixed(1).padStart(5), " constraints", (100 * mean(done.map((s) => recalled(s, arm)).filter((v) => v !== null))).toFixed(1).padStart(5), " context tokens", Math.round(mean(done.flatMap((s) => Object.keys(s.context).filter((a) => family(a) === arm).map((a) => s.context[a])))));
-  // `pi-high` runs at this package's effort level, so its difference holds the design alone.
   for (const base of ["pi", "pi-high"]) {
     console.log(`deep - ${base}, correct:`, interval(done.map((s) => share(s, "deep", (g) => g === "correct") - share(s, base, (g) => g === "correct"))));
     console.log(`deep - ${base}, constraints:`, interval(done.map((s) => [recalled(s, "deep"), recalled(s, base)]).filter(([a]) => a !== null).map(([a, b]) => a - b)));

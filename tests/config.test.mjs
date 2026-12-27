@@ -7,16 +7,21 @@ import { DEFAULT_CONFIG, parseConfig, readConfig } from "../extensions/deep-comp
 
 test("an absent file and an empty object give the defaults", () => {
   assert.deepEqual(readConfig(join(tmpdir(), "no-such-deep-compact.json")), DEFAULT_CONFIG);
-  assert.deepEqual(parseConfig("{}"), { effort: "high" });
+  assert.deepEqual(parseConfig("{}"), { effort: "medium", maxChars: 60_000, timeLimit: 180 });
 });
 
 test("a model id keeps the slashes after its provider", () => {
   assert.deepEqual(parseConfig('{"model":"amazon-bedrock/x"}').model, { provider: "amazon-bedrock", id: "x" });
-  assert.deepEqual(parseConfig('{"model":"a/b/c","effort":"xhigh"}'), { model: { provider: "a", id: "b/c" }, effort: "xhigh" });
+  assert.deepEqual(parseConfig('{"model":"a/b/c","effort":"xhigh"}'), { ...DEFAULT_CONFIG, model: { provider: "a", id: "b/c" }, effort: "xhigh" });
 });
 
 test("every effort level of pi is accepted", () => {
   for (const effort of ["minimal", "low", "medium", "high", "xhigh", "max"]) assert.equal(parseConfig(JSON.stringify({ effort })).effort, effort);
+});
+
+test("the bound and the time limit are whole numbers with a floor", () => {
+  assert.deepEqual(parseConfig('{"maxChars":4000,"timeLimit":20}'), { ...DEFAULT_CONFIG, maxChars: 4_000, timeLimit: 20 });
+  for (const [text, reason] of [['{"maxChars":3999}', /"maxChars"/], ['{"maxChars":"9000"}', /"maxChars"/], ['{"maxChars":9000.5}', /"maxChars"/], ['{"timeLimit":19}', /"timeLimit"/], ['{"timeLimit":null}', /"timeLimit"/]]) assert.throws(() => parseConfig(text), reason);
 });
 
 test("a file that cannot be read is an error", () => {
