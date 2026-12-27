@@ -137,9 +137,10 @@ export function sender({ stream, next = [], stay = false, baseDelayMs = 2_000 }:
     // Some providers hand a stopped request to another model by themselves. Where stops stay, the request names none: neither
     // here nor behind a virtual model, whose own model pi puts in later.
     const alone = stay ? { ...options, onPayload: async (payload: unknown, model: AnyModel) => {
-      const sent = ((await options?.onPayload?.(payload, model)) ?? payload) as Record<string, unknown>;
+      const sent = (await options?.onPayload?.(payload, model)) ?? payload;
+      if (typeof sent !== "object" || sent === null || !("fallbacks" in sent)) return sent;
       const { fallbacks: _, ...rest } = sent;
-      return "fallbacks" in sent ? rest : sent;
+      return rest;
     } } : options;
     for (const place of [first, ...roomy]) {
       const model = stay && place.compat ? { ...place, compat: { ...place.compat, allowedFallbackModels: [] } } : place;

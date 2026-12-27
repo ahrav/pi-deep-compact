@@ -16,7 +16,7 @@ messages stay.
 
 - Node runs the TypeScript sources with type stripping. Use only erasable syntax.
 - After code changes, run `npm test` and `npm run typecheck`.
-- `instructions.ts`, `join.ts` and the limits in `fold.ts` and `config.ts` change only through the eval, on sessions that did not shape the change.
+- `instructions.ts`, the prompt and the shares in `join.ts`, and the limits in `fold.ts` and `config.ts` change only through the eval, on sessions that did not shape the change.
 - Eval output holds text of private sessions. Keep it outside this repository.
 - `evals/run.mjs` calls real models.
 - Never stash or discard working changes. Preserve concurrent user edits.

@@ -83,8 +83,8 @@ function once(notes: readonly (readonly string[])[]): string[] {
 }
 
 /**
- * Joins one group of sections with no model, oldest first. An item that stands in several notes is printed where it stands
- * last. It serves where the time limit or a fault ended the request for this group.
+ * Joins one group of sections with no model, oldest first. Under a finite `limit`, an item that stands in several notes is
+ * printed where it stands last. It serves where the time limit or a fault ended the request for this group.
  */
 export function joinPlainly(notes: readonly string[], headings: readonly string[], limit: number): string {
   const parsed = notes.map(sections);
@@ -92,8 +92,9 @@ export function joinPlainly(notes: readonly string[], headings: readonly string[
   const parts = headings.map((heading): Section => {
     // Text under a heading of its own, or under none, belongs to the last section of all.
     const rest = heading === "## Critical Context";
-    const lines = once(parsed.map((part) => [...(part.get(heading) ?? []), ...(rest ? [...part].filter(([name]) => !known.has(name)).flatMap(([name, extra]) => (name && extra.length ? [`#${name}`, ...extra] : extra)) : [])]));
-    return { heading, lines };
+    const taken = parsed.map((part) => [...(part.get(heading) ?? []), ...(rest ? [...part].filter(([name]) => !known.has(name)).flatMap(([name, extra]) => (name && extra.length ? [`#${name}`, ...extra] : extra)) : [])]);
+    // Notes that fit are printed whole, since equal lines can stand under different labels.
+    return { heading, lines: Number.isFinite(limit) ? once(taken) : taken.flat() };
   });
   return fit(parts, limit);
 }

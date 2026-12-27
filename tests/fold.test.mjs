@@ -211,7 +211,7 @@ test("behind the time limit the notes written by then count, and the summary say
   assert.match(out.summary, /The time limit ended the notes on the messages from .* here\. Those messages stand in \/s\/x\.jsonl\./);
 });
 
-test("a join that the time limit ends is made from the notes, each line once", async () => {
+test("a join that the time limit ends is made from the notes", async () => {
   const note = (label) => `${NOTE(label)}\n- the same line\n\n## Extra\n- extra ${label}`;
   const { stream } = scriptedStream((i, prompt, signal) => (isJoin(prompt) ? slow("## Goal\n- half a jo")(i, prompt, signal) : note(labelOf(prompt))));
   const start = Date.now();
@@ -221,7 +221,7 @@ test("a join that the time limit ends is made from the notes, each line once", a
   // Lines under headings of their own join the last section, so that one is read by its order alone.
   for (const heading of HEADINGS.slice(0, -1)) assert.ok(out.summary.includes(`${heading}\n- ONE ${heading.slice(3)}\n- TWO ${heading.slice(3)}`), heading);
   assert.ok(out.summary.indexOf("- ONE Critical Context") < out.summary.indexOf("- TWO Critical Context"));
-  assert.equal(out.summary.match(/- the same line/g).length, 1);
+  assert.equal(out.summary.match(/- the same line/g).length, 2);
   assert.ok(out.summary.includes("- extra ONE") && out.summary.includes("- extra TWO"));
 });
 
@@ -327,6 +327,14 @@ test("a join with no model keeps all the notes where they fit", async () => {
   const out = await foldCompaction(preparation([big("ONE"), big("TWO")]), options(stream));
   assert.ok(out.summary.includes("- ONE step 0 is done") && out.summary.includes("- TWO step 399 is done"));
   assert.ok(!out.summary.includes("left out"));
+});
+
+test("equal items under different labels all stay where the notes fit", async () => {
+  const text = "## Progress\n**API**\n- tests pass\n- lint clean\n**UI**\n- tests pass\n- lint clean";
+  const { stream } = scriptedStream((_, prompt) => { if (isJoin(prompt)) throw new Error("no model"); return text; });
+  const out = await foldCompaction(preparation([big("ONE"), big("TWO")]), options(stream));
+  assert.ok(out.summary.includes("**API**\n- tests pass\n- lint clean\n**UI**\n- tests pass\n- lint clean"));
+  assert.equal(out.summary.match(/- tests pass/g).length, 4);
 });
 
 test("an item is the same only with its own lines and under its own sub-heading", () => {
