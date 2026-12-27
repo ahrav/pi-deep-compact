@@ -17,10 +17,10 @@ type Failure = { stop: boolean; tokens: number };
 const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter((item) => typeof item === "string") : []);
 
 /**
- * Reads what the last compaction left: its text, and the file lists, which pi carries forward only from its own
- * compactions. Lists that the details do not hold stay in the text.
+ * Reads what the last compaction left: the parts of its summary, and the file lists, which pi carries forward only from
+ * its own compactions. A summary of another writer is one part, and lists that the details do not hold stay in it.
  */
-export function readEarlier(event: Pick<SessionBeforeCompactEvent, "preparation" | "branchEntries">): { preparation: Preparation; earlier: string } {
+export function readEarlier(event: Pick<SessionBeforeCompactEvent, "preparation" | "branchEntries">): { preparation: Preparation; earlier: string[] } {
   const { preparation } = event;
   const previous = event.branchEntries.findLast((entry): entry is CompactionEntry => entry.type === "compaction");
   const details = (previous?.details ?? {}) as Partial<Record<keyof Details, unknown>>;
@@ -29,7 +29,9 @@ export function readEarlier(event: Pick<SessionBeforeCompactEvent, "preparation"
   const text = preparation.previousSummary ?? "";
   const held = Array.isArray(details.readFiles) || Array.isArray(details.modifiedFiles);
   const { body } = splitFileLists(text);
-  return { preparation: { ...preparation, fileOps }, earlier: (held && body.trim() ? body : text).trim() };
+  const parts = strings(details.parts).filter((part) => part.trim());
+  const whole = (held && body.trim() ? body : text).trim();
+  return { preparation: { ...preparation, fileOps }, earlier: parts.length > 0 ? parts : whole ? [whole] : [] };
 }
 
 /** Pi reads `summary` inside its own try, so this error ends the compaction as pi's own failure with this text. */

@@ -30,6 +30,24 @@ test("where stops stay, a stopped request is sent once and on one model, in each
   }
 });
 
+test("the stop test of model-fallback.ts in the agent directory counts too, and a fault of the output is no stop", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "deep-compact-")), before = process.env.PI_CODING_AGENT_DIR;
+  const rare = { stopReason: "error", errorMessage: "ValidationException: a rare form" }, garbled = { stopReason: "error", errorMessage: "Provider stopped with: malformed_model_output" };
+  process.env.PI_CODING_AGENT_DIR = dir;
+  try {
+    assert.ok(!((await run(() => rare, { stay: true })).error instanceof Stopped));
+    mkdirSync(join(dir, "extensions"));
+    writeFileSync(join(dir, "extensions/model-fallback.ts"), 'export const stopped = ({ errorMessage }: { errorMessage?: string }): boolean => /rare form|provider stopped/i.test(errorMessage ?? "");');
+    const { error, models } = await run(() => rare, { stay: true });
+    assert.ok(error instanceof Stopped);
+    assert.equal(models, "m");
+    assert.ok(!((await run(() => garbled, { stay: true })).error instanceof Stopped));
+  } finally {
+    if (before === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = before;
+  }
+});
+
 test("elsewhere a stopped request goes out four times on a model and then to the next, in the same words", async () => {
   const { text, requests, models } = await run([stop, stop, stop, stop, stop, GOOD]);
   assert.equal(text, GOOD);

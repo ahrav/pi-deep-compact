@@ -6,10 +6,10 @@ messages stay.
 | Path | Role |
 |---|---|
 | `extensions/deep-compact/index.ts` | The `session_before_compact` handler: config, model, status, the mark of a failure |
-| `extensions/deep-compact/fold.ts` | Segments, notes, time limit, the final text |
-| `extensions/deep-compact/join.ts` | The sections, the request that joins notes, the join with no model |
+| `extensions/deep-compact/fold.ts` | Segments, notes, time limit, the parts of the summary |
+| `extensions/deep-compact/join.ts` | The sections, the request that shortens the oldest parts, the same with no model |
 | `extensions/deep-compact/stops.ts` | A provider's stop, retries, the next models |
-| `extensions/deep-compact/instructions.ts` | Text appended to pi's summary prompt, and the rules of the join |
+| `extensions/deep-compact/instructions.ts` | Text appended to pi's summary prompt, and the rules for shortening |
 | `extensions/deep-compact/config.ts` | `deep-compact.json` |
 | `tests/` | Unit and property tests, and a real pi process with a scripted provider |
 | `evals/` | Retention eval on a user's own sessions |
@@ -30,7 +30,7 @@ Tests fail when one of these breaks.
 - Each message of the span reaches exactly one request, in order, with up to 20,000 characters of a tool result.
 - A tool result stays in the segment of the message before it.
 - The summary, with its file lists, never passes `maxChars`, whatever the model writes and however many compactions came before.
-- Each section stands once.
+- The new notes and the newest parts stay byte for byte while the summary fits. The oldest parts are shortened first.
 - The whole ends inside `timeLimit`. Behind it the summary says which messages have no notes and which file holds them.
 - After one failure or an abort by the user no request starts, no partial answer is taken, and no progress is reported.
 - Where stops stay, a stopped request is sent once, and no later compaction of the session, its source or its forks sends one. Doubt counts as a stop.

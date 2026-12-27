@@ -13,7 +13,7 @@ export interface Config {
   timeLimit: number;
 }
 
-export const DEFAULT_CONFIG: Config = { effort: "medium", maxChars: 60_000, timeLimit: 180 };
+export const DEFAULT_CONFIG: Config = { effort: "high", maxChars: 150_000, timeLimit: 240 };
 
 /** Parses the text of deep-compact.json. Throws an error that names the wrong field. */
 export function parseConfig(text: string): Config {

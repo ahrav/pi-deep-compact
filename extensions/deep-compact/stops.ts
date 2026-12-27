@@ -5,8 +5,9 @@
 import { appendFileSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { type AssistantMessage, isRetryableAssistantError, type Model } from "@earendil-works/pi-ai";
-import type { compact } from "@earendil-works/pi-coding-agent";
+import { type compact, getAgentDir } from "@earendil-works/pi-coding-agent";
 
 export type Stream = NonNullable<Parameters<typeof compact>[7]>;
 type AnyModel = Model<any>;
@@ -31,9 +32,16 @@ const GRACE_MS = 1_000;
 
 const textOf = (answer: AssistantMessage) => answer.content.map((part) => (part.type === "text" ? part.text : "")).join("").trim();
 
+/** Refusals of the transport and of a relay, and faults of the model's output. They judge no request. */
+const NO_STOP = /NGHTTP2_REFUSED_STREAM|refused by the harness|provider[ _-]{0,3}stopped with: (?:error|malformed)\w*/gi;
+type Reads = (answer: AssistantMessage) => boolean;
+/** The stop test of `extensions/model-fallback.ts` in the agent directory, which reads more forms than STOP. Without that file STOP stands alone. */
+const wider = (agentDir: string): Promise<Reads | undefined> =>
+  import(pathToFileURL(join(agentDir, "extensions/model-fallback.ts")).href).then((file: { stopped?: Reads }) => file.stopped, () => undefined);
+
 /** A short answer with no heading is a model that declines in words, which counts as a stop. */
-const isStop = (answer: AssistantMessage, text: string) =>
-  STOP.test(`${answer.rawStopReason} ${answer.errorMessage}`) || (answer.stopReason === "stop" && text.length > 0 && text.length < 1_000 && !/^#/m.test(text));
+const isStop = (answer: AssistantMessage, text: string, reads?: Reads) =>
+  STOP.test(`${answer.rawStopReason} ${answer.errorMessage}`) || reads?.({ ...answer, errorMessage: answer.errorMessage?.replace(NO_STOP, "cut") } as AssistantMessage) === true || (answer.stopReason === "stop" && text.length > 0 && text.length < 1_000 && !/^#/m.test(text));
 
 const real = (path: string): string => {
   try {
@@ -134,6 +142,7 @@ export function sender({ stream, next = [], stay = false, baseDelayMs = 2_000 }:
     const size = context.messages.reduce((sum, { content }) => sum + (typeof content === "string" ? content.length : content.reduce((n, part) => n + ("text" in part ? part.text.length : 0), 0)), 0);
     const roomy = next.filter((model) => (model.id !== first.id || model.provider !== first.provider) && (!model.contextWindow || size <= model.contextWindow * 1.2));
     let failure = new Error("no request was sent");
+    const reads = await wider(getAgentDir());
     // Some providers hand a stopped request to another model by themselves. Where stops stay, the request names none: neither
     // here nor behind a virtual model, whose own model pi puts in later.
     const alone = stay ? { ...options, onPayload: async (payload: unknown, model: AnyModel) => {
@@ -152,7 +161,7 @@ export function sender({ stream, next = [], stay = false, baseDelayMs = 2_000 }:
         const answer = await Promise.race([ended, late]);
         const text = textOf(answer);
         // A stop can come beside an abort, and it counts there too.
-        if (isStop(answer, text)) {
+        if (isStop(answer, text, reads)) {
           failure = new Stopped(`the provider stopped the summary (${answer.errorMessage ?? answer.rawStopReason ?? "the model declined"})`);
           if (stay) throw failure;
           if (signal.aborted) return running;

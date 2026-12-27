@@ -82,31 +82,31 @@ test("file lists of the last compaction move from its text to the new lists", ()
   const input = preparation([], { previousSummary: `## Goal\nx${lists}`, fileOps: files(["/c.md"], ["/d.ts"]) });
   const copy = structuredClone(input);
   const out = readEarlier({ preparation: input, branchEntries: [compaction({ readFiles: ["/old.md"] }), compaction({ readFiles: ["/a.md"], modifiedFiles: ["/b.ts"] }, { fromHook: true }), { type: "message" }] });
-  assert.equal(out.earlier, "## Goal\nx");
+  assert.deepEqual(out.earlier, ["## Goal\nx"]);
   assert.deepEqual([...out.preparation.fileOps.read], ["/c.md", "/a.md"]);
   assert.deepEqual([...out.preparation.fileOps.edited], ["/d.ts", "/b.ts"]);
   assert.deepEqual(input, copy);
 });
 
 test("a first compaction has no earlier text", () => {
-  assert.deepEqual(readEarlier({ preparation: preparation([]), branchEntries: [] }).earlier, "");
-  assert.deepEqual(readEarlier({ preparation: preparation([], { previousSummary: " " }), branchEntries: [] }).earlier, "");
-  assert.deepEqual(readEarlier({ preparation: preparation([], { previousSummary: "x" }), branchEntries: [] }).earlier, "x");
+  assert.deepEqual(readEarlier({ preparation: preparation([]), branchEntries: [] }).earlier, []);
+  assert.deepEqual(readEarlier({ preparation: preparation([], { previousSummary: " " }), branchEntries: [] }).earlier, []);
+  assert.deepEqual(readEarlier({ preparation: preparation([], { previousSummary: "x" }), branchEntries: [] }).earlier, ["x"]);
 });
 
 test("a summary whose lists have no details keeps them in its text", () => {
-  assert.deepEqual(readEarlier({ preparation: preparation([], { previousSummary: `x${lists}` }), branchEntries: [compaction(undefined)] }).earlier, `x${lists}`);
+  assert.deepEqual(readEarlier({ preparation: preparation([], { previousSummary: `x${lists}` }), branchEntries: [compaction(undefined)] }).earlier, [`x${lists}`]);
 });
 
 test("details that hold no lists leave them in the text", () => {
-  assert.deepEqual(readEarlier({ preparation: preparation([], { previousSummary: `x${lists}` }), branchEntries: [compaction({ model: "other" })] }).earlier, `x${lists}`);
+  assert.deepEqual(readEarlier({ preparation: preparation([], { previousSummary: `x${lists}` }), branchEntries: [compaction({ model: "other" })] }).earlier, [`x${lists}`]);
 });
 
 test("details of another shape are ignored", () => {
-  for (const details of [{ readFiles: "a" }, { readFiles: [1, null, "ok"] }, { parts: { 0: "x" } }, [], 5]) {
+  for (const details of [{ readFiles: "a" }, { readFiles: [1, null, "ok"] }, { parts: { 0: "x" } }, { parts: ["", 4] }, [], 5]) {
     const out = readEarlier({ preparation: preparation([], { previousSummary: "text" }), branchEntries: [compaction(details)] });
     assert.ok([...out.preparation.fileOps.read].every((f) => f === "ok"));
-    assert.equal(out.earlier, "text");
+    assert.deepEqual(out.earlier, ["text"]);
   }
 });
 
@@ -161,19 +161,19 @@ test("elsewhere a stopped summary goes to the next model of the host's order", a
   assert.deepEqual(s.entries, []);
 });
 
-test("the settings bound the summary, and the next one is written from it", async () => {
+test("the settings bound the summary, and the next one keeps it as its first part", async () => {
   writeFileSync(join(agentDir, "deep-compact.json"), '{"maxChars":5000}');
   const first = setup([`## Goal\n${"- a line\n".repeat(5_000)}`]);
   const one = (await first.run()).compaction;
   assert.ok(one.summary.length <= 5_000);
   const second = setup([SUMMARY]);
-  await second.run({ preparation: preparation([user("b")], { previousSummary: one.summary }), branchEntries: [compaction(one.details, { fromHook: true, summary: one.summary })] });
-  assert.ok(second.requests[0].prompt.includes(one.summary.slice(0, 4_000)));
+  const two = (await second.run({ preparation: preparation([user("b")], { previousSummary: one.summary }), branchEntries: [compaction(one.details, { fromHook: true, summary: one.summary })] })).compaction;
+  assert.ok(two.summary.length <= 5_000 && two.details.parts.length === 2 && two.summary.includes(SUMMARY));
 });
 
-test("a summary in parts of the release before is read whole", () => {
+test("the parts of the last summary are read one by one", () => {
   const out = readEarlier({ preparation: preparation([], { previousSummary: `one\n\n---\n\ntwo${lists}` }), branchEntries: [compaction({ parts: ["one", "two"], readFiles: [], modifiedFiles: [] })] });
-  assert.equal(out.earlier, "one\n\n---\n\ntwo");
+  assert.deepEqual(out.earlier, ["one", "two"]);
 });
 
 test("a stop beside a cancel is kept where stops stay", async () => {

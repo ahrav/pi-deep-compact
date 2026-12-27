@@ -64,11 +64,10 @@ test("pi stores the extension's summary, and the end of a long tool result reach
   assert.deepEqual(notes, []);
   assert.equal(compactions.length, 1);
   assert.equal(compactions[0].fromHook, true);
-  assert.deepEqual(Object.keys(compactions[0].details).sort(), ["modifiedFiles", "readFiles"]);
-  for (const heading of ["Goal", "Constraints & Preferences", "Progress", "Next Steps", "Key Decisions", "Critical Context"]) assert.equal(compactions[0].summary.split(`## ${heading}\n`).length, 2, heading);
-  const notesOf = requests.filter((r) => !r.prompt.startsWith("<notes "));
-  assert.ok(notesOf.length > 1 && requests.length === notesOf.length + 5);
-  assert.ok(notesOf.every((r) => r.reasoning === "medium" && r.prompt.includes("Keep the rules of the work complete.")));
+  assert.deepEqual(Object.keys(compactions[0].details).sort(), ["modifiedFiles", "parts", "readFiles"]);
+  assert.ok(compactions[0].details.parts.every((part) => part && compactions[0].summary.includes(part)));
+  assert.ok(requests.length > 1 && requests.length === compactions[0].details.parts.length);
+  assert.ok(requests.every((r) => r.reasoning === "high" && r.prompt.includes("Keep the rules of the work complete.")));
   assert.ok(requests.some((r) => r.prompt.includes("BEGIN0") && r.prompt.includes("END0")));
 });
 
@@ -81,7 +80,7 @@ test("a request that the model declines ends the compaction as failed, and pi wr
   assert.deepEqual(entries.filter((e) => e.type === "custom").map((e) => [e.customType, e.data.stop]), [["compaction-cap", true]]);
 });
 
-test("a second compaction keeps the file lists of the first and writes its text anew", async () => {
+test("a second compaction keeps the file lists and the text of the first", async () => {
   const first = turns(3);
   const compaction = { type: "compaction", summary: "OLD SUMMARY\n\n<read-files>\n/first.md\n</read-files>", firstKeptEntryId: "e0000008", tokensBefore: 9, details: { readFiles: ["/first.md"], modifiedFiles: ["/first.ts"] }, fromHook: true };
   const { requests, compactions, responses } = await compactWithPi([...first, compaction, ...turns(12)]);
@@ -89,7 +88,7 @@ test("a second compaction keeps the file lists of the first and writes its text 
   const last = compactions.at(-1);
   assert.equal(compactions.length, 2);
   assert.ok(last.details.readFiles.includes("/first.md") && last.details.modifiedFiles.includes("/first.ts"));
-  assert.ok(requests.some((r) => r.prompt.includes("OLD SUMMARY")));
+  assert.ok(requests.every((r) => !r.prompt.includes("OLD SUMMARY")));
+  assert.equal(last.details.parts[0], "OLD SUMMARY");
   assert.equal(last.summary.match(/<read-files>/g).length, 1);
-  assert.equal(last.summary.split("## Goal").length, 2);
 });
