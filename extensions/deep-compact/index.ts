@@ -32,7 +32,9 @@ export function readEarlier(event: Pick<SessionBeforeCompactEvent, "preparation"
   const whole = (held && body.trim() ? body : text).trim();
   // Another writer can store something else under this name, so the parts count only where they make up the text.
   const parts = strings(details.parts).filter((part) => part.trim());
-  const known = parts.length > 0 && joinParts(parts).trim() === body.trim();
+  const joined = joinParts(parts).trim();
+  // A path that holds `<` keeps splitFileLists from the lists behind the parts.
+  const known = parts.length > 0 && (joined === body.trim() || (text.startsWith(joined) && /^\s*<(?:read|modified)-files>\n/.test(text.slice(joined.length))));
   return { preparation: { ...preparation, fileOps }, earlier: known ? parts : whole ? [whole] : [] };
 }
 

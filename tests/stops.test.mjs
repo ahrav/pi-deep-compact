@@ -44,7 +44,7 @@ test("the stop test of model-fallback.ts in the agent directory counts too, and 
     assert.ok(error instanceof Stopped);
     assert.equal(models, "m");
     assert.ok(!((await run(() => garbled, { stay: true })).error instanceof Stopped));
-    for (const reason of ["malformed_model_output", "network_error", "schema_enforcement_failed"]) assert.ok(!((await run(() => ({ ...garbled, errorMessage: `Provider stopped with: ${reason}`, rawStopReason: reason }), { stay: true })).error instanceof Stopped), reason);
+    for (const reason of ["malformed_model_output", "network_error", "schema_enforcement_failed"]) for (const behind of ["", ". Internal server error, please retry"]) assert.ok(!((await run(() => ({ ...garbled, errorMessage: `Provider stopped with: ${reason}${behind}`, rawStopReason: reason }), { stay: true })).error instanceof Stopped), reason + behind);
     assert.ok((await run(() => ({ ...garbled, errorMessage: "Provider stopped with: a_new_reason" }), { stay: true })).error instanceof Stopped);
   } finally {
     if (before === undefined) delete process.env.PI_CODING_AGENT_DIR;

@@ -77,7 +77,8 @@ function isStop(answer: AssistantMessage, text: string, reads: Reads): boolean {
   let unknown = /without a provider reason/i.test(answer.errorMessage ?? "");
   const rawStopReason = answer.rawStopReason?.split(".").filter((part) => !FAULT.test(part)).join(".");
   const errorMessage = answer.errorMessage?.replace(TRANSPORT, "cut").replace(REASON, (_, reason: string) => {
-    if (FAULT.test(reason)) return "cut";
+    // The period of a sentence can follow the reason.
+    if (FAULT.test(reason.replace(/\.+$/, ""))) return "cut";
     unknown = true;
     return `stop_reason: ${reason}`;
   });

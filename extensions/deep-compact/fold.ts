@@ -174,7 +174,8 @@ const OLDER = /the messages of (\d+) earlier stretches/;
 
 /** The lines of `from` that name a stretch with no notes, in at most half of `limit`. The newest stay, and one line counts the others. */
 function omissions(from: string, limit: number): string {
-  const lines = [...new Set(from.split("\n").filter((line) => line.startsWith(LOST)))];
+  // Two parts can hold the same count of older stretches, and both counts stand.
+  const lines = from.split("\n").filter((line) => line.startsWith(LOST)).filter((line, index, all) => OLDER.test(line) || all.indexOf(line) === index);
   let first = lines.length;
   for (let size = 0; first > 0 && lines.length - first < MOST_LOST; first--) if ((size += (lines[first - 1]?.length ?? 0) + 1) > limit / 2) break;
   const older = lines.slice(0, first).reduce((sum, line) => sum + Number(OLDER.exec(line)?.[1] ?? 1), 0);

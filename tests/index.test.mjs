@@ -189,6 +189,8 @@ test("the settings bound the summary, and the next one keeps it as its first par
 test("the parts of the last summary are read one by one", () => {
   const out = readEarlier({ preparation: preparation([], { previousSummary: `${joinParts(["one", "two"])}${lists}` }), branchEntries: [compaction({ parts: ["one", "two"], readFiles: [], modifiedFiles: [] })] });
   assert.deepEqual(out.earlier, ["one", "two"]);
+  const odd = `${joinParts(["one", "two"])}\n\n<read-files>\nsrc/a<b.ts\n</read-files>`;
+  assert.deepEqual(readEarlier({ preparation: preparation([], { previousSummary: odd }), branchEntries: [compaction({ parts: ["one", "two"], readFiles: ["src/a<b.ts"], modifiedFiles: [] })] }).earlier, ["one", "two"]);
   // Parts of another writer, which its text does not hold, leave the text whole.
   for (const parts of [["intro", "body"], ["one", "two"], ["one", null], ["one", ""], []]) assert.deepEqual(readEarlier({ preparation: preparation([], { previousSummary: "one\n\ntwo" }), branchEntries: [compaction({ parts })] }).earlier, ["one\n\ntwo"]);
 });
