@@ -1,23 +1,23 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, test } from "node:test";
+import { files, MODEL, preparation, scriptedStream, user } from "./support.mjs";
 import deepCompact, { readEarlier } from "../extensions/deep-compact/index.ts";
 import { joinParts } from "../extensions/deep-compact/fold.ts";
-import { files, MODEL, preparation, scriptedStream, user } from "./support.mjs";
 
 const SUMMARY = "## Goal\n- one";
 
 let agentDir;
-beforeEach(() => { agentDir = mkdtempSync(join(tmpdir(), "deep-compact-")); process.env.PI_CODING_AGENT_DIR = agentDir; delete process.env.PI_STOPS_STAY; delete process.env.FILTER_RECOVERY_ORDER; });
+beforeEach(() => { agentDir = mkdtempSync(join(tmpdir(), "deep-compact-")); process.env.PI_CODING_AGENT_DIR = agentDir; process.env.HOME = agentDir; delete process.env.PI_STOPS_STAY; delete process.env.FILTER_RECOVERY_ORDER; });
 
 function setup(answers, { model = MODEL, models = {}, cwd = agentDir } = {}) {
   const handlers = {}, asks = {}, entries = [];
   deepCompact({ on: (name, handler) => { handlers[name] = handler; }, events: { on: (name, handler) => { asks[name] = handler; } }, appendEntry: (type, data) => entries.push({ type: "custom", customType: type, data }) });
   const { stream, requests } = scriptedStream(answers);
   const notes = [], status = [];
-  const ctx = { model, cwd, sessionManager: { getSessionFile: () => "/s/session.jsonl", getEntries: () => entries }, ui: { notify: (text, type) => notes.push([type, text]), setStatus: (key, text) => status.push(text) }, modelRegistry: { find: (provider, id) => models[`${provider}/${id}`], getAvailable: () => Object.values(models), streamSimple: stream } };
+  const ctx = { model, cwd, sessionManager: { getSessionFile: () => "/s/session.jsonl", getEntries: () => entries, getCwd: () => cwd, getHeader: () => ({ cwd }) }, ui: { notify: (text, type) => notes.push([type, text]), setStatus: (key, text) => status.push(text) }, modelRegistry: { find: (provider, id) => models[`${provider}/${id}`], getAvailable: () => Object.values(models), streamSimple: stream } };
   return { handlers, asks, entries, ctx, requests, notes, status, run: (event = {}) => handlers.session_before_compact({ preparation: preparation([user("a")]), branchEntries: [], signal: new AbortController().signal, reason: "manual", willRetry: false, ...event }, ctx) };
 }
 
@@ -193,6 +193,62 @@ test("the parts of the last summary are read one by one", () => {
   assert.deepEqual(readEarlier({ preparation: preparation([], { previousSummary: odd }), branchEntries: [compaction({ parts: ["one", "two"], readFiles: ["src/a<b.ts"], modifiedFiles: [] })] }).earlier, ["one", "two"]);
   // Parts of another writer, which its text does not hold, leave the text whole.
   for (const parts of [["intro", "body"], ["one", "two"], ["one", null], ["one", ""], []]) assert.deepEqual(readEarlier({ preparation: preparation([], { previousSummary: "one\n\ntwo" }), branchEntries: [compaction({ parts })] }).earlier, ["one\n\ntwo"]);
+});
+
+test("the word that stops stay is asked at each send, and it holds to the end of the compaction", async () => {
+  const list = join(agentDir, "stops-stay-dirs.txt");
+  const s = setup((n) => { if (n === 0) writeFileSync(list, agentDir); return n === 0 ? { stopReason: "error", errorMessage: "terminated" } : stopped; });
+  assert.match(fails(await s.run(at(1_000))), /provider stopped/);
+  assert.equal(s.requests.length, 2);
+  const taken = setup((n) => { writeFileSync(list, n === 0 ? "" : agentDir); return n === 0 ? stopped : SUMMARY; });
+  writeFileSync(list, agentDir);
+  assert.match(fails(await taken.run(at(1_000))), /provider stopped/);
+  assert.equal(taken.requests.length, 1);
+});
+
+test("a mark counts from the moment that stops stay, also inside a compaction", async () => {
+  const list = join(agentDir, "stops-stay-dirs.txt"), fault = { stopReason: "error", errorMessage: "terminated" };
+  // The session has a mark from before. A compaction starts, and the word comes behind its first send.
+  const s = setup(() => { writeFileSync(list, agentDir); return fault; });
+  s.entries.push({ type: "custom", customType: "compaction-cap", data: { stop: true, tokens: 1 } });
+  assert.match(fails(await s.run(at(1_000))), /not sent again/);
+  assert.equal(s.requests.length, 1);
+  // A fork of the session writes its mark while this one waits.
+  const fork = setup(() => { writeFileSync(join(agentDir, "deep-compact-stops.txt"), "first\n"); return fault; });
+  assert.match(fails(await fork.run({ ...at(1_000), branchEntries: [{ type: "model_change", id: "first", parentId: null }] })), /not sent again/);
+  assert.equal(fork.requests.length, 1);
+});
+
+test("a list of stopped sessions that does not read for a while bars the send and leaves no mark", async () => {
+  process.env.PI_STOPS_STAY = "1";
+  const ledger = join(agentDir, "deep-compact-stops.txt"), branchEntries = [{ type: "model_change", id: "first", parentId: null }];
+  const s = setup((n) => { if (n > 0) return SUMMARY; mkdirSync(ledger); return { stopReason: "error", errorMessage: "terminated" }; });
+  assert.match(fails(await s.run({ ...at(1_000), branchEntries })), /not sent again/);
+  assert.equal(s.requests.length, 1);
+  assert.deepEqual(s.entries, []);
+  rmSync(ledger, { recursive: true });
+  assert.equal((await s.run({ ...at(1_000), branchEntries })).compaction.summary, SUMMARY);
+  symlinkSync(join(agentDir, "none"), ledger);
+  assert.match(fails(await s.run({ ...at(1_000), branchEntries })), /not sent again/);
+});
+
+test("a cancel in the wait behind a stop leaves the mark once stops stay", async () => {
+  const controller = new AbortController();
+  const s = setup((n) => { if (n === 0) return stopped; setTimeout(() => { writeFileSync(join(agentDir, "stops-stay-dirs.txt"), agentDir); controller.abort(); }, 50); return { stopReason: "error", errorMessage: "terminated" }; });
+  assert.deepEqual(await s.run({ ...at(1_000), signal: controller.signal }), { cancel: true });
+  assert.equal(s.requests.length, 2);
+  assert.deepEqual(s.entries.map((e) => e.data), [{ stop: true, tokens: 1_000 }]);
+});
+
+test("a reload during a compaction turns no retry off", async () => {
+  let gone = false;
+  const s = setup((n) => { gone = true; return n === 0 ? stopped : SUMMARY; });
+  writeFileSync(join(agentDir, "stops-stay-dirs.txt"), "/none");
+  const { cwd, sessionManager } = s.ctx;
+  const stale = (value) => ({ get() { if (gone) throw new Error("the context is stale"); return value; } });
+  Object.defineProperties(s.ctx, { cwd: stale(cwd), sessionManager: stale({ ...sessionManager }) });
+  await s.run(at(1_000));
+  assert.equal(s.requests.length, 2);
 });
 
 test("a stop beside a cancel is kept where stops stay", async () => {

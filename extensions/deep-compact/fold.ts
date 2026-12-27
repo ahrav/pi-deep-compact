@@ -8,7 +8,7 @@ import { normalizeContext, type Usage } from "@earendil-works/pi-ai";
 import { compact, convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
 import { JOIN_RULES, NOTES, SYSTEM } from "./instructions.ts";
 import { clip, GROUPS, joinPlainly, pick, shares, shortenPrompt, tidy, wordsFor } from "./join.ts";
-import { Stopped, type Stream, TooLong } from "./stops.ts";
+import { Barred, Stopped, type Stream, TooLong } from "./stops.ts";
 
 type CompactArgs = Parameters<typeof compact>;
 export type Preparation = CompactArgs[0];
@@ -246,7 +246,8 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
       return { text: answer.text.trim(), cut: signal.aborted };
     } catch (error) {
       if (error instanceof Stopped) {
-        stop ??= error;
+        // A stop of this compaction goes ahead of a bar, since it has to leave its mark.
+        if (!stop || stop instanceof Barred) stop = error;
         failure.abort();
       }
       if (error instanceof Stopped || hard.aborted || !clock.aborted) throw error;

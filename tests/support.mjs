@@ -1,6 +1,9 @@
 // Shared builders for messages and a scripted model that records each request it gets.
 import { serializeConversation, convertToLlm } from "@earendil-works/pi-coding-agent";
 
+// The extension reads this setting when it loads, so a test file imports this module ahead of it.
+delete process.env.PI_STOPS_STAY;
+
 export const usage = (n = 1) => ({ input: n, output: n, cacheRead: 0, cacheWrite: 0, totalTokens: 2 * n, cost: { input: n, output: n, cacheRead: 0, cacheWrite: 0, total: 2 * n } });
 export const user = (text) => ({ role: "user", content: text, timestamp: 1 });
 export const assistant = (text, calls = []) => ({
