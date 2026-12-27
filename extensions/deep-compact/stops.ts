@@ -2,7 +2,7 @@
  * What follows a request that brings no summary. A provider's stop on the request's content, an ordinary fault, and
  * every other failure have rules of their own, see `sender`.
  */
-import { appendFileSync, existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -100,7 +100,7 @@ const pathsOf = (line: string): string[] => {
   const path = line.replace(/^~(?=\/|$)/, homedir());
   if (!isAbsolute(path)) throw new Error("the line names no whole path");
   let stands = resolve(path);
-  while (!lstatSync(stands, { throwIfNoEntry: false })) stands = dirname(stands);
+  while (!lstatSync(stands, { throwIfNoEntry: false }) && dirname(stands) !== stands) stands = dirname(stands);
   return [resolve(path), join(realpathSync(stands), relative(stands, resolve(path)))];
 };
 
@@ -116,7 +116,10 @@ export function stopsStay(ctx: Session, agentDir: string): boolean {
   try {
     if (saidAtLoad || says(process.env.PI_STOPS_STAY)) return true;
     const lists = [agentDir, join(homedir(), ".pi", "agent")].map((dir) => join(dir, "stops-stay-dirs.txt"));
-    const lines = lists.filter((file) => lstatSync(file, { throwIfNoEntry: false })).flatMap((file) => readFileSync(file, "utf8").split("\n"));
+    const standing = lists.filter((file) => lstatSync(file, { throwIfNoEntry: false }));
+    // A read of a pipe would wait for its writer.
+    if (!standing.every((file) => statSync(file).isFile())) return true;
+    const lines = standing.flatMap((file) => readFileSync(file, "utf8").split("\n"));
     const named = lines.map((line) => line.trim()).filter((line) => line && !line.startsWith("#"));
     if (!named.length) return false;
     const above = named.flatMap(pathsOf).map((path) => `${path.replace(/\/+$/, "")}/`);
@@ -198,44 +201,52 @@ export interface SenderOptions {
 export function sender({ stream, next = [], stay = false, baseDelayMs = 2_000 }: SenderOptions): Stream {
   let test: Promise<Reads> | undefined;
   const stays = () => (typeof stay === "function" ? stay() : stay);
+  const stoppedBy = (answer: AssistantMessage) => new Stopped(`the provider stopped the summary (${answer.errorMessage ?? answer.rawStopReason ?? "the model declined"})`);
+  /** Each request that brought no summary. The word that stops stay can come later, in a wait or beside an abort, and a stop from before it counts then. */
+  const ends: [AssistantMessage, string][] = [];
+  const hold = (reads: Reads) => {
+    const stop = stays() && ends.find(([answer, text]) => isStop(answer, text, reads));
+    if (stop) throw stoppedBy(stop[0]);
+  };
   return async (first, context, options) => {
     const signal = options?.signal ?? new AbortController().signal;
     const size = context.messages.reduce((sum, { content }) => sum + (typeof content === "string" ? content.length : content.reduce((n, part) => n + ("text" in part ? part.text.length : 0), 0)), 0);
     const roomy = next.filter((model) => (model.id !== first.id || model.provider !== first.provider) && (!model.contextWindow || size <= model.contextWindow * 1.2));
     let failure = new Error("no request was sent");
-    let stopped: Stopped | undefined;
     test ??= wider(getAgentDir(), stays);
     const gone = new Promise<never>((_, reject) => (signal.aborted ? reject(signal.reason) : signal.addEventListener("abort", () => reject(signal.reason), { once: true })));
     const reads = await Promise.race([test, gone]);
     // Some providers hand a stopped request to another model by themselves. Where stops stay, the request names none: neither
     // here nor behind a virtual model, whose own model pi puts in later.
-    const alone = { ...options, onPayload: async (payload: unknown, model: AnyModel) => {
+    const guarded = { ...options, onPayload: async (payload: unknown, model: AnyModel) => {
       const sent = (await options?.onPayload?.(payload, model)) ?? payload;
-      if (typeof sent !== "object" || sent === null || !("fallbacks" in sent)) return sent;
+      if (typeof sent !== "object" || sent === null || !("fallbacks" in sent) || !stays()) return sent;
       const { fallbacks: _, ...rest } = sent;
       return rest;
     } };
     for (const place of [first, ...roomy]) {
       for (let sent = 1; sent <= SENDS; sent++) {
+        hold(reads);
         signal.throwIfAborted();
-        const once = stays();
-        // The word that stops stay can come in the wait behind a fault, and the request may have met a stop ahead of it.
-        if (once && stopped) throw stopped;
-        const model = once && place.compat ? { ...place, compat: { ...place.compat, allowedFallbackModels: [] } } : place;
-        const running = stream(model, context, once ? alone : options);
+        const model = stays() && place.compat ? { ...place, compat: { ...place.compat, allowedFallbackModels: [] } } : place;
+        const running = stream(model, context, guarded);
         const ended = Promise.resolve(running).then((answer) => answer.result());
         const late = new Promise<never>((_, reject) => signal.addEventListener("abort", () => setTimeout(() => reject(new Error("the request did not end")), GRACE_MS).unref(), { once: true }));
-        const answer = await Promise.race([ended, late]);
+        const answer = await Promise.race([ended, late]).catch((error) => {
+          hold(reads);
+          throw error;
+        });
         const text = textOf(answer);
+        const stop = isStop(answer, text, reads);
+        if (!stop && !signal.aborted && answer.stopReason === "stop" && text) return running;
         // A stop can come beside an abort, and it counts there too.
-        if (isStop(answer, text, reads)) {
-          failure = stopped = new Stopped(`the provider stopped the summary (${answer.errorMessage ?? answer.rawStopReason ?? "the model declined"})`);
-          if (stays()) throw failure;
-          if (signal.aborted) return running;
+        ends.push([answer, text]);
+        hold(reads);
+        if (signal.aborted) return running;
+        if (stop) {
+          failure = stoppedBy(answer);
           continue;
         }
-        if (signal.aborted) return running;
-        if (answer.stopReason === "stop" && text) return running;
         if (answer.stopReason === "length") throw new TooLong("the answer ended on length");
         failure = new Error(answer.errorMessage ?? (answer.stopReason === "stop" ? "the model returned an empty summary" : `the answer ended on ${answer.stopReason}`));
         if (!isRetryableAssistantError(answer)) break;

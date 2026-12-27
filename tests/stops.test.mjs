@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { followers, isListed, list, Stopped, sender, stopsStay, TooLong } from "../extensions/deep-compact/stops.ts";
 import { MODEL, scriptedStream } from "./support.mjs";
+import { followers, isListed, list, Stopped, sender, stopsStay, TooLong } from "../extensions/deep-compact/stops.ts";
 
 const GOOD = "## Goal\n- one";
 // The agent directory of the machine can hold a stop test of its own.
@@ -122,8 +123,13 @@ test("where stops stay, a provider gets no other model to hand the request to", 
     assert.equal(model.compat.allowedFallbackModels.length, 1);
     // A virtual model gets its real model behind this call, so the payload is cleared as well.
     const { onPayload } = requests[0].options;
-    assert.deepEqual(stay ? await onPayload({ a: 1, fallbacks: [{ model: "x" }] }, MODEL) : onPayload, stay ? { a: 1 } : undefined);
+    assert.deepEqual(await onPayload({ a: 1, fallbacks: [{ model: "x" }] }, MODEL), stay ? { a: 1 } : { a: 1, fallbacks: [{ model: "x" }] });
   }
+  // The word can come while pi routes the request, and the payload is the last thing ahead of the send.
+  let word = false;
+  const { stream, requests } = scriptedStream([GOOD]);
+  await sender({ stream, stay: () => word })(MODEL, context, { onPayload: async (payload) => { word = true; return { ...payload, b: 2 }; } });
+  assert.deepEqual(await requests[0].options.onPayload({ a: 1, fallbacks: [] }, MODEL), { a: 1, b: 2 });
 });
 
 test("the same model of another provider is another model", async () => {
@@ -220,6 +226,13 @@ test("a source that stands and does not read says that stops stay", () => {
   rmSync(join(agent, LIST));
   mkdirSync(join(agent, LIST));
   assert.equal(stopsStay(session(), agent), true, "a list that is a directory");
+  rmSync(join(agent, LIST), { recursive: true });
+  execFileSync("mkfifo", [join(agent, LIST)]);
+  assert.equal(stopsStay(session(), agent), true, "a list that is a pipe");
+  const shut = listing("/none");
+  chmodSync(join(shut, LIST), 0);
+  // Root reads every file.
+  if (process.getuid() !== 0) assert.equal(stopsStay(session(), shut), true, "a list with no right to read it");
   for (const line of ["work", "./work", "~other/work", dead, join(dead, "below")]) assert.equal(stopsStay(session(), listing(line)), true, `the line ${line}`);
   assert.equal(stopsStay(session(), listed), false);
   rmSync(gone, { recursive: true });
@@ -239,6 +252,13 @@ test("the word that stops stay is asked at each send, and a stop from before it 
   }
   let count = 0;
   assert.equal((await run((n) => { count = n + 1; return [fault, GOOD][n]; }, { stay: () => count >= 1 })).models, "mm");
+  // A stop of one request holds each other request of the sender from then on.
+  let word = false;
+  const { stream, requests } = scriptedStream((n) => { if (n === 1) word = true; return [stop, { ...other }, GOOD][n]; });
+  const send = sender({ stream, baseDelayMs: 60_000, stay: () => word });
+  const [first, second] = await Promise.allSettled([send(MODEL, context, {}), send(MODEL, context, {})]);
+  assert.ok(first.reason instanceof Stopped && second.reason instanceof Stopped);
+  assert.equal(requests.length, 2);
 });
 
 test("the list of stopped sessions", () => {

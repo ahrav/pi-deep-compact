@@ -56,13 +56,16 @@ export default function deepCompact(pi: ExtensionAPI): void {
   const write = async (event: SessionBeforeCompactEvent, ctx: ExtensionContext) => {
     const { branchEntries, preparation: { tokensBefore } } = event;
     const agentDir = getAgentDir();
-    // Asked again at each send, and the first yes holds for the whole compaction.
+    // Asked again at each send, and the first yes holds for the whole compaction. A reload meanwhile takes `ctx` away, and the session stays the same.
+    const session = { cwd: ctx.cwd, sessionManager: ctx.sessionManager };
     let held = false;
-    const stays = () => (held ||= stopsStay(ctx, agentDir));
+    const stays = () => (held ||= stopsStay(session, getAgentDir()));
     const marks = (entries: readonly SessionEntry[]) => entries.flatMap((entry) => (entry.type === "custom" && entry.customType === ENTRY ? [(entry.data ?? {}) as Partial<Failure>] : []));
     // A stop holds for every branch and every fork, so a move to another one does not send the request again.
     const origin = branchEntries[0]?.id;
-    if (stays() && (marks(ctx.sessionManager.getEntries()).some((mark) => mark.stop) || isListed(agentDir, origin))) return failed("the provider stopped a summary of this session, and it is not sent again. Go on in a new session.");
+    const barred = () => stays() && (marks(session.sessionManager.getEntries()).some((mark) => mark.stop) || isListed(agentDir, origin));
+    const BARRED = "the provider stopped a summary of this session, and it is not sent again. Go on in a new session.";
+    if (barred()) return failed(BARRED);
     const since = branchEntries.slice(branchEntries.findLastIndex((entry) => entry.type === "compaction") + 1);
     const next = (marks(since).at(-1)?.tokens ?? 0) * 1.1;
     if (event.reason === "threshold" && tokensBefore < next) return failed(`the last summary failed. The next try comes at ${Math.ceil(next)} tokens of context, or by /compact.`);
@@ -99,7 +102,11 @@ export default function deepCompact(pi: ExtensionAPI): void {
         earlier,
         sessionFile: ctx.sessionManager.getSessionFile() ?? "",
         stream: sender({
-          stream: (requested, context, options) => registry.streamSimple(requested, context, options),
+          stream: (requested, context, options) => {
+            // The word, or the mark of a fork, can come during this compaction.
+            if (barred()) throw new Stopped(BARRED);
+            return registry.streamSimple(requested, context, options);
+          },
           next: followers(agentDir, ctx.modelRegistry.getAvailable()),
           stay: stays,
         }),
