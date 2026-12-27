@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import fc from "fast-check";
 import { addUsage, fileLists, foldCompaction, NOTES_CHARS, SEGMENT_CHARS, segment, segmentLimit, splitFileLists, TOOL_RESULT_CHARS, widenToolResults } from "../extensions/deep-compact/fold.ts";
-import { GROUPS } from "../extensions/deep-compact/join.ts";
+import { GROUPS, joinPlainly, pick } from "../extensions/deep-compact/join.ts";
 import { Stopped, sender } from "../extensions/deep-compact/stops.ts";
 import { assistant, files, MODEL, preparation, result, scriptedStream, serialize, usage, user } from "./support.mjs";
 
@@ -205,8 +205,8 @@ const slow = (text) => (_index, _prompt, signal) => new Promise((done) => signal
 test("behind the time limit the notes written by then count, and the summary says what is missing and where it stands", async () => {
   const { stream } = scriptedStream((i, prompt, signal) => (labelOf(prompt) === "TWO" ? slow("## Next Steps\n1. half")(i, prompt, signal) : both(i, prompt)));
   const start = Date.now();
-  const out = await foldCompaction(preparation([big("ONE"), big("TWO"), big("THREE")]), options(stream, { timeLimitMs: 4_000, sessionFile: "/s/x.jsonl" }));
-  assert.ok(Date.now() - start < 4_000);
+  const out = await foldCompaction(preparation([big("ONE"), big("TWO"), big("THREE")]), options(stream, { timeLimitMs: 6_000, sessionFile: "/s/x.jsonl" }));
+  assert.ok(Date.now() - start < 6_000);
   assert.ok(out.summary.includes("- joined"));
   assert.match(out.summary, /The time limit ended the notes on the messages from .* here\. Those messages stand in \/s\/x\.jsonl\./);
 });
@@ -215,8 +215,8 @@ test("a join that the time limit ends is made from the notes, each line once", a
   const note = (label) => `${NOTE(label)}\n- the same line\n\n## Extra\n- extra ${label}`;
   const { stream } = scriptedStream((i, prompt, signal) => (isJoin(prompt) ? slow("## Goal\n- half a jo")(i, prompt, signal) : note(labelOf(prompt))));
   const start = Date.now();
-  const out = await foldCompaction(preparation([big("ONE"), big("TWO")]), options(stream, { timeLimitMs: 4_000 }));
-  assert.ok(Date.now() - start < 4_000);
+  const out = await foldCompaction(preparation([big("ONE"), big("TWO")]), options(stream, { timeLimitMs: 6_000 }));
+  assert.ok(Date.now() - start < 6_000);
   assert.ok(!out.summary.includes("half a jo"));
   // Lines under headings of their own join the last section, so that one is read by its order alone.
   for (const heading of HEADINGS.slice(0, -1)) assert.ok(out.summary.includes(`${heading}\n- ONE ${heading.slice(3)}\n- TWO ${heading.slice(3)}`), heading);
@@ -248,6 +248,58 @@ test("a stopped join ends the compaction, and a faulty one is made from the note
   assert.ok((await run(new Error("no model"))).summary.includes("- ONE Goal"));
 });
 
+test("a stop beside another failure is the one that is reported, in either order", async () => {
+  const stopped = { stopReason: "error", errorMessage: "Provider stopped with: refusal", rawStopReason: "refusal" };
+  const bad = { stopReason: "error", errorMessage: "ValidationException: bad request" };
+  for (const [one, two] of [[0, 20], [20, 0], [0, 0]]) {
+    const { stream } = scriptedStream(async (_, prompt) => { const first = labelOf(prompt) === "ONE"; await new Promise((done) => setTimeout(done, first ? one : two)); return first ? bad : stopped; });
+    await assert.rejects(foldCompaction(preparation([big("ONE"), big("TWO")]), options(sender({ stream, stay: true }))), Stopped);
+  }
+});
+
+test("a stop at the time limit ends the compaction, and no join goes out", async () => {
+  const { stream, requests } = scriptedStream((i, prompt, signal) => (labelOf(prompt) === "TWO" ? new Promise((done) => signal.addEventListener("abort", () => setTimeout(() => done({ stopReason: "aborted", rawStopReason: "refusal" }), 100), { once: true })) : both(i, prompt)));
+  await assert.rejects(foldCompaction(preparation([big("ONE"), big("TWO")]), options(sender({ stream, stay: true }), { timeLimitMs: 6_000 })), Stopped);
+  assert.ok(!requests.some((r) => isJoin(r.prompt)));
+});
+
+test("no request for notes starts behind their time", async () => {
+  const { stream, requests } = scriptedStream((i, prompt, signal) => (isJoin(prompt) ? both(i, prompt) : slow("## Goal\n- x")(i, prompt, signal)));
+  await foldCompaction(preparation(Array.from({ length: 20 }, () => big("A"))), options(stream, { timeLimitMs: 6_000 }));
+  assert.equal(requests.filter((r) => !isJoin(r.prompt)).length, 8);
+});
+
+test("notes that reach the output limit are asked for once more, at half the length and low effort", async () => {
+  const { stream, requests } = scriptedStream((i, prompt) => (i === 0 ? { stopReason: "length" } : both(i, prompt)));
+  await foldCompaction(preparation([user("a")]), options(sender({ stream }), { maxChars: 7_000 }));
+  assert.deepEqual(requests.map((r) => [Number(/Write at most (\d+) words/.exec(r.prompt)[1]), r.options.reasoning]), [[1_000, "high"], [500, "low"]]);
+});
+
+test("a join gives its own sections alone, and one that leaves a section out is made from the notes", async () => {
+  const all = HEADINGS.map((heading) => `${heading}\n- all`).join("\n\n");
+  const everything = scriptedStream((i, prompt) => (isJoin(prompt) ? all : both(i, prompt)));
+  const out = await foldCompaction(preparation([big("ONE"), big("TWO")]), options(everything.stream));
+  assert.equal(out.summary, all);
+  const half = scriptedStream((i, prompt) => (isJoin(prompt) ? `${asked(prompt)[0]}\n- half` : both(i, prompt)));
+  const plain = await foldCompaction(preparation([big("ONE"), big("TWO")]), options(half.stream));
+  assert.ok(!plain.summary.includes("- half") && plain.summary.includes("- TWO Constraints & Preferences"));
+  // A heading with nothing below it counts as left out.
+  assert.equal(pick("## Goal\n\n## Progress\n- x", ["## Goal", "## Progress"]), undefined);
+});
+
+test("the plain join leaves a sub-heading with its lines", () => {
+  const text = joinPlainly(["## Progress\n### Blocked\n- needs a key", "## Progress\n### Blocked\n- (none)"], ["## Progress"], 1_000);
+  assert.equal(text, "## Progress\n### Blocked\n- needs a key\n### Blocked\n- (none)");
+});
+
+test("every stretch with no notes is named", async () => {
+  const { stream } = scriptedStream((i, prompt, signal) => (labelOf(prompt) === "OK" ? NOTE("OK").repeat(40) : isJoin(prompt) ? write(prompt, "- w ".repeat(9_000)) : slow("")(i, prompt, signal)));
+  const input = [big("OK"), ...Array.from({ length: 7 }, (_, i) => ({ ...big("LOST"), timestamp: Date.UTC(2026, 0, i + 1) }))];
+  const out = await foldCompaction(preparation(input), options(stream, { timeLimitMs: 6_000, maxChars: 6_000 }));
+  assert.ok(out.summary.length <= 6_000);
+  for (let day = 1; day <= 7; day++) assert.ok(out.summary.includes(`messages from 2026-01-0${day}`), String(day));
+});
+
 test("at most eight requests run at once", async () => {
   let running = 0, peak = 0;
   const { stream, requests } = scriptedStream(async (i, prompt) => { peak = Math.max(peak, ++running); await new Promise((done) => setTimeout(done, 5)); running--; return both(i, prompt); });
@@ -275,7 +327,7 @@ test("nothing is reported and no partial text is taken after a failure or an abo
   for (const user_ of [false, true]) {
     const controller = new AbortController(), progress = [];
     const { stream } = scriptedStream(async (_, prompt) => {
-      if (labelOf(prompt) === "BAD") { if (user_) controller.abort(); return { stopReason: "length" }; }
+      if (labelOf(prompt) === "BAD") { if (user_) controller.abort(); return { stopReason: "error", errorMessage: "ValidationException: bad request" }; }
       await new Promise((done) => setTimeout(done, 5));
       return { stopReason: "aborted", content: [{ type: "text", text: "PARTIAL" }] };
     });
@@ -290,7 +342,7 @@ test("an empty span rejects", async () => {
 });
 
 test("one failure aborts the requests that still run and starts no other", async () => {
-  const { stream, requests } = scriptedStream((_, prompt) => (labelOf(prompt) === "BAD" ? { stopReason: "length" } : new Promise(() => {})));
+  const { stream, requests } = scriptedStream((_, prompt) => (labelOf(prompt) === "BAD" ? { stopReason: "error", errorMessage: "ValidationException: bad request" } : new Promise(() => {})));
   await assert.rejects(foldCompaction(preparation([big("BAD"), ...Array.from({ length: 12 }, () => big("OK"))]), options(stream)));
   await new Promise((done) => setTimeout(done, 10));
   assert.equal(requests.length, 8);

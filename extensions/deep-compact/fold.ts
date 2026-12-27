@@ -6,8 +6,8 @@
 import { normalizeContext, type Usage } from "@earendil-works/pi-ai";
 import { compact, convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
 import { JOIN_RULES, NOTES, SYSTEM } from "./instructions.ts";
-import { clip, GROUPS, joinPlainly, joinPrompt, wordsFor } from "./join.ts";
-import { Stopped, type Stream } from "./stops.ts";
+import { clip, GROUPS, joinPlainly, joinPrompt, pick, wordsFor } from "./join.ts";
+import { Stopped, type Stream, TooLong } from "./stops.ts";
 
 type CompactArgs = Parameters<typeof compact>;
 export type Preparation = CompactArgs[0];
@@ -28,6 +28,8 @@ export const NOTES_CHARS = 16_000;
 const NOTES_TIME = 0.6;
 /** The time inside the limit that a request behind its abort and the plain join may use. */
 const MARGIN_MS = 3_000;
+/** How long a failed compaction waits for its other requests, since one of them can still report a stop. */
+const SETTLE_MS = 1_500;
 /** The share of the summary that pi's file lists may take. */
 const LISTS_SHARE = 0.1;
 
@@ -182,33 +184,53 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
   const failure = new AbortController();
   const hard = options.signal ? AbortSignal.any([options.signal, failure.signal]) : failure.signal;
   let usage: Usage | undefined;
+  let stop: Stopped | undefined;
+  const running = new Set<Promise<unknown>>();
 
   /** Text of one request, or what it had by `until`. `cut` tells which. */
   const ask = async (until: number, request: (signal: AbortSignal) => Promise<{ text: string; usage?: Usage }>) => {
     hard.throwIfAborted();
+    if (Date.now() >= until) return { text: "", cut: true };
     const clock = AbortSignal.timeout(Math.max(1, Math.round(until - Date.now())));
     const signal = AbortSignal.any([hard, clock]);
+    const asked = request(signal);
+    running.add(asked);
     try {
-      const answer = await request(signal);
+      const answer = await asked;
       hard.throwIfAborted();
       usage = addUsage(usage, answer.usage);
       return { text: answer.text.trim(), cut: signal.aborted };
     } catch (error) {
+      if (error instanceof Stopped) {
+        stop ??= error;
+        failure.abort();
+      }
       if (error instanceof Stopped || hard.aborted || !clock.aborted) throw error;
       return { text: "", cut: true };
+    } finally {
+      running.delete(asked);
     }
   };
 
   const lines = focus ? `\nThe user also asks: ${focus}` : "";
-  const summarize = (part: Message[], until: number, limit: number, previousSummary?: string) =>
+  const summarizeAt = (level: CompactArgs[6], part: Message[], until: number, limit: number, previousSummary?: string) =>
     ask(until, async (signal) => {
       const instructions = `${NOTES(wordsFor(limit))}${lines}`;
       const result = await compact(
         { ...preparation, messagesToSummarize: part, turnPrefixMessages: [], isSplitTurn: false, previousSummary, fileOps: noFiles() },
-        model, undefined, undefined, instructions, signal, effort, options.stream, undefined, { enabled: false, maxRetries: 0, baseDelayMs: 0 },
+        model, undefined, undefined, instructions, signal, level, options.stream, undefined, { enabled: false, maxRetries: 0, baseDelayMs: 0 },
       );
       return { text: result.summary, usage: result.usage };
     });
+  /** An answer that reached the output limit gets one more try at half the length and low effort. */
+  const summarize = async (part: Message[], until: number, limit: number, previousSummary?: string) => {
+    try {
+      return await summarizeAt(effort, part, until, limit, previousSummary);
+    } catch (error) {
+      if (!(error instanceof TooLong)) throw error;
+      return await summarizeAt("low", part, until, Math.floor(limit / 2), previousSummary);
+    }
+  };
 
   try {
     const { readFiles, modifiedFiles } = filesOf(preparation.fileOps);
@@ -241,7 +263,7 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
     if (alone && lost.length === 0) body = notes[0]?.text ?? "";
     else {
       const all = [...(earlier ? [{ label: "the checkpoint of the time before", text: earlier }] : []), ...notes];
-      const claim = room - lost.join("\n").length - 2;
+      const claim = room - lost.reduce((sum, line) => sum + line.length + 4, 0) - 4;
       const groups = await Promise.all(
         GROUPS.map(async ({ headings, share }, index) => {
           const limit = Math.floor(claim * share);
@@ -255,7 +277,7 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
               const answer = await (await options.stream(model, context, { signal, cacheRetention: "none", ...reasoning })).result();
               return { text: answer.content.map((block) => (block.type === "text" ? block.text : "")).join(""), usage: answer.usage };
             });
-            return cut || !text.includes(headings[0] ?? "") ? plain() : text;
+            return (cut ? undefined : pick(text, headings)) ?? plain();
           } catch (error) {
             if (error instanceof Stopped || hard.aborted) throw error;
             return plain();
@@ -273,7 +295,12 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
     return { summary, firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore, ...(usage ? { usage } : {}), details: { readFiles, modifiedFiles } };
   } catch (error) {
     failure.abort();
-    throw error;
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([Promise.allSettled([...running]), new Promise((resolve) => { timer = setTimeout(resolve, SETTLE_MS); })]);
+    clearTimeout(timer);
+    // The handlers of the requests above run ahead of this line, so a stop among them is known here.
+    await new Promise((resolve) => setImmediate(resolve));
+    throw stop ?? error;
   }
 }
 

@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "n
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { followers, Stopped, sender, stopsStay } from "../extensions/deep-compact/stops.ts";
+import { followers, Stopped, sender, stopsStay, TooLong } from "../extensions/deep-compact/stops.ts";
 import { MODEL, scriptedStream } from "./support.mjs";
 
 const GOOD = "## Goal\n- one";
@@ -55,7 +55,23 @@ test("a stop behind a fault, and on a later model, ends the sending where stops 
 });
 
 test("another failure goes to the next model at once", async () => {
-  for (const bad of [other, "", { stopReason: "length" }]) assert.equal((await run([bad, GOOD])).models, "mb");
+  for (const bad of [other, ""]) assert.equal((await run([bad, GOOD])).models, "mb");
+});
+
+test("an answer that ends on its length goes back to the caller", async () => {
+  const { error, models } = await run([{ stopReason: "length" }, GOOD]);
+  assert.ok(error instanceof TooLong);
+  assert.equal(models, "m");
+});
+
+test("the same model of another provider is another model", async () => {
+  assert.equal((await run([other, GOOD], { next: [named("m", { provider: "q" })] })).requests[1].model.provider, "q");
+});
+
+test("a stop that comes with an abort is a stop where stops stay", async () => {
+  const controller = new AbortController();
+  const { error } = await run(() => { controller.abort(); return { ...stop, stopReason: "aborted" }; }, { stay: true }, controller.signal);
+  assert.ok(error instanceof Stopped);
 });
 
 test("a model with no room for the request, and the first model once more, are passed over", async () => {

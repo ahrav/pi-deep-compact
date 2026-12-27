@@ -48,7 +48,8 @@ export function joinPlainly(notes: readonly string[], headings: readonly string[
       const rest = heading === "## Critical Context" && at === headings.length - 1;
       const lines = parsed.flatMap((part) => [...(part.get(heading) ?? []), ...(rest ? [...part].filter(([name]) => !known.has(name)).flatMap(([, extra]) => extra) : [])]);
       const last = new Map(lines.map((line, index) => [line.trim(), index]));
-      const once = lines.filter((line, index) => last.get(line.trim()) === index);
+      // A sub-heading stays with the lines below it, so it can stand more than once.
+      const once = lines.filter((line, index) => line.startsWith("### ") || last.get(line.trim()) === index);
       const kept: string[] = [];
       let size = heading.length + 60;
       while (once.length > 0 && size + (once.at(-1)?.length ?? 0) + 1 <= room) {
@@ -60,6 +61,13 @@ export function joinPlainly(notes: readonly string[], headings: readonly string[
       return [heading, ...kept].join("\n");
     })
     .join("\n\n");
+}
+
+/** The sections of an answer under exactly these headings, or undefined where one of them is missing or empty. */
+export function pick(answer: string, headings: readonly string[]): string | undefined {
+  const parts = new Map(answer.split(/^(?=## \S)/m).map((part) => [part.split("\n", 1)[0]?.trim(), part.trim()]).reverse() as [string, string][]);
+  const found = headings.map((heading) => parts.get(heading));
+  return found.every((part) => part?.includes("\n")) ? found.join("\n\n") : undefined;
 }
 
 /** The request for one group of sections. */

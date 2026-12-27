@@ -72,7 +72,7 @@ test("pi stores the extension's summary, and the end of a long tool result reach
   assert.ok(requests.some((r) => r.prompt.includes("BEGIN0") && r.prompt.includes("END0")));
 });
 
-test("a rejected request ends the compaction as failed, and pi writes no summary of its own", async () => {
+test("a request that the model declines ends the compaction as failed, and pi writes no summary of its own", async () => {
   const { responses, compactions, requests, entries } = await compactWithPi(turns(12), { fail: "Keep the rules of the work complete." });
   assert.equal(responses[0].success, false);
   assert.match(responses[0].error, /scripted refusal/);

@@ -14,6 +14,9 @@ type AnyModel = Model<any>;
 /** A provider stopped the request because of its content. */
 export class Stopped extends Error {}
 
+/** The answer reached the model's output limit. */
+export class TooLong extends Error {}
+
 /** The words of a provider's stop in an error text or in a raw stop reason. Doubt counts as a stop. */
 const STOP = new RegExp(
   "provider[ _-]{0,3}stopped with: (?!error|malformed)|stopped by the provider|content.{0,3}filter|usage[^a-z0-9]*polic|safeguard|" +
@@ -102,6 +105,7 @@ export interface SenderOptions {
  * - A stop: with `stay` it ends all sending. Else the request goes out up to three more times on the same model, then
  *   to the next model that has room for it.
  * - An ordinary fault, such as a limit or a cut connection: up to three more times with a growing wait, then the next model.
+ * - An answer that ends on its length: `TooLong`, so that the caller asks for less.
  * - Any other failure: the next model.
  *
  * Behind an abort the answer is what the model had written by then.
@@ -110,7 +114,7 @@ export function sender({ stream, next = [], stay = false, baseDelayMs = 2_000 }:
   return async (first, context, options) => {
     const signal = options?.signal ?? new AbortController().signal;
     const size = context.messages.reduce((sum, { content }) => sum + (typeof content === "string" ? content.length : content.reduce((n, part) => n + ("text" in part ? part.text.length : 0), 0)), 0);
-    const roomy = next.filter((model) => model.id !== first.id && (!model.contextWindow || size <= model.contextWindow * 1.2));
+    const roomy = next.filter((model) => (model.id !== first.id || model.provider !== first.provider) && (!model.contextWindow || size <= model.contextWindow * 1.2));
     let failure = new Error("no request was sent");
     for (const model of [first, ...roomy]) {
       for (let sent = 1; sent <= SENDS; sent++) {
@@ -120,13 +124,16 @@ export function sender({ stream, next = [], stay = false, baseDelayMs = 2_000 }:
         const late = new Promise<never>((_, reject) => signal.addEventListener("abort", () => setTimeout(() => reject(new Error("the request did not end")), GRACE_MS).unref(), { once: true }));
         const answer = await Promise.race([ended, late]);
         const text = textOf(answer);
-        if (signal.aborted) return running;
+        // A stop can come beside an abort, and it counts there too.
         if (isStop(answer, text)) {
           failure = new Stopped(`the provider stopped the summary (${answer.errorMessage ?? answer.rawStopReason ?? "the model declined"})`);
           if (stay) throw failure;
+          if (signal.aborted) return running;
           continue;
         }
+        if (signal.aborted) return running;
         if (answer.stopReason === "stop" && text) return running;
+        if (answer.stopReason === "length") throw new TooLong("the answer ended on length");
         failure = new Error(answer.errorMessage ?? (answer.stopReason === "stop" ? "the model returned an empty summary" : `the answer ended on ${answer.stopReason}`));
         if (!isRetryableAssistantError(answer)) break;
         if (sent < SENDS) await pause(baseDelayMs * 2 ** (sent - 1), signal);

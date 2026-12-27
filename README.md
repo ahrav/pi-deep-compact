@@ -4,8 +4,9 @@ Compaction for [pi](https://pi.dev) that keeps more of a long session: the rules
 reasons, what was tried and dropped, and what is still open.
 
 Pi replaces the older part of a session with a summary when the context fills up. On sessions of 500k to 750k tokens,
-one request has to condense all of it. This extension splits that part into segments, summarizes them at the same time,
-and keeps the answers as numbered parts. Pi still decides when to compact and which recent messages stay.
+one request has to condense all of it. This extension splits that part into segments, takes notes on them at the same
+time, and joins the notes into one summary of a bounded length inside a time limit. Pi still decides when to compact and
+which recent messages stay.
 
 ## Results
 
@@ -64,14 +65,18 @@ Put these in `~/.pi/agent/deep-compact.json`. Every field is optional.
 ```json
 {
   "model": "provider/model-id",
-  "effort": "high"
+  "effort": "medium",
+  "maxChars": 36000,
+  "timeLimit": 180
 }
 ```
 
 | Field | Default | Meaning |
 |---|---|---|
 | `model` | the session's model | The model that writes the summary |
-| `effort` | `high` | `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` |
+| `effort` | `medium` | `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` |
+| `maxChars` | `36000` | Characters of the whole summary, file lists included. At least 4000 |
+| `timeLimit` | `180` | Seconds that one compaction may take. At least 20 |
 
 Pi's own settings `compaction.reserveTokens` and `compaction.keepRecentTokens` work as before. Text after `/compact` is
 passed on to every request.
@@ -85,17 +90,39 @@ passed on to every request.
    with its reason, and every open item.
 3. Up to 20,000 characters of each tool result reach the model. Pi's own compaction sends 2,000, so a rule further down a
    brief or a skill file is lost there.
-4. The answers become the numbered parts of the summary. A part is written once. Later compactions add parts behind it.
-5. When all parts together pass about a tenth of the session's context window, the oldest are merged into one.
+4. Three requests at the same time join the notes and the summary of the compaction before, each for two sections of the
+   summary. Each matter stands once, and later notes win over earlier ones. A span of one segment takes one request in all.
+5. The notes have the first 60% of the time limit. When it ends, the notes written by then count, and the summary names the
+   messages that have none and the session's file that holds them. A join that is not finished is made from the notes with
+   no model.
 
-When a request fails after its retries, the extension says so and pi writes its own summary. When you cancel, nothing is
-written.
+## When a request fails
+
+- **An ordinary fault**, such as a rate limit or a cut connection: the request goes out up to three more times, then to the
+  next model.
+- **A provider stops the request because of its content:** the same words go out up to three more times, then to the next
+  model. Where stops have to stay, the request is sent once, and no later compaction of the session sends one. That holds
+  where `PI_STOPS_STAY` is set to anything but an empty value or `0`, and at or below each directory that
+  `~/.pi/agent/stops-stay-dirs.txt` names, one a line.
+- **The next models** are the words `provider/model` of `FILTER_RECOVERY_ORDER`, else the model ids in the JSON list
+  `~/.pi/agent/extensions/model-ladder.json`. Without either, a request stays on its own model.
+- **When no model answers,** the compaction ends as failed, the session goes on with its messages, and pi writes no summary
+  of its own. The next automatic try comes when the context has grown by a tenth. `/compact` tries at once.
+- **When you cancel,** nothing is written.
 
 ## With other extensions
 
 When two extensions supply a summary for the same compaction, pi takes the one that loads last. An extension that writes
 its own summary while it is active, as `pi-autoresearch` does, has to stand behind this one in the `packages` list of
 `~/.pi/agent/settings.json` to keep its summary.
+
+An extension that writes summaries of its own can ask whether this one is loaded, and then write none:
+
+```ts
+const ask: { yes?: boolean } = {};
+pi.events.emit("deep-compact:writes", ask);
+if (ask.yes) return;
+```
 
 ## Measure it on your sessions
 
