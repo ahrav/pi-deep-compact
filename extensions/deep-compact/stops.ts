@@ -2,9 +2,9 @@
  * What follows a request that brings no summary. A provider's stop on the request's content, an ordinary fault, and
  * every other failure have rules of their own, see `sender`.
  */
-import { appendFileSync, existsSync, readFileSync, realpathSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { type AssistantMessage, isRetryableAssistantError, type Model } from "@earendil-works/pi-ai";
 import { type compact, getAgentDir } from "@earendil-works/pi-coding-agent";
@@ -54,9 +54,9 @@ const LOAD_MS = 10_000;
  * file or that test STOP stands alone. Where the file does not load or its test throws, nobody can say what an error
  * was, so each one counts as a stop where stops stay.
  */
-async function wider(agentDir: string, stay: boolean): Promise<Reads> {
+async function wider(agentDir: string, stays: () => boolean): Promise<Reads> {
   const file = join(agentDir, "extensions/model-fallback.ts");
-  const doubt: Reads = ({ stopReason }) => stay && stopReason === "error";
+  const doubt: Reads = ({ stopReason }) => stopReason === "error" && stays();
   if (!existsSync(file)) return () => false;
   const slow = new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), LOAD_MS).unref());
   const loaded = await Promise.race([import(pathToFileURL(file).href) as Promise<{ stopped?: unknown }>, slow]).catch(() => undefined);
@@ -90,30 +90,42 @@ function isStop(answer: AssistantMessage, text: string, reads: Reads): boolean {
   return answer.stopReason === "stop" && text.length > 0 && text.length < 1_000 && !/^#/m.test(text);
 }
 
-const real = (path: string): string => {
-  try {
-    return realpathSync(path);
-  } catch {
-    return path;
-  }
+const says = (value: string | undefined) => !["", "0"].includes(value ?? "");
+/** The setting when this file loaded. */
+const saidAtLoad = says(process.env.PI_STOPS_STAY);
+type Session = { cwd: string; sessionManager: { getCwd(): string; getHeader(): { cwd?: string } | null } };
+
+/** The paths of a line of the list: its own words and its real path. A line may name a directory that this host lacks, and the part of it that stands has to read. */
+const pathsOf = (line: string): string[] => {
+  const path = line.replace(/^~(?=\/|$)/, homedir());
+  if (!isAbsolute(path)) throw new Error("the line names no whole path");
+  let stands = resolve(path);
+  while (!lstatSync(stands, { throwIfNoEntry: false })) stands = dirname(stands);
+  return [resolve(path), join(realpathSync(stands), relative(stands, resolve(path)))];
 };
 
 /**
- * True where a stopped request must not be sent again: PI_STOPS_STAY is set to anything but an empty value or 0, or the
- * working directory lies at or below a line of `stops-stay-dirs.txt` in the agent directory. `~` is the home directory
- * and `#` opens a comment line. A list that stands and cannot be read counts as a list of every directory.
+ * True where a stopped request must not be sent again in the session of `ctx`. Each of these is enough: PI_STOPS_STAY, now
+ * or when this file loaded, set to anything but an empty value or 0; and a line of `stops-stay-dirs.txt` that names the
+ * directory of the session, that of the process, or one above either. pi resumes a session in the directory of its own
+ * header and leaves the directory of the process as it is, so both count. The list stands in `agentDir` or in ~/.pi/agent.
+ * `~` is the home directory and `#` opens a comment line. A list, a line or a directory that stands and does not read says
+ * that stops stay.
  */
-export function stopsStay(agentDir: string, cwd: string, env: NodeJS.ProcessEnv = process.env): boolean {
-  if (!["", "0"].includes(env.PI_STOPS_STAY ?? "")) return true;
-  let text: string;
+export function stopsStay(ctx: Session, agentDir: string): boolean {
   try {
-    text = readFileSync(join(agentDir, "stops-stay-dirs.txt"), "utf8");
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== "ENOENT";
+    if (saidAtLoad || says(process.env.PI_STOPS_STAY)) return true;
+    const lists = [agentDir, join(homedir(), ".pi", "agent")].map((dir) => join(dir, "stops-stay-dirs.txt"));
+    const lines = lists.filter((file) => lstatSync(file, { throwIfNoEntry: false })).flatMap((file) => readFileSync(file, "utf8").split("\n"));
+    const named = lines.map((line) => line.trim()).filter((line) => line && !line.startsWith("#"));
+    if (!named.length) return false;
+    const above = named.flatMap(pathsOf).map((path) => `${path.replace(/\/+$/, "")}/`);
+    const header = ctx.sessionManager.getHeader()?.cwd;
+    const dirs = [process.cwd(), ctx.cwd, ctx.sessionManager.getCwd(), ...(header ? [header] : [])];
+    return dirs.flatMap((dir) => [resolve(dir), realpathSync(dir)]).some((dir) => above.some((path) => `${dir}/`.startsWith(path)));
+  } catch {
+    return true;
   }
-  const at = `${real(cwd)}/`;
-  const lines = text.split("\n").map((line) => line.trim()).filter((line) => line && !line.startsWith("#"));
-  return lines.some((line) => at.startsWith(`${real(line.replace(/^~(?=\/|$)/, homedir())).replace(/\/+$/, "")}/`));
 }
 
 /**
@@ -167,8 +179,8 @@ export interface SenderOptions {
   stream: Stream;
   /** Models behind the one that a request names. */
   next?: readonly AnyModel[];
-  /** A stopped request is sent once, on one model. */
-  stay?: boolean;
+  /** A stopped request is sent once, on one model. A function is asked at each send and behind each stop. */
+  stay?: boolean | (() => boolean);
   baseDelayMs?: number;
 }
 
@@ -185,35 +197,40 @@ export interface SenderOptions {
  */
 export function sender({ stream, next = [], stay = false, baseDelayMs = 2_000 }: SenderOptions): Stream {
   let test: Promise<Reads> | undefined;
+  const stays = () => (typeof stay === "function" ? stay() : stay);
   return async (first, context, options) => {
     const signal = options?.signal ?? new AbortController().signal;
     const size = context.messages.reduce((sum, { content }) => sum + (typeof content === "string" ? content.length : content.reduce((n, part) => n + ("text" in part ? part.text.length : 0), 0)), 0);
     const roomy = next.filter((model) => (model.id !== first.id || model.provider !== first.provider) && (!model.contextWindow || size <= model.contextWindow * 1.2));
     let failure = new Error("no request was sent");
-    test ??= wider(getAgentDir(), stay);
+    let stopped: Stopped | undefined;
+    test ??= wider(getAgentDir(), stays);
     const gone = new Promise<never>((_, reject) => (signal.aborted ? reject(signal.reason) : signal.addEventListener("abort", () => reject(signal.reason), { once: true })));
     const reads = await Promise.race([test, gone]);
     // Some providers hand a stopped request to another model by themselves. Where stops stay, the request names none: neither
     // here nor behind a virtual model, whose own model pi puts in later.
-    const alone = stay ? { ...options, onPayload: async (payload: unknown, model: AnyModel) => {
+    const alone = { ...options, onPayload: async (payload: unknown, model: AnyModel) => {
       const sent = (await options?.onPayload?.(payload, model)) ?? payload;
       if (typeof sent !== "object" || sent === null || !("fallbacks" in sent)) return sent;
       const { fallbacks: _, ...rest } = sent;
       return rest;
-    } } : options;
+    } };
     for (const place of [first, ...roomy]) {
-      const model = stay && place.compat ? { ...place, compat: { ...place.compat, allowedFallbackModels: [] } } : place;
       for (let sent = 1; sent <= SENDS; sent++) {
         signal.throwIfAborted();
-        const running = stream(model, context, alone);
+        const once = stays();
+        // The word that stops stay can come in the wait behind a fault, and the request may have met a stop ahead of it.
+        if (once && stopped) throw stopped;
+        const model = once && place.compat ? { ...place, compat: { ...place.compat, allowedFallbackModels: [] } } : place;
+        const running = stream(model, context, once ? alone : options);
         const ended = Promise.resolve(running).then((answer) => answer.result());
         const late = new Promise<never>((_, reject) => signal.addEventListener("abort", () => setTimeout(() => reject(new Error("the request did not end")), GRACE_MS).unref(), { once: true }));
         const answer = await Promise.race([ended, late]);
         const text = textOf(answer);
         // A stop can come beside an abort, and it counts there too.
         if (isStop(answer, text, reads)) {
-          failure = new Stopped(`the provider stopped the summary (${answer.errorMessage ?? answer.rawStopReason ?? "the model declined"})`);
-          if (stay) throw failure;
+          failure = stopped = new Stopped(`the provider stopped the summary (${answer.errorMessage ?? answer.rawStopReason ?? "the model declined"})`);
+          if (stays()) throw failure;
           if (signal.aborted) return running;
           continue;
         }

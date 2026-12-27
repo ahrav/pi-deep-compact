@@ -10,14 +10,14 @@ import { files, MODEL, preparation, scriptedStream, user } from "./support.mjs";
 const SUMMARY = "## Goal\n- one";
 
 let agentDir;
-beforeEach(() => { agentDir = mkdtempSync(join(tmpdir(), "deep-compact-")); process.env.PI_CODING_AGENT_DIR = agentDir; delete process.env.PI_STOPS_STAY; delete process.env.FILTER_RECOVERY_ORDER; });
+beforeEach(() => { agentDir = mkdtempSync(join(tmpdir(), "deep-compact-")); process.env.PI_CODING_AGENT_DIR = agentDir; process.env.HOME = agentDir; delete process.env.PI_STOPS_STAY; delete process.env.FILTER_RECOVERY_ORDER; });
 
 function setup(answers, { model = MODEL, models = {}, cwd = agentDir } = {}) {
   const handlers = {}, asks = {}, entries = [];
   deepCompact({ on: (name, handler) => { handlers[name] = handler; }, events: { on: (name, handler) => { asks[name] = handler; } }, appendEntry: (type, data) => entries.push({ type: "custom", customType: type, data }) });
   const { stream, requests } = scriptedStream(answers);
   const notes = [], status = [];
-  const ctx = { model, cwd, sessionManager: { getSessionFile: () => "/s/session.jsonl", getEntries: () => entries }, ui: { notify: (text, type) => notes.push([type, text]), setStatus: (key, text) => status.push(text) }, modelRegistry: { find: (provider, id) => models[`${provider}/${id}`], getAvailable: () => Object.values(models), streamSimple: stream } };
+  const ctx = { model, cwd, sessionManager: { getSessionFile: () => "/s/session.jsonl", getEntries: () => entries, getCwd: () => cwd, getHeader: () => ({ cwd }) }, ui: { notify: (text, type) => notes.push([type, text]), setStatus: (key, text) => status.push(text) }, modelRegistry: { find: (provider, id) => models[`${provider}/${id}`], getAvailable: () => Object.values(models), streamSimple: stream } };
   return { handlers, asks, entries, ctx, requests, notes, status, run: (event = {}) => handlers.session_before_compact({ preparation: preparation([user("a")]), branchEntries: [], signal: new AbortController().signal, reason: "manual", willRetry: false, ...event }, ctx) };
 }
 
@@ -193,6 +193,17 @@ test("the parts of the last summary are read one by one", () => {
   assert.deepEqual(readEarlier({ preparation: preparation([], { previousSummary: odd }), branchEntries: [compaction({ parts: ["one", "two"], readFiles: ["src/a<b.ts"], modifiedFiles: [] })] }).earlier, ["one", "two"]);
   // Parts of another writer, which its text does not hold, leave the text whole.
   for (const parts of [["intro", "body"], ["one", "two"], ["one", null], ["one", ""], []]) assert.deepEqual(readEarlier({ preparation: preparation([], { previousSummary: "one\n\ntwo" }), branchEntries: [compaction({ parts })] }).earlier, ["one\n\ntwo"]);
+});
+
+test("the word that stops stay is asked at each send, and it holds to the end of the compaction", async () => {
+  const list = join(agentDir, "stops-stay-dirs.txt");
+  const s = setup((n) => { if (n === 0) writeFileSync(list, agentDir); return n === 0 ? { stopReason: "error", errorMessage: "terminated" } : stopped; });
+  assert.match(fails(await s.run(at(1_000))), /provider stopped/);
+  assert.equal(s.requests.length, 2);
+  const taken = setup((n) => { writeFileSync(list, n === 0 ? "" : agentDir); return n === 0 ? stopped : SUMMARY; });
+  writeFileSync(list, agentDir);
+  assert.match(fails(await taken.run(at(1_000))), /provider stopped/);
+  assert.equal(taken.requests.length, 1);
 });
 
 test("a stop beside a cancel is kept where stops stay", async () => {

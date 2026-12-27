@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { followers, isListed, list, Stopped, sender, stopsStay, TooLong } from "../extensions/deep-compact/stops.ts";
@@ -159,26 +159,86 @@ test("the wait behind a fault ends with the signal", async () => {
 
 const dir = () => mkdtempSync(join(tmpdir(), "deep-compact-"));
 
-test("stops stay by the variable or by the list of directories", () => {
-  const agent = dir(), work = dir();
-  mkdirSync(join(work, "in"));
-  symlinkSync(work, join(agent, "link"));
-  const stays = (cwd, env = {}) => stopsStay(agent, cwd, env);
-  assert.equal(stays(work), false);
-  for (const [value, want] of [["1", true], ["yes", true], ["0", false], ["", false]]) assert.equal(stays(work, { PI_STOPS_STAY: value }), want);
-  writeFileSync(join(agent, "stops-stay-dirs.txt"), `# a comment\n\n${join(agent, "link")}/\n~/deep-compact-none\n`);
-  assert.equal(stays(work), true);
-  assert.equal(stays(join(work, "in")), true);
-  assert.equal(stays(`${work}-other`), false);
-  assert.equal(stays(join(homedir(), "deep-compact-none/x")), true);
-  assert.equal(stays(tmpdir()), false);
+// The list of the machine's own home would count too.
+process.env.HOME = dir();
+delete process.env.PI_STOPS_STAY;
+const LIST = "stops-stay-dirs.txt";
+const plain = dir();
+/** A session of `cwd`. Its header and its manager can name directories of their own. */
+const session = (cwd = plain, { header = cwd, manager = cwd } = {}) => ({ cwd, sessionManager: { getCwd: () => manager, getHeader: () => (header === null ? null : { cwd: header }) } });
+const listing = (...lines) => { const agent = dir(); writeFileSync(join(agent, LIST), lines.join("\n")); return agent; };
+const within = (cwd, body) => { const was = process.cwd(); process.chdir(cwd); try { return body(); } finally { process.chdir(was); } };
+
+test("stops stay by the setting, now or when the file loaded", async () => {
+  const agent = dir();
+  for (const [value, want] of [["1", true], ["yes", true], ["false", true], [" ", true], ["0", false], ["", false]]) {
+    process.env.PI_STOPS_STAY = value;
+    assert.equal(stopsStay(session(), agent), want, `now ${value}`);
+    const loaded = await import(`../extensions/deep-compact/stops.ts?at=${encodeURIComponent(value)}`);
+    delete process.env.PI_STOPS_STAY;
+    assert.equal(loaded.stopsStay(session(), agent), want, `at the load ${value}`);
+    assert.equal(stopsStay(session(), agent), false);
+  }
 });
 
-test("a list that stands and cannot be read holds for every directory", () => {
-  const agent = dir();
-  mkdirSync(join(agent, "stops-stay-dirs.txt"));
-  assert.equal(stopsStay(agent, tmpdir(), {}), true);
-  chmodSync(agent, 0o700);
+test("stops stay by each directory of a session, by that of the process, and by one above", () => {
+  const work = dir(), below = join(work, "in"), link = join(dir(), "link");
+  mkdirSync(below);
+  symlinkSync(work, link);
+  for (const line of [work, below, `  ${work}/  `, link, `${link}/in`]) {
+    const agent = listing("# a comment", "", line);
+    assert.equal(stopsStay(session(), agent), false, line);
+    assert.equal(stopsStay(session(below, { header: plain, manager: plain }), agent), true, `the session under ${line}`);
+    assert.equal(stopsStay(session(join(link, "in")), agent), true, `the session by a link under ${line}`);
+    assert.equal(stopsStay(session(plain, { header: below }), agent), true, `the header under ${line}`);
+    assert.equal(stopsStay(session(plain, { manager: below }), agent), true, `the manager under ${line}`);
+    assert.equal(within(below, () => stopsStay(session(), agent)), true, `the process under ${line}`);
+    assert.equal(stopsStay(session(plain, { header: null }), agent), false);
+  }
+  mkdirSync(`${work}-other`);
+  for (const agent of [listing(`${work}-other`), listing(join(work, "none"), "~/none", `# ${work}`), listing("# no directory", ""), dir()]) assert.equal(within(work, () => stopsStay(session(work), agent)), false);
+});
+
+test("the list of the home directory counts beside that of another agent directory", () => {
+  const home = process.env.HOME, work = join(home, "work");
+  mkdirSync(work);
+  mkdirSync(join(home, ".pi/agent"), { recursive: true });
+  writeFileSync(join(home, ".pi/agent", LIST), "~/work");
+  try {
+    assert.equal(stopsStay(session(work), dir()), true);
+    assert.equal(stopsStay(session(), dir()), false);
+  } finally {
+    rmSync(join(home, ".pi/agent", LIST));
+  }
+});
+
+test("a source that stands and does not read says that stops stay", () => {
+  const dead = join(dir(), "dead"), agent = dir(), gone = dir(), listed = listing("~/none");
+  symlinkSync("/none/at/all", dead);
+  symlinkSync(dead, join(agent, LIST));
+  assert.equal(stopsStay(session(), agent), true, "a list that is a dead link");
+  rmSync(join(agent, LIST));
+  mkdirSync(join(agent, LIST));
+  assert.equal(stopsStay(session(), agent), true, "a list that is a directory");
+  for (const line of ["work", "./work", "~other/work", dead, join(dead, "below")]) assert.equal(stopsStay(session(), listing(line)), true, `the line ${line}`);
+  assert.equal(stopsStay(session(), listed), false);
+  rmSync(gone, { recursive: true });
+  for (const at of [session(gone), session(plain, { header: gone }), session(plain, { manager: gone })]) assert.equal(stopsStay(at, listed), true, "a directory that is gone");
+  const under = dir();
+  assert.equal(within(under, () => { rmSync(under, { recursive: true }); return stopsStay(session(), listed); }), true, "the directory of the process is gone");
+  const stale = { get cwd() { throw new Error("the context is stale"); }, sessionManager: session().sessionManager };
+  assert.equal(stopsStay(stale, listed), true, "a session that does not read");
+});
+
+test("the word that stops stay is asked at each send, and a stop from before it is not sent again", async () => {
+  for (const [at, answers, sent] of [[1, [stop, GOOD], "m"], [2, [stop, stop, GOOD], "mm"], [2, [stop, fault, GOOD], "mm"], [3, [fault, stop, fault, GOOD], "mmm"]]) {
+    let count = 0;
+    const { error, models } = await run((n) => { count = n + 1; return answers[n]; }, { stay: () => count >= at });
+    assert.ok(error instanceof Stopped, `from send ${at}`);
+    assert.equal(models, sent, `from send ${at}`);
+  }
+  let count = 0;
+  assert.equal((await run((n) => { count = n + 1; return [fault, GOOD][n]; }, { stay: () => count >= 1 })).models, "mm");
 });
 
 test("the list of stopped sessions", () => {

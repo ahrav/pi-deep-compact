@@ -56,11 +56,13 @@ export default function deepCompact(pi: ExtensionAPI): void {
   const write = async (event: SessionBeforeCompactEvent, ctx: ExtensionContext) => {
     const { branchEntries, preparation: { tokensBefore } } = event;
     const agentDir = getAgentDir();
-    const stay = stopsStay(agentDir, ctx.cwd);
+    // Asked again at each send, and the first yes holds for the whole compaction.
+    let held = false;
+    const stays = () => (held ||= stopsStay(ctx, agentDir));
     const marks = (entries: readonly SessionEntry[]) => entries.flatMap((entry) => (entry.type === "custom" && entry.customType === ENTRY ? [(entry.data ?? {}) as Partial<Failure>] : []));
     // A stop holds for every branch and every fork, so a move to another one does not send the request again.
     const origin = branchEntries[0]?.id;
-    if (stay && (marks(ctx.sessionManager.getEntries()).some((mark) => mark.stop) || isListed(agentDir, origin))) return failed("the provider stopped a summary of this session, and it is not sent again. Go on in a new session.");
+    if (stays() && (marks(ctx.sessionManager.getEntries()).some((mark) => mark.stop) || isListed(agentDir, origin))) return failed("the provider stopped a summary of this session, and it is not sent again. Go on in a new session.");
     const since = branchEntries.slice(branchEntries.findLastIndex((entry) => entry.type === "compaction") + 1);
     const next = (marks(since).at(-1)?.tokens ?? 0) * 1.1;
     if (event.reason === "threshold" && tokensBefore < next) return failed(`the last summary failed. The next try comes at ${Math.ceil(next)} tokens of context, or by /compact.`);
@@ -99,7 +101,7 @@ export default function deepCompact(pi: ExtensionAPI): void {
         stream: sender({
           stream: (requested, context, options) => registry.streamSimple(requested, context, options),
           next: followers(agentDir, ctx.modelRegistry.getAvailable()),
-          stay,
+          stay: stays,
         }),
         signal: event.signal,
         onProgress: (done, count) => status(`noted ${done} of ${count} stretches`),
@@ -108,7 +110,7 @@ export default function deepCompact(pi: ExtensionAPI): void {
     } catch (error) {
       const stop = error instanceof Stopped;
       // A cancelled compaction leaves no mark, except for a stop that must stay.
-      if (!event.signal.aborted || (stop && stay)) {
+      if (!event.signal.aborted || (stop && stays())) {
         try {
           if (stop) list(agentDir, origin);
         } catch {

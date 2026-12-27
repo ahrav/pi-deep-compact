@@ -1,7 +1,7 @@
 // Runs a real pi process in RPC mode on a session file and compacts it through the extension.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -24,14 +24,16 @@ function session(dir, messages) {
   return file;
 }
 
-async function compactWithPi(messages, { commands = [{ type: "compact" }], fail = "", extension = true } = {}) {
+async function compactWithPi(messages, { commands = [{ type: "compact" }], fail = "", extension = true, prepare = () => ({}) } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "deep-compact-pi-"));
   const agent = join(dir, "agent");
   mkdirSync(agent);
   const log = join(dir, "requests.jsonl");
   const file = session(dir, messages);
+  // What a test lays into the directories, with the directory of the process and settings of the environment.
+  const { cwd = dir, env = {} } = prepare({ dir, agent }) ?? {};
   const args = [PI, "--mode", "rpc", "--no-extensions", "-e", join(ROOT, "tests/scripted-provider.mjs"), ...(extension ? ["-e", ROOT] : []), "--session", file, "--model", "scripted/m", "--thinking", "low"];
-  const child = spawn(process.execPath, args, { cwd: dir, env: { ...process.env, PI_CODING_AGENT_DIR: agent, SCRIPTED_LOG: log, SCRIPTED_FAIL: fail, PI_OFFLINE: "1" }, stdio: ["pipe", "pipe", "pipe"] });
+  const child = spawn(process.execPath, args, { cwd, env: { ...process.env, HOME: dir, PI_STOPS_STAY: "", FILTER_RECOVERY_ORDER: "", ...env, PI_CODING_AGENT_DIR: agent, SCRIPTED_LOG: log, SCRIPTED_FAIL: fail, PI_OFFLINE: "1" }, stdio: ["pipe", "pipe", "pipe"] });
   let stderr = "";
   child.stderr.on("data", (d) => { stderr += d; });
   const responses = [], notes = [];
@@ -91,4 +93,25 @@ test("a second compaction keeps the file lists and the text of the first", async
   assert.ok(requests.every((r) => !r.prompt.includes("OLD SUMMARY")));
   assert.equal(last.details.parts[0], "OLD SUMMARY");
   assert.equal(last.summary.match(/<read-files>/g).length, 1);
+});
+
+test("one source that says so keeps a stopped summary at one send, and one that does not read does too", async () => {
+  const other = mkdtempSync(join(tmpdir(), "deep-compact-other-"));
+  const list = (agent, text) => writeFileSync(join(agent, "stops-stay-dirs.txt"), text);
+  const sources = {
+    "the setting": () => ({ cwd: other, env: { PI_STOPS_STAY: "1" } }),
+    "the session's directory, from a client elsewhere": ({ dir, agent }) => { list(agent, dir); return { cwd: other }; },
+    "the process's directory, with a session from elsewhere": ({ agent }) => { list(agent, other); return { cwd: other }; },
+    "a list that is a dead link": ({ dir, agent }) => symlinkSync(join(dir, "none"), join(agent, "stops-stay-dirs.txt")),
+    "a line that is no whole path": ({ agent }) => list(agent, "work"),
+  };
+  for (const [source, prepare] of Object.entries(sources)) {
+    const { responses, requests, entries } = await compactWithPi(turns(8), { fail: "Keep the rules of the work complete.", prepare, commands: [{ type: "compact" }, { type: "compact" }] });
+    assert.deepEqual(responses.map((r) => r.success), [false, false], source);
+    assert.match(responses[1].error, /not sent again/, source);
+    assert.equal(requests.length, 1, source);
+    assert.deepEqual(entries.filter((e) => e.customType === "compaction-cap").map((e) => e.data.stop), [true], source);
+  }
+  const { requests } = await compactWithPi(turns(8), { fail: "Keep the rules of the work complete.", prepare: ({ dir, agent }) => { list(agent, join(dir, "none")); return { cwd: other }; } });
+  assert.equal(requests.length, 4);
 });
