@@ -299,6 +299,17 @@ test("a stopped request to shorten ends the compaction, and a faulty one is made
   assert.ok((await run(new Error("no model"))).summary.includes("- A Goal kept"));
 });
 
+test("the strongest stop of a compaction ends it, whichever came first", async () => {
+  const ends = { again: { stopReason: "error", errorMessage: "Provider stopped with: content_filtered" }, doubt: "I can't help with that.", closed: { stopReason: "error", errorMessage: "Provider stopped with: refusal" } };
+  for (const [first, second] of [["again", "doubt"], ["again", "closed"], ["doubt", "closed"], ["closed", "again"], ["doubt", "again"]]) {
+    const { stream } = scriptedStream((_, prompt) => (labelOf(prompt) === "TWO" ? new Promise((done) => setTimeout(() => done(ends[second]), 60)) : ends[first]));
+    const kind = [first, second].includes("closed") ? "closed" : "doubt";
+    // Each segment has a sender of its own here, so the fold alone weighs the two.
+    const senders = { ONE: sender({ stream, stay: true }), TWO: sender({ stream, stay: true }) };
+    await assert.rejects(foldCompaction(preparation([big("ONE"), big("TWO")]), options((model, context, more) => senders[labelOf(JSON.stringify(context.messages)) === "TWO" ? "TWO" : "ONE"](model, context, more))), (error) => error instanceof Stopped && error.kind === kind, `${first}, then ${second}`);
+  }
+});
+
 test("a stop beside another failure is the one that is reported, in either order", async () => {
   const stopped = { stopReason: "error", errorMessage: "Provider stopped with: refusal", rawStopReason: "refusal" };
   const bad = { stopReason: "error", errorMessage: "ValidationException: bad request" };

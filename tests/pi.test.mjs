@@ -24,7 +24,7 @@ function session(dir, messages) {
   return file;
 }
 
-async function compactWithPi(messages, { commands = [{ type: "compact" }], fail = "", extension = true, prepare = () => ({}) } = {}) {
+async function compactWithPi(messages, { commands = [{ type: "compact" }], fail = "", error = "", extension = true, prepare = () => ({}) } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "deep-compact-pi-"));
   const agent = join(dir, "agent");
   mkdirSync(agent);
@@ -33,7 +33,7 @@ async function compactWithPi(messages, { commands = [{ type: "compact" }], fail 
   // What a test lays into the directories, with the directory of the process and settings of the environment.
   const { cwd = dir, env = {} } = prepare({ dir, agent }) ?? {};
   const args = [PI, "--mode", "rpc", "--no-extensions", "-e", join(ROOT, "tests/scripted-provider.mjs"), ...(extension ? ["-e", ROOT] : []), "--session", file, "--model", "scripted/m", "--thinking", "low"];
-  const child = spawn(process.execPath, args, { cwd, env: { ...process.env, HOME: dir, PI_STOPS_STAY: "", FILTER_RECOVERY_ORDER: "", ...env, PI_CODING_AGENT_DIR: agent, SCRIPTED_LOG: log, SCRIPTED_FAIL: fail, PI_OFFLINE: "1" }, stdio: ["pipe", "pipe", "pipe"] });
+  const child = spawn(process.execPath, args, { cwd, env: { ...process.env, HOME: dir, PI_STOPS_STAY: "", FILTER_RECOVERY_ORDER: "", ...env, PI_CODING_AGENT_DIR: agent, SCRIPTED_LOG: log, SCRIPTED_FAIL: fail, SCRIPTED_ERROR: error, PI_OFFLINE: "1" }, stdio: ["pipe", "pipe", "pipe"] });
   let stderr = "";
   child.stderr.on("data", (d) => { stderr += d; });
   const responses = [], notes = [];
@@ -106,12 +106,15 @@ test("one source that says so keeps a stopped summary at one send, and one that 
     "a line that is no whole path": ({ agent }) => list(agent, "work"),
   };
   for (const [source, prepare] of Object.entries(sources)) {
-    const { responses, requests, entries } = await compactWithPi(turns(8), { fail: "Keep the rules of the work complete.", prepare, commands: [{ type: "compact" }, { type: "compact" }] });
+    const { responses, requests, entries } = await compactWithPi(turns(8), { fail: "Keep the rules of the work complete.", error: "Provider stopped with: content_filtered", prepare, commands: [{ type: "compact" }, { type: "compact" }] });
     assert.deepEqual(responses.map((r) => r.success), [false, false], source);
     assert.match(responses[1].error, /not sent again/, source);
     assert.equal(requests.length, 1, source);
     assert.deepEqual(entries.filter((e) => e.customType === "compaction-cap").map((e) => e.data.stop), [true], source);
   }
-  const { requests } = await compactWithPi(turns(8), { fail: "Keep the rules of the work complete.", prepare: ({ dir, agent }) => { list(agent, join(dir, "none")); return { cwd: other }; } });
+  const { requests } = await compactWithPi(turns(8), { fail: "Keep the rules of the work complete.", error: "Provider stopped with: content_filtered", prepare: ({ dir, agent }) => { list(agent, join(dir, "none")); return { cwd: other }; } });
   assert.equal(requests.length, 4);
+  const refused = await compactWithPi(turns(8), { fail: "Keep the rules of the work complete.", error: "Provider stopped with: refusal", commands: [{ type: "compact" }, { type: "compact" }] });
+  assert.equal(refused.requests.length, 1);
+  assert.match(refused.responses[1].error, /not sent again/);
 });

@@ -163,9 +163,14 @@ passed on to every request.
 
 - **An ordinary fault**, such as a rate limit or a cut connection: the request goes out up to three more times, then to the
   next model.
-- **A provider stops the request because of its content:** the same words go out up to three more times, then to the next
-  model. Where stops have to stay, the request is sent once, and no later compaction of the session, its source or its forks
-  sends one. `~/.pi/agent/deep-compact-stops.txt` lists these sessions by the id of their first entry.
+- **A provider's content filter or its cyber policy alone stops the request:** the same words go out up to three more times,
+  then to the next model. Where stops have to stay, the request is sent once.
+- **Any other stop** closes the request at its first send, under every setting: a refusal, a guardrail, a second reason beside
+  the two, or a reason that does not read.
+- **What may be a stop** is sent once too: a short answer with no heading, or words of a stop in which the test of
+  `model-fallback.ts` reads none. The same conversation is not sent again, and a later one that has grown is.
+- **Behind a stop that closes or has to stay,** no later compaction of the session, its source or its forks sends a request. Go
+  on in a new session. `~/.pi/agent/deep-compact-stops.txt` lists these sessions by the id of their first entry.
 - **Where stops have to stay:** one of these is enough, and each is asked again at every send.
   - `PI_STOPS_STAY` is set to anything but an empty value or `0`, now or when the extension loaded.
   - `~/.pi/agent/stops-stay-dirs.txt`, or the file of that name in the directory of `PI_CODING_AGENT_DIR`, names, one a

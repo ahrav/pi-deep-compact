@@ -35,6 +35,7 @@ const RESERVE_TOKENS = 50_000;
 const MARGIN_MS = 3_000;
 /** How long a failed compaction waits for its other requests, since one of them can still report a stop. */
 const SETTLE_MS = 1_500;
+const rank = (stop: Stopped) => (stop instanceof Barred ? 0 : ["again", "doubt", "closed"].indexOf(stop.kind) + 1);
 /** The share of the summary that pi's file lists may take. */
 const LISTS_SHARE = 0.1;
 
@@ -246,8 +247,8 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
       return { text: answer.text.trim(), cut: signal.aborted };
     } catch (error) {
       if (error instanceof Stopped) {
-        // A stop of this compaction goes ahead of a bar, since it has to leave its mark.
-        if (!stop || stop instanceof Barred) stop = error;
+        // The strongest stop goes ahead, since it has to leave its mark. A bar leaves none.
+        if (!stop || rank(error) > rank(stop)) stop = error;
         failure.abort();
       }
       if (error instanceof Stopped || hard.aborted || !clock.aborted) throw error;
