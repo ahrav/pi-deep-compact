@@ -65,11 +65,23 @@ export function joinPlainly(notes: readonly string[], headings: readonly string[
     .join("\n\n");
 }
 
-/** The sections of an answer under exactly these headings, or undefined where one of them is missing or empty. */
+/**
+ * The sections of an answer under exactly these headings, or undefined where one of them is missing or empty. A section
+ * that stands twice is joined, one of another group is left to its writer, and one of a name of its own goes under the
+ * section ahead of it.
+ */
 export function pick(answer: string, headings: readonly string[]): string | undefined {
-  const parts = new Map(answer.split(/^(?=## \S)/m).map((part) => [part.split("\n", 1)[0]?.trim(), part.trim()]).reverse() as [string, string][]);
-  const found = headings.map((heading) => parts.get(heading));
-  return found.every((part) => part?.includes("\n")) ? found.join("\n\n") : undefined;
+  const known = GROUPS.flatMap((group) => group.headings);
+  const found = new Map<string, string[]>(headings.map((heading) => [heading, []]));
+  let into: string[] | undefined;
+  for (const part of answer.split(/^(?=## \S)/m)) {
+    const line = part.split("\n", 1)[0]?.trim() ?? "";
+    if (!line.startsWith("## ")) continue;
+    if (known.includes(line)) into = found.get(line);
+    const body = part.slice(part.indexOf("\n") + 1 || part.length).trim();
+    if (body) into?.push(known.includes(line) ? body : `#${line}\n${body}`);
+  }
+  return headings.every((heading) => found.get(heading)?.length) ? headings.map((heading) => `${heading}\n${found.get(heading)?.join("\n")}`).join("\n\n") : undefined;
 }
 
 /** The request for one group of sections. */

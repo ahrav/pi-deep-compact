@@ -2,7 +2,7 @@
  * What follows a request that brings no summary. A provider's stop on the request's content, an ordinary fault, and
  * every other failure have rules of their own, see `sender`.
  */
-import { readFileSync, realpathSync } from "node:fs";
+import { closeSync, openSync, readFileSync, readSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { type AssistantMessage, isRetryableAssistantError, type Model } from "@earendil-works/pi-ai";
@@ -21,7 +21,7 @@ export class TooLong extends Error {}
 const STOP = new RegExp(
   "provider[ _-]{0,3}stopped with: (?!error|malformed)|stopped by the provider|content.{0,3}filter|usage[^a-z0-9]*polic|safeguard|" +
     "safety|classifier|guardrail|blocked|refusal|refused to|sensitive|cyber[ _-]{0,3}polic|high[- ]risk cyber|" +
-    "content management polic|model[ _-]?armor|blocklist|prohibited|recitation|spii",
+    "content management polic|model[ _-]?armor|blocklist|prohibited|recitation|spii|moderation|flagged|inappropriate|content exists risk",
   "i",
 );
 /** Sends of one request on one model: the first and three more. */
@@ -59,6 +59,48 @@ export function stopsStay(agentDir: string, cwd: string, env: NodeJS.ProcessEnv 
   const at = `${real(cwd)}/`;
   const lines = text.split("\n").map((line) => line.trim()).filter((line) => line && !line.startsWith("#"));
   return lines.some((line) => at.startsWith(`${real(line.replace(/^~(?=\/|$)/, homedir())).replace(/\/+$/, "")}/`));
+}
+
+/** True where one of the files holds `text`. A file that stands and cannot be read counts as one that does. */
+export function holds(files: Iterable<string>, text: string): boolean {
+  const block = Buffer.alloc(1 << 20);
+  for (const file of files) {
+    let handle: number | undefined;
+    try {
+      handle = openSync(file, "r");
+      let carry = "";
+      for (let size = readSync(handle, block); size > 0; size = readSync(handle, block)) {
+        const seen = carry + block.toString("latin1", 0, size);
+        if (seen.includes(text)) return true;
+        carry = seen.slice(-text.length);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return true;
+    } finally {
+      if (handle !== undefined) closeSync(handle);
+    }
+  }
+  return false;
+}
+
+/** The files that a session was forked from, nearest first. Each names its own source in its first line. */
+export function* sourcesOf(parent: string | undefined): Generator<string> {
+  const seen = new Set<string>();
+  for (let file = parent; file && !seen.has(file); ) {
+    seen.add(file);
+    yield file;
+    try {
+      const handle = openSync(file, "r");
+      try {
+        const head = Buffer.alloc(1 << 16);
+        file = JSON.parse(head.toString("utf8", 0, readSync(handle, head)).split("\n", 1)[0] ?? "").parentSession;
+      } finally {
+        closeSync(handle);
+      }
+    } catch {
+      return;
+    }
+  }
 }
 
 /**
@@ -116,7 +158,9 @@ export function sender({ stream, next = [], stay = false, baseDelayMs = 2_000 }:
     const size = context.messages.reduce((sum, { content }) => sum + (typeof content === "string" ? content.length : content.reduce((n, part) => n + ("text" in part ? part.text.length : 0), 0)), 0);
     const roomy = next.filter((model) => (model.id !== first.id || model.provider !== first.provider) && (!model.contextWindow || size <= model.contextWindow * 1.2));
     let failure = new Error("no request was sent");
-    for (const model of [first, ...roomy]) {
+    for (const place of [first, ...roomy]) {
+      // Some providers hand a stopped request to another model by themselves. Where stops stay, the request names none.
+      const model = stay && place.compat ? { ...place, compat: { ...place.compat, allowedFallbackModels: [] } } : place;
       for (let sent = 1; sent <= SENDS; sent++) {
         signal.throwIfAborted();
         const running = stream(model, context, options);

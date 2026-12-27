@@ -101,14 +101,14 @@ passed on to every request.
 - **An ordinary fault**, such as a rate limit or a cut connection: the request goes out up to three more times, then to the
   next model.
 - **A provider stops the request because of its content:** the same words go out up to three more times, then to the next
-  model. Where stops have to stay, the request is sent once, and no later compaction of the session sends one. That holds
+  model. Where stops have to stay, the request is sent once, and no later compaction of the session or of its forks sends one. That holds
   where `PI_STOPS_STAY` is set to anything but an empty value or `0`, and at or below each directory that
   `~/.pi/agent/stops-stay-dirs.txt` names, one a line.
 - **The next models** are the words `provider/model` of `FILTER_RECOVERY_ORDER`, else the model ids in the JSON list
   `~/.pi/agent/extensions/model-ladder.json`. Without either, a request stays on its own model.
 - **When no model answers,** the compaction ends as failed, the session goes on with its messages, and pi writes no summary
   of its own. The next automatic try comes when the context has grown by a tenth. `/compact` tries at once.
-- **When you cancel,** nothing is written.
+- **When you cancel,** no summary is written. A stop that arrives with the cancel is still noted where stops have to stay.
 
 ## With other extensions
 

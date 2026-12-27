@@ -190,7 +190,8 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
   /** Text of one request, or what it had by `until`. `cut` tells which. */
   const ask = async (until: number, request: (signal: AbortSignal) => Promise<{ text: string; usage?: Usage }>) => {
     hard.throwIfAborted();
-    if (Date.now() >= until) return { text: "", cut: true };
+    // A timer can fire a millisecond early.
+    if (Date.now() >= until - 1) return { text: "", cut: true };
     const clock = AbortSignal.timeout(Math.max(1, Math.round(until - Date.now())));
     const signal = AbortSignal.any([hard, clock]);
     const asked = request(signal);
@@ -260,7 +261,12 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
     });
     const lost = notes.map((note) => note.lost).filter(Boolean);
     let body: string;
-    if (alone && lost.length === 0) body = notes[0]?.text ?? "";
+    if (alone && lost.length === 0) {
+      body = notes[0]?.text ?? "";
+      const headings = body.split("\n").filter((line) => /^## \S/.test(line)).map((line) => line.trim());
+      // A text past the bound loses the oldest lines of each section, so its last sections stay.
+      if (body.length > room || new Set(headings).size < headings.length) body = GROUPS.map((group) => joinPlainly([body], group.headings, Math.floor((room - 10) * group.share))).join("\n\n");
+    }
     else {
       const all = [...(earlier ? [{ label: "the checkpoint of the time before", text: earlier }] : []), ...notes];
       const claim = room - lost.reduce((sum, line) => sum + line.length + 4, 0) - 4;
@@ -268,14 +274,18 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
         GROUPS.map(async ({ headings, share }) => {
           const limit = Math.floor(claim * share);
           const plain = () => joinPlainly(all.map(({ text }) => text), headings, limit);
-          if (Date.now() >= end) return plain();
-          try {
-            const { text, cut } = await ask(end, async (signal) => {
-              const prompt = joinPrompt(all, headings, limit, headings.includes("## Constraints & Preferences") ? `${JOIN_RULES}${lines}\n` : lines);
+          const joined = (level: CompactArgs[6], length: number) =>
+            ask(end, async (signal) => {
+              const prompt = joinPrompt(all, headings, length, headings.includes("## Constraints & Preferences") ? `${JOIN_RULES}${lines}\n` : lines);
               const context = normalizeContext({ systemPrompt: SYSTEM, messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }] });
-              const reasoning = model.reasoning && effort && effort !== "off" ? { reasoning: effort } : {};
+              const reasoning = model.reasoning && level && level !== "off" ? { reasoning: level } : {};
               const answer = await (await options.stream(model, context, { signal, cacheRetention: "none", ...reasoning })).result();
               return { text: answer.content.map((block) => (block.type === "text" ? block.text : "")).join(""), usage: answer.usage };
+            });
+          try {
+            const { text, cut } = await joined(effort, limit).catch((error: unknown) => {
+              if (error instanceof TooLong) return joined("low", Math.floor(limit / 2));
+              throw error;
             });
             return (cut ? undefined : pick(text, headings)) ?? plain();
           } catch (error) {
@@ -286,7 +296,7 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
       );
       body = [...groups, ...lost.map((line) => `- ${line}`)].join("\n\n");
       if (body.length > room) {
-        const over = groups.map((text, index) => clip(text, Math.floor(claim * (GROUPS[index]?.share ?? 0)) - 4));
+        const over = GROUPS.map(({ headings, share }, index) => joinPlainly([groups[index] ?? ""], headings, Math.floor(claim * share)));
         body = [...over, ...lost.map((line) => `- ${line}`)].join("\n\n");
       }
     }

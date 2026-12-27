@@ -177,7 +177,7 @@ test("a short span takes one request, with the earlier checkpoint in it", async 
 });
 
 test("the summary holds its bound whatever the model writes and however many files were touched", async () => {
-  const long = (heading) => `${heading}\n${"- a line of the notes\n".repeat(9_000)}`;
+  const long = (heading) => `${heading}\n${Array.from({ length: 9_000 }, (_, i) => `- line ${i} of the notes`).join("\n")}`;
   const touched = Array.from({ length: 2_000 }, (_, i) => `/some/long/path/to/a/file-${i}.ts`);
   for (const maxChars of [4_000, 30_000, 40_000]) for (const messages of [[user("a")], [big("ONE"), big("TWO")]]) {
     const { stream } = scriptedStream((_, prompt) => (isJoin(prompt) ? asked(prompt) : HEADINGS).map(long).join("\n"));
@@ -287,6 +287,36 @@ test("a join gives its own sections alone, and one that leaves a section out is 
   for (const heading of headings) assert.ok(plain.summary.includes(`- TWO ${heading.slice(3)}`), heading);
   // A heading with nothing below it counts as left out.
   assert.equal(pick("## Goal\n\n## Progress\n- x", ["## Goal", "## Progress"]), undefined);
+});
+
+test("a text of one request keeps its last sections past the bound, and joins a section that stands twice", async () => {
+  const long = HEADINGS.map((heading) => `${heading}\n${"- a line of the notes\n".repeat(900)}- last of ${heading.slice(3)}`).join("\n\n");
+  const out = await foldCompaction(preparation([user("a")]), options(scriptedStream([long]).stream, { maxChars: 20_000 }));
+  assert.ok(out.summary.length <= 20_000);
+  for (const heading of HEADINGS) { assert.equal(out.summary.split(`${heading}\n`).length, 2, heading); assert.ok(out.summary.includes(`- last of ${heading.slice(3)}`), heading); }
+  const twice = await foldCompaction(preparation([user("a")]), options(scriptedStream(["## Goal\n- one\n\n## Progress\n- x\n\n## Goal\n- two"]).stream));
+  assert.equal(twice.summary.split("## Goal\n").length, 2);
+  assert.ok(twice.summary.includes("- one\n- two"));
+});
+
+test("a join keeps a section of a name of its own, and leaves the sections of the others", () => {
+  assert.equal(pick("intro\n## Critical Context\n- a\n## Environment\n- port 8080\n## Goal\n- not mine\n### x\n## Critical Context\n- b", ["## Critical Context"]), "## Critical Context\n- a\n### Environment\n- port 8080\n- b");
+});
+
+test("a join that ends on its length is asked for once more, and then made from the notes", async () => {
+  for (const times of [1, 9]) {
+    const seen = {};
+    const { stream, requests } = scriptedStream((i, prompt) => { if (!isJoin(prompt)) return both(i, prompt); const key = asked(prompt)[0]; seen[key] = (seen[key] ?? 0) + 1; return seen[key] <= times ? { stopReason: "length" } : both(i, prompt); });
+    const out = await foldCompaction(preparation([big("ONE"), big("TWO")]), options(sender({ stream })));
+    assert.equal(requests.filter((r) => isJoin(r.prompt)).length, 2 * GROUPS.length);
+    assert.ok(out.summary.includes(times === 1 ? "- joined" : "- TWO Goal"));
+  }
+});
+
+test("notes that end on their length twice fail the compaction", async () => {
+  const { stream, requests } = scriptedStream(() => ({ stopReason: "length" }));
+  await assert.rejects(foldCompaction(preparation([user("a")]), options(sender({ stream }))), /length/);
+  assert.equal(requests.length, 2);
 });
 
 test("the plain join leaves a sub-heading with its lines", () => {

@@ -11,12 +11,12 @@ const SUMMARY = "## Goal\n- one";
 let agentDir;
 beforeEach(() => { agentDir = mkdtempSync(join(tmpdir(), "deep-compact-")); process.env.PI_CODING_AGENT_DIR = agentDir; delete process.env.PI_STOPS_STAY; delete process.env.FILTER_RECOVERY_ORDER; });
 
-function setup(answers, { model = MODEL, models = {}, cwd = agentDir } = {}) {
+function setup(answers, { model = MODEL, models = {}, cwd = agentDir, parentSession } = {}) {
   const handlers = {}, asks = {}, entries = [];
   deepCompact({ on: (name, handler) => { handlers[name] = handler; }, events: { on: (name, handler) => { asks[name] = handler; } }, appendEntry: (type, data) => entries.push({ type: "custom", customType: type, data }) });
   const { stream, requests } = scriptedStream(answers);
   const notes = [], status = [];
-  const ctx = { model, cwd, sessionManager: { getSessionFile: () => "/s/session.jsonl", getEntries: () => entries }, ui: { notify: (text, type) => notes.push([type, text]), setStatus: (key, text) => status.push(text) }, modelRegistry: { find: (provider, id) => models[`${provider}/${id}`], getAvailable: () => Object.values(models), streamSimple: stream } };
+  const ctx = { model, cwd, sessionManager: { getSessionFile: () => "/s/session.jsonl", getEntries: () => entries, getHeader: () => ({ parentSession }) }, ui: { notify: (text, type) => notes.push([type, text]), setStatus: (key, text) => status.push(text) }, modelRegistry: { find: (provider, id) => models[`${provider}/${id}`], getAvailable: () => Object.values(models), streamSimple: stream } };
   return { handlers, asks, entries, ctx, requests, notes, status, run: (event = {}) => handlers.session_before_compact({ preparation: preparation([user("a")]), branchEntries: [], signal: new AbortController().signal, reason: "manual", willRetry: false, ...event }, ctx) };
 }
 
@@ -194,4 +194,17 @@ test("elsewhere a stop on every model is a failure like any other: /compact trie
 test("a mark with no data stands in nobody's way", async () => {
   const s = setup([SUMMARY]);
   assert.equal((await s.run({ ...at(1_000), branchEntries: [{ type: "custom", customType: "compaction-cap" }] })).compaction.summary, SUMMARY);
+});
+
+test("where stops stay, a fork of a session with a stopped summary sends none", async () => {
+  process.env.PI_STOPS_STAY = "1";
+  const file = (name, parentSession, ...entries) => { const path = join(agentDir, name); writeFileSync(path, [{ type: "session", parentSession }, ...entries].map((e) => JSON.stringify(e)).join("\n")); return path; };
+  const first = file("first.jsonl", undefined, { type: "custom", customType: "compaction-cap", data: { stop: true, tokens: 5 }, id: "a" });
+  const second = file("second.jsonl", first), clean = file("clean.jsonl", undefined, { type: "custom", customType: "compaction-cap", data: { stop: false, tokens: 5 } });
+  for (const parentSession of [first, second, agentDir]) {
+    const s = setup([SUMMARY], { parentSession });
+    assert.match(fails(await s.run()), /not sent again/);
+    assert.equal(s.requests.length, 0);
+  }
+  for (const parentSession of [clean, join(agentDir, "gone.jsonl")]) assert.equal((await setup([SUMMARY], { parentSession }).run()).compaction.summary, SUMMARY);
 });

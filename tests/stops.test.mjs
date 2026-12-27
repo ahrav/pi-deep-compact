@@ -22,7 +22,7 @@ async function run(answers, more = {}, signal = new AbortController().signal) {
 }
 
 test("where stops stay, a stopped request is sent once and on one model, in each form of a stop", async () => {
-  const forms = [stop, { ...stop, errorMessage: "An unknown error occurred", rawStopReason: "guardrail_intervened" }, { stopReason: "error", errorMessage: "Provider stopped with: content_filtered. Internal server error, please retry" }, { stopReason: "error", errorMessage: "This request violates our usage policies" }, "I can't help with that."];
+  const forms = [stop, { ...stop, errorMessage: "An unknown error occurred", rawStopReason: "guardrail_intervened" }, { stopReason: "error", errorMessage: "Provider stopped with: content_filtered. Internal server error, please retry" }, { stopReason: "error", errorMessage: "This request violates our usage policies" }, { stopReason: "error", errorMessage: "403 this model requires moderation and your input was flagged" }, { stopReason: "error", errorMessage: "Content Exists Risk" }, "I can't help with that."];
   for (const form of forms) {
     const { error, models } = await run([form, GOOD], { stay: true });
     assert.ok(error instanceof Stopped, JSON.stringify(form));
@@ -62,6 +62,16 @@ test("an answer that ends on its length goes back to the caller", async () => {
   const { error, models } = await run([{ stopReason: "length" }, GOOD]);
   assert.ok(error instanceof TooLong);
   assert.equal(models, "m");
+});
+
+test("where stops stay, a provider gets no other model to hand the request to", async () => {
+  for (const stay of [true, false]) {
+    const { stream, requests } = scriptedStream([GOOD]);
+    const model = { ...MODEL, compat: { allowedFallbackModels: [{ provider: "p", model: "x" }], other: 1 } };
+    await sender({ stream, stay })(model, context, {});
+    assert.deepEqual(requests[0].model.compat, stay ? { allowedFallbackModels: [], other: 1 } : model.compat);
+    assert.equal(model.compat.allowedFallbackModels.length, 1);
+  }
 });
 
 test("the same model of another provider is another model", async () => {
