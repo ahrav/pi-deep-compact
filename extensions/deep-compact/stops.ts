@@ -8,12 +8,19 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { type AssistantMessage, isRetryableAssistantError, type Model } from "@earendil-works/pi-ai";
 import { type compact, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { goesAgain } from "./again.ts";
 
 export type Stream = NonNullable<Parameters<typeof compact>[7]>;
 type AnyModel = Model<any>;
 
-/** A provider stopped the request because of its content. */
-export class Stopped extends Error {}
+/** A provider stopped the request because of its content. Where `closed`, the request goes out no more, whatever the settings say. */
+export class Stopped extends Error {
+  readonly closed: boolean;
+  constructor(message: string, closed = false) {
+    super(message);
+    this.closed = closed;
+  }
+}
 
 /** A stop from before keeps the request from being sent. It brings no new stop, so it leaves no mark. */
 export class Barred extends Stopped {}
@@ -161,20 +168,22 @@ export function stopsStay(ctx: Session, agentDir: () => string = getAgentDir): b
 
 /**
  * The sessions with a stopped summary, by the id of their first entry. A fork keeps that id, so the list covers a session,
- * its source and each other fork of it. A list that stands and cannot be read covers every session.
+ * its source and each other fork of it. The word `closed` behind an id marks a stop that holds under every setting. A list
+ * that stands and cannot be read covers every session.
  */
 const listOf = (agentDir: string) => join(agentDir, "deep-compact-stops.txt");
 
-export function isListed(agentDir: string, id: string | undefined): boolean {
+export function isListed(agentDir: string, id: string | undefined, closed = false): boolean {
   try {
-    return id !== undefined && (textAt(listOf(agentDir)) ?? "").split("\n").includes(id);
+    const lines = id === undefined ? [] : (textAt(listOf(agentDir)) ?? "").split("\n");
+    return lines.includes(`${id} closed`) || (!closed && lines.includes(id ?? ""));
   } catch {
     return true;
   }
 }
 
-export function list(agentDir: string, id: string | undefined): void {
-  if (id !== undefined) appendFileSync(listOf(agentDir), `${id}\n`);
+export function list(agentDir: string, id: string | undefined, closed = false): void {
+  if (id !== undefined) appendFileSync(listOf(agentDir), `${id}${closed ? " closed" : ""}\n`);
 }
 
 /**
@@ -220,8 +229,8 @@ export interface SenderOptions {
 /**
  * A stream function that gives the first good answer to a request. The words of the request stay as they are.
  *
- * - A stop: with `stay` it ends all sending. Else the request goes out up to three more times on the same model, then
- *   to the next model that has room for it.
+ * - A stop: with `stay` it ends all sending, and so does each stop that `goesAgain` does not name. Else the request goes out
+ *   up to three more times on the same model, then to the next model that has room for it.
  * - An ordinary fault, such as a limit or a cut connection: up to three more times with a growing wait, then the next model.
  * - An answer that ends on its length: `TooLong`, so that the caller asks for less.
  * - Any other failure: the next model.
@@ -231,12 +240,12 @@ export interface SenderOptions {
 export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_000 }: SenderOptions): Stream {
   let test: Promise<Reads> | undefined;
   const stays = () => (typeof stay === "function" ? stay() : stay);
-  const stoppedBy = (answer: AssistantMessage) => new Stopped(`the provider stopped the summary (${answer.errorMessage ?? answer.rawStopReason ?? "the model declined"})`);
+  const stoppedBy = (answer: AssistantMessage) => new Stopped(`the provider stopped the summary (${answer.errorMessage ?? answer.rawStopReason ?? "the model declined"})`, !goesAgain(answer));
   /** Each request that brought no summary. The word that stops stay can come later, in a wait or beside an abort, and a stop from before it counts then. */
   const ends: { answer: AssistantMessage; text: string; stop: boolean }[] = [];
   const hold = (reads: Reads) => {
     // An end in doubt is a stop only where stops stay, so it is read again. A stop remains one.
-    const end = stays() && ends.find(({ answer, text, stop }) => stop || isStop(answer, text, reads));
+    const end = ends.find(({ answer, stop }) => stop && !goesAgain(answer)) ?? (stays() ? ends.find(({ answer, text, stop }) => stop || isStop(answer, text, reads)) : undefined);
     if (end) {
       end.stop = true;
       throw stoppedBy(end.answer);

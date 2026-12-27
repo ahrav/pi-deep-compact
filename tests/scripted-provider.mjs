@@ -20,7 +20,7 @@ export default function (pi) {
       const prompt = context.messages.filter((m) => m.role === "user").map((m) => (typeof m.content === "string" ? m.content : m.content.map((b) => b.text ?? "").join(""))).join("\n");
       appendFileSync(process.env.SCRIPTED_LOG, `${JSON.stringify({ prompt, reasoning: options?.reasoning })}\n`);
       const fail = process.env.SCRIPTED_FAIL && prompt.includes(process.env.SCRIPTED_FAIL);
-      const message = { role: "assistant", content: [{ type: "text", text: `${sections(prompt).join("\n- SUMMARY\n\n")}\n- SUMMARY ${++count}` }], api: "scripted", provider: "scripted", model: model.id, usage, stopReason: fail ? "error" : "stop", timestamp: Date.now(), ...(fail ? { errorMessage: "ValidationException: scripted refusal" } : {}) };
+      const message = { role: "assistant", content: [{ type: "text", text: `${sections(prompt).join("\n- SUMMARY\n\n")}\n- SUMMARY ${++count}` }], api: "scripted", provider: "scripted", model: model.id, usage, stopReason: fail ? "error" : "stop", timestamp: Date.now(), ...(fail ? { errorMessage: process.env.SCRIPTED_ERROR || "ValidationException: scripted refusal" } : {}) };
       const stream = createAssistantMessageEventStream();
       queueMicrotask(() => { stream.push({ type: "start", partial: message }); stream.push(fail ? { type: "error", reason: "error", error: message } : { type: "done", reason: "stop", message }); stream.end(); });
       return stream;

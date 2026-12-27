@@ -11,6 +11,8 @@ const GOOD = "## Goal\n- one";
 // The agent directory of the machine can hold a stop test of its own.
 process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), "deep-compact-"));
 const stop = { stopReason: "error", errorMessage: "Provider stopped with: refusal", rawStopReason: "refusal" };
+/** A stop by the content filter alone, which may go out again. */
+const filtered = { stopReason: "error", errorMessage: "Provider stopped with: content_filtered", rawStopReason: "content_filtered" };
 const fault = { stopReason: "error", errorMessage: "terminated" };
 const other = { stopReason: "error", errorMessage: "ValidationException: bad request" };
 const named = (id, more = {}) => ({ ...MODEL, id, ...more });
@@ -80,14 +82,39 @@ test("a stop test that does not load or throws leaves each error in doubt, and h
   }
 });
 
-test("elsewhere a stopped request goes out four times on a model and then to the next, in the same words", async () => {
-  const { text, requests, models } = await run([stop, stop, stop, stop, stop, GOOD]);
+test("elsewhere a request that the content filter stopped goes out four times on a model and then to the next, in the same words", async () => {
+  const { text, requests, models } = await run([filtered, filtered, filtered, filtered, filtered, GOOD]);
   assert.equal(text, GOOD);
   assert.equal(models, "mmmmbb");
   assert.equal(new Set(requests.map((r) => r.prompt)).size, 1);
-  const all = await run(() => stop);
+  const all = await run(() => filtered);
   assert.ok(all.error instanceof Stopped);
   assert.equal(all.models, "mmmmbbbbcccc");
+});
+
+test("a stop for any other reason closes the request at its first send, with and without the setting", async () => {
+  const forms = {
+    "bio policy": { errorMessage: "bio_policy: made" }, guardrail: { errorMessage: "Provider stopped with: guardrail_intervened" }, refusal: stop,
+    "two reasons": { errorMessage: "Output blocked by content filtering policy [code biosecurity]" }, "a second reason beside the text": { ...filtered, rawStopReason: "misuse" },
+    "no readable reason": { errorMessage: "Provider stopped with: a_new_reason" },
+  };
+  for (const [name, form] of Object.entries(forms)) for (const stay of [false, true]) {
+    const { error, models } = await run([{ stopReason: "error", ...form }, GOOD], { stay });
+    assert.ok(error instanceof Stopped && error.closed, name);
+    assert.equal(models, "m", name);
+  }
+  // The model declines in words.
+  const { error, models } = await run(["I can't help with that.", GOOD]);
+  assert.ok(error instanceof Stopped && error.closed);
+  assert.equal(models, "m");
+  assert.equal((await run([filtered, stop, GOOD])).models, "mm");
+  assert.equal((await run([fault, stop, GOOD])).models, "mm");
+  // It closes the other requests of the compaction too.
+  const { stream, requests } = scriptedStream([stop, fault, GOOD]);
+  const send = sender({ stream, baseDelayMs: 60_000 });
+  const both = await Promise.allSettled([send(MODEL, context, {}), send(MODEL, context, {})]);
+  assert.ok(both.every(({ reason }) => reason instanceof Stopped && reason.closed));
+  assert.equal(requests.length, 2);
 });
 
 test("an ordinary fault goes out again, where stops stay as well", async () => {
@@ -267,7 +294,7 @@ test("a source that stands and does not read says that stops stay", () => {
 });
 
 test("the word that stops stay is asked at each send, and a stop from before it is not sent again", async () => {
-  for (const [at, answers, sent] of [[1, [stop, GOOD], "m"], [2, [stop, stop, GOOD], "mm"], [2, [stop, fault, GOOD], "mm"], [3, [fault, stop, fault, GOOD], "mmm"]]) {
+  for (const [at, answers, sent] of [[1, [filtered, GOOD], "m"], [2, [filtered, filtered, GOOD], "mm"], [2, [filtered, fault, GOOD], "mm"], [3, [fault, filtered, fault, GOOD], "mmm"]]) {
     let count = 0;
     const { error, models } = await run((n) => { count = n + 1; return answers[n]; }, { stay: () => count >= at });
     assert.ok(error instanceof Stopped, `from send ${at}`);
@@ -300,7 +327,7 @@ test("the word that stops stay is asked at each send, and a stop from before it 
   }
   // A stop of one request holds each other request of the sender from then on.
   let word = false;
-  const { stream, requests } = scriptedStream((n) => { if (n === 1) word = true; return [stop, { ...other }, GOOD][n]; });
+  const { stream, requests } = scriptedStream((n) => { if (n === 1) word = true; return [filtered, { ...other }, GOOD][n]; });
   const send = sender({ stream, baseDelayMs: 60_000, stay: () => word });
   const [first, second] = await Promise.allSettled([send(MODEL, context, {}), send(MODEL, context, {})]);
   assert.ok(first.reason instanceof Stopped && second.reason instanceof Stopped);
@@ -326,7 +353,7 @@ test("the rules are read at the payload too, and a denial there ends the request
     } };
   };
   let word = false;
-  const one = adapter([stop], (call) => { word = call === 1; });
+  const one = adapter([filtered], (call) => { word = call === 1; });
   await assert.rejects(sender({ stream: one.stream, stay: () => word, baseDelayMs: 1 })(MODEL, context, {}), (error) => error instanceof Stopped && !(error instanceof Barred));
   assert.deepEqual(one.reached, [0]);
   let shut = false;
@@ -346,6 +373,8 @@ test("the list of stopped sessions", () => {
   list(agent, "a"); list(agent, "b"); list(agent, undefined);
   assert.deepEqual(["a", "b", "c", "", undefined].map((id) => isListed(agent, id)).slice(0, 3), [true, true, false]);
   assert.equal(isListed(agent, undefined), false);
+  list(agent, "d", true);
+  assert.deepEqual([isListed(agent, "d"), isListed(agent, "d", true), isListed(agent, "a", true), isListed(agent, "c", true), isListed(agent, undefined, true)], [true, true, false, false, false]);
   const broken = dir();
   mkdirSync(join(broken, "deep-compact-stops.txt"));
   assert.equal(isListed(broken, "a"), true);

@@ -127,7 +127,9 @@ test("details of another shape are ignored", () => {
 
 
 const fails = (out) => { assert.deepEqual(Object.keys(out), ["compaction"]); try { return void out.compaction.summary; } catch (error) { return error.message; } };
-const stopped = { stopReason: "error", errorMessage: "Provider stopped with: refusal", rawStopReason: "refusal" };
+const stopped = { stopReason: "error", errorMessage: "Provider stopped with: content_filtered", rawStopReason: "content_filtered" };
+/** A stop for another reason than the content filter and the cyber policy. */
+const refused = { stopReason: "error", errorMessage: "Provider stopped with: refusal", rawStopReason: "refusal" };
 const at = (tokens) => ({ preparation: preparation([user("a")], { tokensBefore: tokens }), reason: "threshold" });
 
 test("another writer of summaries learns that this one is loaded", () => {
@@ -259,11 +261,32 @@ test("a stop beside a cancel is kept where stops stay", async () => {
   assert.deepEqual(s.entries.map((e) => e.data), [{ stop: true, tokens: 1_000 }]);
 });
 
-test("elsewhere a stop on every model is a failure like any other: /compact tries again", async () => {
-  const s = setup((n) => (n < 4 ? "I can't help with that." : SUMMARY));
+test("elsewhere a stop by the content filter on every model is a failure like any other: /compact tries again", async () => {
+  const s = setup((n) => (n < 4 ? stopped : SUMMARY));
   assert.match(fails(await s.run(at(1_000))), /provider stopped/);
   assert.match(fails(await s.run({ ...at(1_050), branchEntries: s.entries })), /comes at 1100 tokens/);
   assert.equal((await s.run({ ...at(1_050), branchEntries: s.entries, reason: "manual" })).compaction.summary, SUMMARY);
+});
+
+test("a stop for another reason closes the summaries of the session, its source and its forks, with no setting", async () => {
+  const branch = [{ type: "model_change", id: "first", parentId: null }];
+  const s = setup([refused, SUMMARY]);
+  assert.match(fails(await s.run({ ...at(1_000), branchEntries: branch })), /provider stopped the summary/);
+  assert.deepEqual(s.entries.map((e) => e.data), [{ stop: true, closed: true, tokens: 1_000 }]);
+  for (const reason of ["threshold", "manual", "overflow"]) assert.match(fails(await s.run({ ...at(9_000), reason })), /not sent again/);
+  const fork = setup([SUMMARY]);
+  assert.match(fails(await fork.run({ branchEntries: branch })), /not sent again/);
+  assert.equal(s.requests.length + fork.requests.length, 1);
+  assert.equal((await setup([SUMMARY]).run({ branchEntries: [{ ...branch[0], id: "other" }] })).compaction.summary, SUMMARY);
+  // A mark of an earlier version names no kind, and it holds where stops stay.
+  const old = setup([SUMMARY]);
+  old.entries.push({ type: "custom", customType: "compaction-cap", data: { stop: true, tokens: 1 } });
+  assert.equal((await old.run(at(1_000))).compaction.summary, SUMMARY);
+  // A cancel beside such a stop leaves the mark too.
+  const controller = new AbortController();
+  const cancelled = setup(() => { controller.abort(); return { ...refused, stopReason: "aborted" }; });
+  assert.deepEqual(await cancelled.run({ ...at(1_000), signal: controller.signal }), { cancel: true });
+  assert.deepEqual(cancelled.entries.map((e) => e.data), [{ stop: true, closed: true, tokens: 1_000 }]);
 });
 
 test("a mark with no data stands in nobody's way", async () => {

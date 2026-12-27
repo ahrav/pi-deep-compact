@@ -12,7 +12,7 @@ import { Barred, followers, isListed, list, Stopped, sender, stopsStay } from ".
 const STATUS_KEY = "deep-compact";
 /** The entry that a failure leaves in the session. An older bounded writer of summaries left the same one. */
 const ENTRY = "compaction-cap";
-type Failure = { stop: boolean; tokens: number };
+type Failure = { stop: boolean; closed?: boolean; tokens: number };
 
 const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter((item) => typeof item === "string") : []);
 
@@ -63,7 +63,11 @@ export default function deepCompact(pi: ExtensionAPI): void {
     const marks = (entries: readonly SessionEntry[]) => entries.flatMap((entry) => (entry.type === "custom" && entry.customType === ENTRY ? [(entry.data ?? {}) as Partial<Failure>] : []));
     // A stop holds for every branch and every fork, so a move to another one does not send the request again.
     const origin = branchEntries[0]?.id;
-    const barred = () => stays() && (marks(session.sessionManager.getEntries()).some((mark) => mark.stop) || isListed(agentDir, origin));
+    // A closed stop holds under every setting, any other one where stops stay.
+    const barred = () => {
+      const closed = !stays();
+      return marks(session.sessionManager.getEntries()).some((mark) => mark.stop && (mark.closed || !closed)) || isListed(agentDir, origin, closed);
+    };
     const BARRED = "the provider stopped a summary of this session, and it is not sent again. Go on in a new session.";
     if (barred()) return failed(BARRED);
     const since = branchEntries.slice(branchEntries.findLastIndex((entry) => entry.type === "compaction") + 1);
@@ -117,14 +121,14 @@ export default function deepCompact(pi: ExtensionAPI): void {
     } catch (error) {
       const stop = error instanceof Stopped;
       // A cancelled compaction leaves no mark, except for a stop that must stay.
-      if (!(error instanceof Barred) && (!event.signal.aborted || (stop && stays()))) {
+      if (!(error instanceof Barred) && (!event.signal.aborted || (stop && (error.closed || stays())))) {
         try {
-          if (stop) list(agentDir, origin);
+          if (stop) list(agentDir, origin, error.closed);
         } catch {
           // The entry below holds the stop for this session.
         }
         try {
-          pi.appendEntry(ENTRY, { stop, tokens: tokensBefore } satisfies Failure);
+          pi.appendEntry(ENTRY, { stop, ...(stop && error.closed ? { closed: true } : {}), tokens: tokensBefore } satisfies Failure);
         } catch {
           // The end below stands where the session takes no entry.
         }
