@@ -172,7 +172,7 @@ passed on to every request.
     line, the directory of the session, that of the pi process, or one above either. The two differ where pi resumes a
     session from another directory.
   - A list, a line of it or one of these directories stands and does not read, such as a dead link or a line that is no
-    whole path. A line of a directory that the machine lacks holds that directory alone.
+    whole path or holds `..`. A line of a directory that the machine lacks holds that directory alone.
 - **What counts as a stop:** the stop reasons and error texts that this extension knows. Where
   `~/.pi/agent/extensions/model-fallback.ts` stands and exports `stopped(message)`, that test counts too. Where stops have to stay and that file does not load,
   each error counts as a stop, since nobody can say what it was.

@@ -4,7 +4,7 @@
  */
 import { appendFileSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { type AssistantMessage, isRetryableAssistantError, type Model } from "@earendil-works/pi-ai";
 import { type compact, getAgentDir } from "@earendil-works/pi-coding-agent";
@@ -98,7 +98,7 @@ const says = (value: string | undefined) => !["", "0"].includes(value ?? "");
 const saidAtLoad = says(process.env.PI_STOPS_STAY);
 type Session = { cwd: string; sessionManager: { getCwd(): string; getHeader(): { cwd?: string } | null } };
 
-/** The path as the kernel follows it. The other form of this call takes `..` out of the words first. */
+/** The path as the kernel follows it, also through a link whose target holds `..`. */
 const real = realpathSync.native;
 
 /** The text of a file, or undefined where none stands. A link that leads nowhere and a file that does not read throw. */
@@ -114,25 +114,25 @@ const textAt = (file: string): string | undefined => {
   }
 };
 
-/** The real path of a directory that this host may lack. The part of it that stands has to read. */
-const follow = (path: string): string => {
+/** A whole path. One with `..` can mean two directories, one by its words and one behind a link, so it does not read. */
+const whole = (path: string): string => {
+  if (!isAbsolute(path) || path.split(sep).includes("..")) throw new Error("the path is no whole path");
+  return resolve(path);
+};
+
+/** The paths of a line of the list: its own words and its real path. A line may name a directory that this host lacks, and the part of it that stands has to read. */
+const pathsOf = (line: string): string[] => {
+  const path = whole(line.replace(/^~(?=\/|$)/, homedir()));
   let stands = path;
   while (!lstatSync(stands, { throwIfNoEntry: false }) && dirname(stands) !== stands) stands = dirname(stands);
-  return resolve(real(stands), `./${path.slice(stands.length)}`);
+  return [path, join(real(stands), relative(stands, path))];
 };
 
-/** The directories that a line of the list can mean: its own words, and the real path with `..` behind a link read by the words and by the kernel. */
-const pathsOf = (line: string): string[] => {
-  const path = line.replace(/^~(?=\/|$)/, homedir()).replace(/(?<=.)\/+$/, "");
-  if (!isAbsolute(path)) throw new Error("the line names no whole path");
-  return [resolve(path), follow(resolve(path)), follow(path)];
-};
-
-/** A directory and each one above it: by its words with `..` taken out, by its words as they are, which the kernel follows, and by the real path of each. */
+/** A directory and each one above it, by its own words and by the real path of each. */
 const upFrom = (dir: string): string[] => {
   if (!statSync(dir).isDirectory()) throw new Error("the path names no directory");
   const up = (path: string): string[] => [path, ...(dirname(path) === path ? [] : up(dirname(path)))];
-  const own = [...up(resolve(dir)), ...up(dir)];
+  const own = up(whole(dir));
   return [...own, ...own.flatMap((path) => up(real(path)))];
 };
 

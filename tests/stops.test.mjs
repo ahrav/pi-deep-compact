@@ -201,11 +201,6 @@ test("stops stay by each directory of a session, by that of the process, and by 
     assert.equal(within(below, () => stopsStay(session(), () => agent)), true, `the process under ${line}`);
     assert.equal(stopsStay(session(plain, { header: null }), () => agent), false);
   }
-  // `..` behind a link leaves the directory that the link leads to, as in the file system.
-  const far = join(dir(), "far");
-  symlinkSync(below, far);
-  for (const line of [`${far}/..`, `${far}/../in`, `${far}/../in/`, `${far}/../in/.`]) assert.equal(stopsStay(session(below), () => listing(line)), true, line);
-  assert.equal(stopsStay(session(), () => listing(`${far}/../none`)), false);
   assert.equal(stopsStay(session(), () => listing("/")), true);
   // A link below the listed directory leads out of it, and the way to it goes through a link to that directory.
   const out = join(work, "out"), alias = join(dir(), "alias");
@@ -213,20 +208,10 @@ test("stops stay by each directory of a session, by that of the process, and by 
   symlinkSync(work, alias);
   for (const at of [out, join(alias, "out")]) assert.equal(stopsStay(session(at), () => listing(work)), true, at);
   // The same behind a link to a directory below the listed one.
-  const entry = join(dir(), "entry"), base = dir(), legacy = dir();
+  const entry = join(dir(), "entry");
   symlinkSync(below, entry);
   symlinkSync(plain, join(below, "out"));
   assert.equal(stopsStay(session(join(entry, "out")), () => listing(work)), true);
-  // By its words such a line can name another directory than by the kernel, and both are held.
-  symlinkSync(below, join(base, "current"));
-  symlinkSync(legacy, join(base, "work"));
-  mkdirSync(join(work, "work"));
-  for (const at of [legacy, join(work, "work")]) assert.equal(stopsStay(session(at), () => listing(`${base}/current/../work`)), true, at);
-  // A header can hold such a path as well.
-  for (const line of [join(work, "work"), legacy, join(base, "work")]) assert.equal(stopsStay(session(plain, { header: `${base}/current/../work` }), () => listing(line)), true, line);
-  symlinkSync(plain, join(work, "work", "out"));
-  mkdirSync(join(legacy, "out"));
-  assert.equal(stopsStay(session(plain, { header: `${base}/current/../work/out` }), () => listing(join(work, "work"))), true);
   mkdirSync(`${work}-other`);
   for (const agent of [listing(`${work}-other`), listing(join(work, "none"), "~/none", `# ${work}`), listing("# no directory", ""), dir()]) assert.equal(within(work, () => stopsStay(session(work), () => agent)), false);
 });
@@ -259,12 +244,17 @@ test("a source that stands and does not read says that stops stay", () => {
   chmodSync(join(shut, LIST), 0);
   // Root reads every file.
   if (process.getuid() !== 0) assert.equal(stopsStay(session(), () => shut), true, "a list with no right to read it");
-  for (const line of ["work", "./work", "~other/work", dead, `${dead}/`, join(dead, "below"), `${dead}/../work`]) assert.equal(stopsStay(session(), () => listing(line)), true, `the line ${line}`);
+  for (const line of ["work", "./work", "~other/work", dead, `${dead}/`, join(dead, "below"), `${dead}/../work`, `${plain}/../work`, "/.."]) assert.equal(stopsStay(session(), () => listing(line)), true, `the line ${line}`);
   assert.equal(stopsStay(session(), () => listed), false);
   rmSync(gone, { recursive: true });
   for (const at of [session(gone), session(plain, { header: gone }), session(plain, { manager: gone })]) assert.equal(stopsStay(at, () => listed), true, "a directory that is gone");
   const under = dir();
   assert.equal(within(under, () => { rmSync(under, { recursive: true }); return stopsStay(session(), () => listed); }), true, "the directory of the process is gone");
+  // Such a path can mean two directories, so neither is taken.
+  mkdirSync(join(plain, "sub"));
+  assert.equal(stopsStay(session(plain, { header: `${plain}/sub/..` }), () => listed), true, "a header with .. in it");
+  assert.equal(stopsStay(session(`${plain}/./sub/`), () => listing(`${plain}/a..b`)), false);
+  assert.equal(stopsStay(session(`${plain}/./sub/`), () => listing(`${plain}/./sub`)), true);
   const file = join(dir(), "file");
   writeFileSync(file, "");
   assert.equal(stopsStay(session(file), () => listed), true, "a directory whose place a file took");
