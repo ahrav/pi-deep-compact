@@ -111,7 +111,7 @@ function stopOf(answer: AssistantMessage, text: string, reads: Reads): Kind | un
   const judged = [read, { ...read, stopReason: "stop", stopReasons } as AssistantMessage].map(reads);
   if (judged.includes(true)) return "closed";
   // The words here are wider than those of the other test, so where that one reads no stop there is a doubt, and so there is beside a limit.
-  if (unknown || STOP.test(`${rawStopReason} ${errorMessage}`) || NAMED.test(errorMessage ?? "")) return judged.includes(false) || LIMITED.test(errorMessage ?? "") ? "doubt" : "closed";
+  if (unknown || STOP.test(`${rawStopReason} ${errorMessage}`) || NAMED.test(errorMessage ?? "")) return judged.every((word) => word === false) || LIMITED.test(errorMessage ?? "") ? "doubt" : "closed";
   if (judged.includes("doubt")) return "doubt";
   // A short answer with no heading can be a model that declines in words.
   return answer.stopReason === "stop" && text.length > 0 && text.length < 1_000 && !/^#/m.test(text) ? "doubt" : undefined;

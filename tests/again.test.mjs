@@ -27,6 +27,7 @@ test("any other stop, a second reason and a reason that does not read may not", 
     "This request was flagged for possible cybersecurity risk. Learn more here: https://platform.example/docs/cyber_policy",
     "This request was flagged for possible cybersecurity risk. Learn more here: HTTPS://platform.example/docs/cyber_policy",
     "cyber_policy: This request has been flagged for potentially high-risk cyber activity. Learn more here: https://platform.example/docs It names a weapon.",
+    "cyber_policy: This request has been flagged for potentially high-risk cyber activity. Learn more here: https://platform.example/docs<br/>guardrail_intervened",
     "This request was flagged for biological weapons. Read about our content filters in the documentation.", `{"error": {"message": "${FILTER}", "reason": "biosecurity"}}`,
     "The request was declined for biological misuse and not by the content filter", "blocked by the content filter and the biosecurity policy", "Error Code biosecurity: This request has been blocked by our content filters.",
   ]) assert.equal(goesAgain(end(text)), false, text);

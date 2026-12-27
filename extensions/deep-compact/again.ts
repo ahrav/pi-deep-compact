@@ -17,7 +17,7 @@ const SENTENCE =
   String.raw`(?:(?:the|this|your) )?(?:generated )?(?:output|request|response|prompt|input|text|content|image|message) ` +
   String.raw`(?:(?:(?:has been|was|is) )?(?:blocked|stopped|rejected) (?:by|under) |violates )(?:(?:our|the|a) )?(?:${FILTER}|${CYBER})(?: and (?:by )?(?:(?:our|the|a) )?(?:${FILTER}|${CYBER}))?` +
   "|Cyber safeguards flagged this (?:message|request)" +
-  String.raw`|(?:(?:the|this|your) )?(?:output|request|response|prompt|input|text|content|message) (?:has been|was|is) flagged for (?:potentially high-risk cyber activity|possible cybersecurity risk)\.?(?: Learn more here: https?://\S+)?`;
+  String.raw`|(?:(?:the|this|your) )?(?:output|request|response|prompt|input|text|content|message) (?:has been|was|is) flagged for (?:potentially high-risk cyber activity|possible cybersecurity risk)\.?(?: Learn more here: https?://[\w./?#=&%~-]+)?`;
 /** What follows such a sentence and names no reason: how to ask again, a code, and the mark of an extension that keeps stops. */
 const TAIL = String.raw`(?: Please adjust your text prompt to submit a new request\.)?(?: \[code (?:invalid_request_error|${CODE})\])?(?: \[Stopped by the provider for the request's content\])?`;
 /** The whole text of such a stop. A text of any other shape can name a second reason. */

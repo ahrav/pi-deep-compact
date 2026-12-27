@@ -142,7 +142,11 @@ test("words that look like a stop close nothing where the host's own test reads 
       assert.equal(error.kind, "doubt");
       assert.equal(models, "m");
     }
-    writeFileSync(join(agent, "extensions/model-fallback.ts"), "export const stopped = (): boolean => true;");
+    // A test that fails on one of its two looks has no word on the answer.
+    const half = (process.env.PI_CODING_AGENT_DIR = dir());
+    mkdirSync(join(half, "extensions"));
+    writeFileSync(join(half, "extensions/model-fallback.ts"), "export const stopped = ({ stopReason }: { stopReason: string }): boolean => { if (stopReason === 'error') throw new Error('no'); return false; };");
+    for (const stay of [false, true]) assert.equal((await run([{ stopReason: "error", errorMessage: "Provider stopped with: guardrail_intervened" }, GOOD], { stay })).error.kind, "closed");
   } finally {
     process.env.PI_CODING_AGENT_DIR = before;
   }
