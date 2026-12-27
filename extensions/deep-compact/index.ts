@@ -97,7 +97,7 @@ export default function deepCompact(pi: ExtensionAPI): void {
       // A cancelled compaction leaves no mark, except for a stop that must stay.
       if (!event.signal.aborted || (stop && stay)) {
         try {
-          if (stop && stay) list(agentDir, origin);
+          if (stop) list(agentDir, origin);
         } catch {
           // The entry below holds the stop for this session.
         }

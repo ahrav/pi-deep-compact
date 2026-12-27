@@ -265,10 +265,11 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
     else {
       const all = [...(earlier ? [{ label: "the checkpoint of the time before", text: earlier }] : []), ...notes];
       const claim = room - lost.reduce((sum, line) => sum + line.length + 4, 0) - 4;
+      const fits = all.reduce((sum, { text }) => sum + text.length + 2, 0) <= claim;
       const groups = await Promise.all(
         GROUPS.map(async ({ headings, share }) => {
           const limit = Math.floor(claim * share);
-          const plain = () => joinPlainly(all.map(({ text }) => text), headings, limit);
+          const plain = () => joinPlainly(all.map(({ text }) => text), headings, fits ? Number.POSITIVE_INFINITY : limit);
           const joined = (level: CompactArgs[6], length: number) =>
             ask(end, async (signal) => {
               const prompt = joinPrompt(all, headings, length, headings.includes("## Constraints & Preferences") ? `${JOIN_RULES}${lines}\n` : lines);

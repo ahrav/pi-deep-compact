@@ -71,6 +71,9 @@ test("where stops stay, a provider gets no other model to hand the request to", 
     await sender({ stream, stay })(model, context, {});
     assert.deepEqual(requests[0].model.compat, stay ? { allowedFallbackModels: [], other: 1 } : model.compat);
     assert.equal(model.compat.allowedFallbackModels.length, 1);
+    // A virtual model gets its real model behind this call, so the payload is cleared as well.
+    const { onPayload } = requests[0].options;
+    assert.deepEqual(stay ? await onPayload({ a: 1, fallbacks: [{ model: "x" }] }, MODEL) : onPayload, stay ? { a: 1 } : undefined);
   }
 });
 

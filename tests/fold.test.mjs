@@ -321,6 +321,26 @@ test("notes that end on their length twice fail the compaction", async () => {
   assert.equal(requests.length, 2);
 });
 
+test("a join with no model keeps all the notes where they fit", async () => {
+  const note = (label) => `## Goal\n- ${label}\n\n## Progress\n${Array.from({ length: 400 }, (_, i) => `- ${label} step ${i} is done`).join("\n")}`;
+  const { stream } = scriptedStream((_, prompt) => { if (isJoin(prompt)) throw new Error("no model"); return note(labelOf(prompt)); });
+  const out = await foldCompaction(preparation([big("ONE"), big("TWO")]), options(stream));
+  assert.ok(out.summary.includes("- ONE step 0 is done") && out.summary.includes("- TWO step 399 is done"));
+  assert.ok(!out.summary.includes("left out"));
+});
+
+test("an item is the same only with its own lines and under its own sub-heading", () => {
+  const plain = (...notes) => joinPlainly(notes.map((note) => `## Progress\n${note}`), ["## Progress"], 2_000);
+  assert.equal(plain("### API\n- tests pass\n### UI\n- tests pass"), "## Progress\n### API\n- tests pass\n### UI\n- tests pass");
+  assert.equal(plain("- Use port 8080\n- Cache\n  - status: rejected", "- Cache\n  - status: accepted"), "## Progress\n- Use port 8080\n- Cache\n  - status: rejected\n- Cache\n  - status: accepted");
+  assert.equal(plain("- same\n  - sub\n- one", "- same\n  - sub\n- two"), "## Progress\n- one\n- same\n  - sub\n- two");
+});
+
+test("a section whose last line is longer than its room keeps its first lines", () => {
+  const out = tidy(`## Goal\n- short one\n- short two\n${"x".repeat(5_000)}\n\n## Progress\n- p`, 1_000);
+  assert.ok(out.length <= 1_000 && out.includes("- short two") && out.includes("- p"));
+});
+
 test("tidying loses nothing that fits, and gives long sections the room that short ones leave", () => {
   const rows = (name, n) => Array.from({ length: n }, (_, i) => `- ${name} ${i}\n  - status: open`).join("\n");
   const body = `## Goal\n- one\n\n## Progress\n${rows("p", 600)}\n\n## Goal\n- two\n\n## Notes\n\`\`\`\ncode\n\`\`\``;
@@ -338,7 +358,7 @@ test("tidying loses nothing that fits, and gives long sections the room that sho
 });
 
 test("a tidied text holds its bound and each heading stands once", () => {
-  const part = fc.record({ heading: fc.constantFrom("", ...HEADINGS, "## Other"), lines: fc.array(fc.string({ maxLength: 60, unit: fc.constantFrom("a", "- ", " ", "é", "x") }), { maxLength: 40 }) });
+  const part = fc.record({ heading: fc.constantFrom("", ...HEADINGS, "## Other"), lines: fc.array(fc.string({ maxLength: 900, unit: fc.constantFrom("a", "- ", " ", "é", "x") }), { maxLength: 40 }) });
   fc.assert(fc.property(fc.array(part, { maxLength: 9 }), fc.integer({ min: 900, max: 4_000 }), (parts, limit) => {
     const out = tidy(parts.map(({ heading, lines }) => [heading, ...lines].join("\n")).join("\n"), limit);
     assert.ok(out.length <= limit, `${out.length} > ${limit}`);

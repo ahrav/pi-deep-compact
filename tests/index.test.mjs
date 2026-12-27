@@ -207,5 +207,10 @@ test("where stops stay, a stop holds for the source and each fork of a session, 
   assert.equal(fork.requests.length, 0);
   assert.equal((await setup([SUMMARY]).run({ branchEntries: branch("other") })).compaction.summary, SUMMARY);
   delete process.env.PI_STOPS_STAY;
+  // A stop from before the rule held counts once it holds.
+  assert.match(fails(await setup(() => stopped).run({ branchEntries: branch("early") })), /provider stopped/);
+  process.env.PI_STOPS_STAY = "1";
+  assert.match(fails(await setup([SUMMARY]).run({ branchEntries: branch("early") })), /not sent again/);
+  delete process.env.PI_STOPS_STAY;
   assert.equal((await setup([SUMMARY]).run({ branchEntries: branch("first") })).compaction.summary, SUMMARY);
 });

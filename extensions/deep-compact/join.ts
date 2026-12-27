@@ -58,9 +58,28 @@ function fit(parts: readonly Section[], limit: number): string {
       let size = heading.length + 2 + NOTE;
       let first = lines.length;
       while (first > 0 && size + (lines[first - 1]?.length ?? 0) + 1 <= (share[index] ?? 0)) size += (lines[--first]?.length ?? 0) + 1;
+      // A last line that is longer than the share would leave nothing, so the section is cut from its end.
+      if (first === lines.length) return clip([heading, ...lines].join("\n"), (share[index] ?? 0) - 2);
       return [heading, `[${first} older lines are left out here.]`, ...lines.slice(first)].join("\n");
     })
     .join("\n\n");
+}
+
+/** Lines with each item once: an item with the lines below it counts as the same only under the same sub-heading. */
+function once(notes: readonly (readonly string[])[]): string[] {
+  const blocks: { key: string; lines: string[] }[] = [];
+  for (const lines of notes) {
+    let under = "";
+    let block: { key: string; lines: string[] } | undefined;
+    for (const line of lines) {
+      if (/^#{3,} /.test(line)) under = line;
+      if (!block || /^(?:[-*]|\d+\.|#{3,}) /.test(line)) blocks.push((block = { key: under, lines: [] }));
+      block.lines.push(line);
+      block.key += `\n${line}`;
+    }
+  }
+  const last = new Map(blocks.map(({ key }, index) => [key, index]));
+  return blocks.filter(({ key, lines }, index) => /^#{3,} /.test(lines[0] ?? "") || last.get(key) === index).flatMap(({ lines }) => lines);
 }
 
 /**
@@ -73,10 +92,8 @@ export function joinPlainly(notes: readonly string[], headings: readonly string[
   const parts = headings.map((heading): Section => {
     // Text under a heading of its own, or under none, belongs to the last section of all.
     const rest = heading === "## Critical Context";
-    const lines = parsed.flatMap((part) => [...(part.get(heading) ?? []), ...(rest ? [...part].filter(([name]) => !known.has(name)).flatMap(([name, extra]) => (name && extra.length ? [`#${name}`, ...extra] : extra)) : [])]);
-    const last = new Map(lines.map((line, index) => [line, index]));
-    // Only whole items of a list count as the same. A sub-item or a fence belongs to the lines around it.
-    return { heading, lines: lines.filter((line, index) => !/^(?:[-*]|\d+\.) /.test(line) || last.get(line) === index) };
+    const lines = once(parsed.map((part) => [...(part.get(heading) ?? []), ...(rest ? [...part].filter(([name]) => !known.has(name)).flatMap(([name, extra]) => (name && extra.length ? [`#${name}`, ...extra] : extra)) : [])]));
+    return { heading, lines };
   });
   return fit(parts, limit);
 }

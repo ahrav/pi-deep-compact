@@ -134,12 +134,18 @@ export function sender({ stream, next = [], stay = false, baseDelayMs = 2_000 }:
     const size = context.messages.reduce((sum, { content }) => sum + (typeof content === "string" ? content.length : content.reduce((n, part) => n + ("text" in part ? part.text.length : 0), 0)), 0);
     const roomy = next.filter((model) => (model.id !== first.id || model.provider !== first.provider) && (!model.contextWindow || size <= model.contextWindow * 1.2));
     let failure = new Error("no request was sent");
+    // Some providers hand a stopped request to another model by themselves. Where stops stay, the request names none: neither
+    // here nor behind a virtual model, whose own model pi puts in later.
+    const alone = stay ? { ...options, onPayload: async (payload: unknown, model: AnyModel) => {
+      const sent = ((await options?.onPayload?.(payload, model)) ?? payload) as Record<string, unknown>;
+      const { fallbacks: _, ...rest } = sent;
+      return "fallbacks" in sent ? rest : sent;
+    } } : options;
     for (const place of [first, ...roomy]) {
-      // Some providers hand a stopped request to another model by themselves. Where stops stay, the request names none.
       const model = stay && place.compat ? { ...place, compat: { ...place.compat, allowedFallbackModels: [] } } : place;
       for (let sent = 1; sent <= SENDS; sent++) {
         signal.throwIfAborted();
-        const running = stream(model, context, options);
+        const running = stream(model, context, alone);
         const ended = Promise.resolve(running).then((answer) => answer.result());
         const late = new Promise<never>((_, reject) => signal.addEventListener("abort", () => setTimeout(() => reject(new Error("the request did not end")), GRACE_MS).unref(), { once: true }));
         const answer = await Promise.race([ended, late]);
