@@ -4,7 +4,8 @@ import fc from "fast-check";
 import { addUsage, foldCompaction, historyLimit, joinParts, partsToMerge, SEGMENT_CHARS, segment, segmentLimit, splitFileLists, TOOL_RESULT_CHARS, widenToolResults } from "../extensions/deep-compact/fold.ts";
 import { assistant, files, MODEL, preparation, result, scriptedStream, serialize, usage, user } from "./support.mjs";
 
-const text = (max) => fc.string({ maxLength: max, unit: fc.constantFrom("a", "b", " ", "\n", "é", "漢") });
+const resultText = (m) => m.content.map((b) => b.text).join("");
+const text = (max) => fc.string({ maxLength: max, unit: fc.constantFrom("a", "b", " ", "\n", "é", "漢", "😀") });
 const longText = fc.tuple(fc.integer({ min: 0, max: 45_000 }), fc.integer({ min: 1, max: 97 })).map(([n, k]) => Array.from({ length: n }, (_, i) => String.fromCharCode(97 + ((i * k) % 26))).join(""));
 const message = fc.oneof(
   text(80).map(user),
@@ -13,7 +14,7 @@ const message = fc.oneof(
   fc.oneof(text(80), longText).map((t) => result(t)),
 );
 const messages = fc.array(message, { maxLength: 25 });
-const resultText = (m) => m.content.map((b) => b.text).join("");
+
 
 test("widening gives pi's serializer the whole tool result up to the cap, and the cap's worth of a longer one", () => {
   fc.assert(fc.property(longText, (value) => {
@@ -22,6 +23,16 @@ test("widening gives pi's serializer the whole tool result up to the cap, and th
     if (value.length <= TOOL_RESULT_CHARS) assert.equal(seen, value);
     else assert.equal(seen, `${value.slice(0, TOOL_RESULT_CHARS)}\n[... ${value.length - TOOL_RESULT_CHARS} more characters truncated]`);
   }), { numRuns: 200 });
+});
+
+test("no cut parts a character that takes two code units", () => {
+  for (const [before, after] of [[1_999, 3_000], [19_999, 5_000], [3_999, 0], [1_998, 3_000]]) {
+    const value = `${"a".repeat(before)}😀${"b".repeat(after)}`;
+    const pieces = widenToolResults([result(value)]).map(resultText);
+    assert.ok(pieces.every((piece) => piece.isWellFormed() && piece.length <= 2_000));
+    const joined = pieces.join("");
+    assert.ok(value.length <= TOOL_RESULT_CHARS ? joined === value : joined.startsWith("a".repeat(before)) && joined.includes("more characters truncated"));
+  }
 });
 
 test("widening leaves every other message, and the order, as they are", () => {
@@ -136,7 +147,7 @@ test("one part stands alone and several are numbered in order", () => {
   assert.ok(text.indexOf("# Part 1 of 2\n\nold") < text.indexOf("# Part 2 of 2\n\nnew"));
 });
 
-const options = (stream, more = {}) => ({ model: MODEL, effort: "high", instructions: "RULES", stream, ...more });
+const options = (stream, { window = 1_000_000, ...more } = {}) => ({ model: MODEL, sessionWindow: window, effort: "high", instructions: "RULES", stream, ...more });
 const big = (label) => user(`${label} ${"x".repeat(150_000)}`);
 const labelOf = (prompt) => /\[User\]: ([A-Z]+) /.exec(prompt)?.[1];
 
@@ -197,9 +208,8 @@ test("earlier parts stay byte for byte while all parts fit", async () => {
 
 test("past the limit the oldest parts merge into one and the newest stay", async () => {
   const { stream, requests } = scriptedStream(["new", "\nMERGED\n"]);
-  const model = { ...MODEL, contextWindow: 1_000 };
   const earlier = ["a".repeat(300), "b".repeat(150), "c".repeat(100)];
-  const out = await foldCompaction(preparation([user("x")], { fileOps: files(["r"]) }), options(stream, { model, earlier }));
+  const out = await foldCompaction(preparation([user("x")], { fileOps: files(["r"]) }), options(stream, { window: 1_000, earlier }));
   assert.deepEqual(out.details.parts, ["MERGED", "c".repeat(100), "new"]);
   assert.equal(requests.length, 2);
   assert.ok(requests[1].prompt.includes(earlier[0]) && requests[1].prompt.includes(earlier[1]) && !requests[1].prompt.includes(earlier[2]));
@@ -207,6 +217,34 @@ test("past the limit the oldest parts merge into one and the newest stay", async
   assert.ok(out.summary.endsWith("<read-files>\nr\n</read-files>"));
   assert.equal(out.summary.match(/<read-files>/g).length, 1);
   assert.equal(out.usage.cost.total, 2 + 4);
+});
+
+test("the session's window bounds the parts and the summarizer's window bounds a request", async () => {
+  const earlier = ["a".repeat(30_000), "b".repeat(30_000)];
+  const wide = scriptedStream(() => "s");
+  assert.equal((await foldCompaction(preparation([user("x")]), options(wide.stream, { window: 100_000, earlier }))).details.parts.length, 2);
+  const narrow = scriptedStream(() => "s");
+  assert.equal((await foldCompaction(preparation([big("ONE")]), options(narrow.stream, { model: { ...MODEL, contextWindow: 100_000 }, earlier }))).details.parts.length, 3);
+});
+
+test("a model that states no window gets the segments of a large one", async () => {
+  const { stream, requests } = scriptedStream(() => "s");
+  await foldCompaction(preparation(Array.from({ length: 50 }, () => user("short"))), options(stream, { model: { ...MODEL, contextWindow: 0 } }));
+  assert.equal(requests.length, 1);
+});
+
+test("nothing is reported and no partial text is taken after a failure or an abort", async () => {
+  for (const user_ of [false, true]) {
+    const controller = new AbortController(), progress = [];
+    const { stream } = scriptedStream(async (_, prompt) => {
+      if (labelOf(prompt) === "BAD") { if (user_) controller.abort(); return { stopReason: "length" }; }
+      await new Promise((done) => setTimeout(done, 5));
+      return { stopReason: "aborted", content: [{ type: "text", text: "PARTIAL" }] };
+    });
+    await assert.rejects(foldCompaction(preparation([big("BAD"), big("OK"), big("OK")]), options(stream, { signal: controller.signal, onProgress: (done) => progress.push(done) })));
+    await new Promise((done) => setTimeout(done, 20));
+    assert.deepEqual(progress, [0]);
+  }
 });
 
 test("a failed, truncated, empty, or tool-calling answer rejects, also in one segment of several", async () => {

@@ -9,6 +9,8 @@ import { type Details, foldCompaction, type Preparation, splitFileLists } from "
 import { INSTRUCTIONS } from "./instructions.ts";
 
 const STATUS_KEY = "deep-compact";
+/** Stands in for the window of a session whose model states none. */
+const FALLBACK_WINDOW = 200_000;
 
 const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter((item) => typeof item === "string") : []);
 
@@ -25,8 +27,9 @@ export function readEarlier(event: Pick<SessionBeforeCompactEvent, "preparation"
   let earlier = strings(details.parts);
   if (earlier.length === 0 && preparation.previousSummary?.trim()) {
     const { body } = splitFileLists(preparation.previousSummary);
-    // Lists without details would be lost if they left the text.
-    earlier = [previous?.details && body.trim() ? body : preparation.previousSummary];
+    // Lists that the details do not hold would be lost if they left the text.
+    const held = Array.isArray(details.readFiles) || Array.isArray(details.modifiedFiles);
+    earlier = [held && body.trim() ? body : preparation.previousSummary];
   }
   return { preparation: { ...preparation, fileOps }, earlier };
 }
@@ -47,10 +50,13 @@ export default function deepCompact(pi: ExtensionAPI): void {
       else warn(`model ${config.model.provider}/${config.model.id} is not available. Using the session's model.`);
     }
     if (!model) return;
+    // For a virtual model pi reports the window of the model that answered last.
+    const sessionWindow = ctx.getContextUsage()?.contextWindow || ctx.model?.contextWindow || FALLBACK_WINDOW;
     try {
       const { preparation, earlier } = readEarlier(event);
       const compaction = await foldCompaction(preparation, {
         model,
+        sessionWindow,
         earlier,
         effort: config.effort,
         instructions: event.customInstructions ? `${INSTRUCTIONS}\n\nThe user also asks: ${event.customInstructions}` : INSTRUCTIONS,
@@ -60,8 +66,9 @@ export default function deepCompact(pi: ExtensionAPI): void {
       });
       return { compaction };
     } catch (error) {
-      // Pi reports a cancelled compaction itself.
-      if (!event.signal.aborted) warn(`${error instanceof Error ? error.message : error}. Pi writes this summary instead.`);
+      // Without this answer a cancelled /compact goes on to pi's own summary.
+      if (event.signal.aborted) return { cancel: true };
+      warn(`${error instanceof Error ? error.message : error}. Pi writes this summary instead.`);
       return;
     } finally {
       ctx.ui.setStatus(STATUS_KEY, undefined);

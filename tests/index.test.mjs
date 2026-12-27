@@ -9,12 +9,12 @@ import { files, MODEL, preparation, scriptedStream, user } from "./support.mjs";
 let agentDir;
 beforeEach(() => { agentDir = mkdtempSync(join(tmpdir(), "deep-compact-")); process.env.PI_CODING_AGENT_DIR = agentDir; });
 
-function setup(answers, { model = MODEL, models = {} } = {}) {
+function setup(answers, { model = MODEL, models = {}, window } = {}) {
   const handlers = {};
   deepCompact({ on: (name, handler) => { handlers[name] = handler; } });
   const { stream, requests } = scriptedStream(answers);
   const notes = [], status = [];
-  const ctx = { model, ui: { notify: (text, type) => notes.push([type, text]), setStatus: (key, text) => status.push(text) }, modelRegistry: { find: (provider, id) => models[`${provider}/${id}`], streamSimple: stream } };
+  const ctx = { model, getContextUsage: () => (window === undefined ? undefined : { tokens: null, contextWindow: window, percent: null }), ui: { notify: (text, type) => notes.push([type, text]), setStatus: (key, text) => status.push(text) }, modelRegistry: { find: (provider, id) => models[`${provider}/${id}`], streamSimple: stream } };
   return { handlers, ctx, requests, notes, status, run: (event = {}) => handlers.session_before_compact({ preparation: preparation([user("a")]), branchEntries: [], signal: new AbortController().signal, reason: "manual", willRetry: false, ...event }, ctx) };
 }
 
@@ -44,12 +44,31 @@ test("a failure warns, clears the status, and leaves the summary to pi", async (
   assert.equal(s.status.at(-1), undefined);
 });
 
-test("a cancelled compaction returns nothing and warns of nothing", async () => {
+test("a cancelled compaction is cancelled in pi too, warns of nothing, and leaves no status", async () => {
   const controller = new AbortController();
-  const s = setup(() => { controller.abort(); return { stopReason: "aborted", errorMessage: "aborted" }; });
-  assert.equal(await s.run({ signal: controller.signal }), undefined);
+  const s = setup(() => { controller.abort(); return { stopReason: "aborted", content: [{ type: "text", text: "PARTIAL" }] }; });
+  assert.deepEqual(await s.run({ signal: controller.signal }), { cancel: true });
+  await new Promise((done) => setTimeout(done, 20));
   assert.deepEqual(s.notes, []);
   assert.equal(s.status.at(-1), undefined);
+});
+
+test("the window pi reports for the session bounds the parts, also with another summarizer", async () => {
+  const strong = { ...MODEL, provider: "q", id: "strong" };
+  writeFileSync(join(agentDir, "deep-compact.json"), '{"model":"q/strong"}');
+  const details = { parts: ["a".repeat(3_000), "b".repeat(3_000)] };
+  for (const [window, count] of [[10_000, 2], [100_000, 3]]) {
+    const s = setup(() => "s", { models: { "q/strong": strong }, window });
+    const { compaction: out } = await s.run({ branchEntries: [compaction(details)] });
+    assert.equal(out.details.parts.length, count);
+  }
+});
+
+test("a virtual model that states no window uses one request for a short span", async () => {
+  const s = setup(() => "s", { model: { ...MODEL, contextWindow: 0 } });
+  const out = await s.run({ preparation: preparation(Array.from({ length: 40 }, () => user("a"))), branchEntries: [compaction({ parts: ["one", "two"] })] });
+  assert.equal(s.requests.length, 1);
+  assert.deepEqual(out.compaction.details.parts, ["one", "two", "s"]);
 });
 
 test("a session with no model is left to pi", async () => {
@@ -104,6 +123,10 @@ test("a first compaction has no earlier parts", () => {
 
 test("a summary whose lists have no details keeps them in its text", () => {
   assert.deepEqual(readEarlier({ preparation: preparation([], { previousSummary: `x${lists}` }), branchEntries: [compaction(undefined)] }).earlier, [`x${lists}`]);
+});
+
+test("details that hold no lists leave them in the text", () => {
+  assert.deepEqual(readEarlier({ preparation: preparation([], { previousSummary: `x${lists}` }), branchEntries: [compaction({ model: "other" })] }).earlier, [`x${lists}`]);
 });
 
 test("details of another shape are ignored", () => {

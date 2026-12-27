@@ -20,6 +20,14 @@ export const SEGMENT_CHARS = 200_000;
 const PARALLEL_REQUESTS = 8;
 const RETRY = { enabled: true, maxRetries: 4, baseDelayMs: 2_000 };
 
+/** The end of a slice of at most `size` characters from `start` that keeps a surrogate pair whole. */
+function sliceEnd(text: string, start: number, size: number): number {
+  const end = start + size;
+  if (end >= text.length) return text.length;
+  const unit = text.charCodeAt(end - 1);
+  return unit >= 0xd800 && unit <= 0xdbff ? end - 1 : end;
+}
+
 /**
  * Splits each long tool result into messages short enough for pi's serializer to keep whole. Text past
  * TOOL_RESULT_CHARS is replaced by a note of its length.
@@ -29,11 +37,12 @@ export function widenToolResults(messages: readonly Message[]): Message[] {
     if (message.role !== "toolResult") return [message];
     const text = message.content.map((block) => (block.type === "text" ? block.text : "")).join("");
     if (text.length <= PI_TOOL_RESULT_CHARS) return [message];
-    const dropped = text.length - TOOL_RESULT_CHARS;
-    const kept = dropped > 0 ? `${text.slice(0, TOOL_RESULT_CHARS)}\n[... ${dropped} more characters truncated]` : text;
+    const cap = sliceEnd(text, 0, TOOL_RESULT_CHARS);
+    const kept = cap < text.length ? `${text.slice(0, cap)}\n[... ${text.length - cap} more characters truncated]` : text;
     const pieces: Message[] = [];
-    for (let start = 0; start < kept.length; start += PI_TOOL_RESULT_CHARS) {
-      pieces.push({ ...message, content: [{ type: "text", text: kept.slice(start, start + PI_TOOL_RESULT_CHARS) }] });
+    for (let start = 0, end = 0; start < kept.length; start = end) {
+      end = sliceEnd(kept, start, PI_TOOL_RESULT_CHARS);
+      pieces.push({ ...message, content: [{ type: "text", text: kept.slice(start, end) }] });
     }
     return pieces;
   });
@@ -66,9 +75,9 @@ export function segment(messages: readonly Message[], limit: number): Message[][
   return segments;
 }
 
-/** Keeps a segment and its answer inside a small context window. */
+/** Keeps a segment and its answer inside the summarizer's window. A virtual model can state a window of 0. */
 export function segmentLimit(contextWindow: number): number {
-  return Math.min(SEGMENT_CHARS, Math.floor(contextWindow * 1.2));
+  return !contextWindow ? SEGMENT_CHARS : Math.min(SEGMENT_CHARS, Math.floor(contextWindow * 1.2));
 }
 
 const noFiles = (): FileOps => ({ read: new Set(), written: new Set(), edited: new Set() });
@@ -114,7 +123,7 @@ export function joinParts(parts: readonly string[]): string {
   return [PARTS_NOTE, ...parts.map((part, index) => `# Part ${index + 1} of ${parts.length}\n\n${part}`)].join("\n\n---\n\n");
 }
 
-/** Characters that the parts may take before the oldest are merged: about a tenth of the context window. */
+/** Characters that the parts may take before the oldest are merged: about a tenth of the session's window. */
 export function historyLimit(contextWindow: number): number {
   return Math.floor(contextWindow * 0.4);
 }
@@ -138,6 +147,8 @@ export interface Details {
 
 export interface FoldOptions {
   model: CompactArgs[1];
+  /** Context window of the session that reads the summary, which can be smaller than the summarizer's. */
+  sessionWindow: number;
   effort: CompactArgs[6];
   instructions: string;
   stream: NonNullable<CompactArgs[7]>;
@@ -153,9 +164,8 @@ export interface FoldOptions {
  * stays as it is until all parts together pass `historyLimit`.
  */
 export async function foldCompaction(preparation: Preparation, options: FoldOptions): Promise<Compaction & { details: Details }> {
-  const { contextWindow } = options.model;
   const messages = widenToolResults([...preparation.messagesToSummarize, ...preparation.turnPrefixMessages]);
-  const segments = segment(messages, segmentLimit(contextWindow));
+  const segments = segment(messages, segmentLimit(options.model.contextWindow));
   if (segments.length === 0) throw new Error("there is nothing to summarize");
 
   // One failed request makes the compaction fail, so it also stops the others.
@@ -168,6 +178,8 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
       { ...preparation, messagesToSummarize: part, turnPrefixMessages: [], isSplitTurn: false, previousSummary: undefined, fileOps },
       options.model, undefined, undefined, options.instructions, signal, options.effort, options.stream, undefined, RETRY,
     );
+    // Pi's compact() returns the partial text of an aborted answer as a summary.
+    signal.throwIfAborted();
     if (!splitFileLists(result.summary).body.trim()) throw new Error("the model returned an empty summary");
     usage = addUsage(usage, result.usage);
     return result;
@@ -190,7 +202,7 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
     const last = results[results.length - 1] as Compaction;
     const lists = splitFileLists(last.summary).lists.trim();
     let parts = [...(options.earlier ?? []), ...results.map((result) => splitFileLists(result.summary).body.trim())];
-    const merge = partsToMerge(parts, historyLimit(contextWindow));
+    const merge = partsToMerge(parts, historyLimit(options.sessionWindow));
     if (merge > 0) {
       const merged = await summarize([{ role: "compactionSummary", summary: joinParts(parts.slice(0, merge)), tokensBefore: 0, timestamp: Date.now() }], noFiles());
       parts = [merged.summary.trim(), ...parts.slice(merge)];
