@@ -1,0 +1,116 @@
+import assert from "node:assert/strict";
+import { chmodSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { followers, Stopped, sender, stopsStay } from "../extensions/deep-compact/stops.ts";
+import { MODEL, scriptedStream } from "./support.mjs";
+
+const GOOD = "## Goal\n- one";
+const stop = { stopReason: "error", errorMessage: "Provider stopped with: refusal", rawStopReason: "refusal" };
+const fault = { stopReason: "error", errorMessage: "terminated" };
+const other = { stopReason: "error", errorMessage: "ValidationException: bad request" };
+const named = (id, more = {}) => ({ ...MODEL, id, ...more });
+const context = { messages: [{ role: "user", content: [{ type: "text", text: "the same words" }] }] };
+
+async function run(answers, more = {}, signal = new AbortController().signal) {
+  const { stream, requests } = scriptedStream(answers);
+  const send = sender({ stream, next: [named("b"), named("c")], baseDelayMs: 1, ...more });
+  let text, error;
+  try { text = (await (await send(MODEL, context, { signal })).result()).content[0].text; } catch (caught) { error = caught; }
+  return { text, error, requests, models: requests.map((r) => r.model.id).join("") };
+}
+
+test("where stops stay, a stopped request is sent once and on one model, in each form of a stop", async () => {
+  const forms = [stop, { ...stop, errorMessage: "An unknown error occurred", rawStopReason: "guardrail_intervened" }, { stopReason: "error", errorMessage: "Provider stopped with: content_filtered. Internal server error, please retry" }, { stopReason: "error", errorMessage: "This request violates our usage policies" }, "I can't help with that."];
+  for (const form of forms) {
+    const { error, models } = await run([form, GOOD], { stay: true });
+    assert.ok(error instanceof Stopped, JSON.stringify(form));
+    assert.equal(models, "m");
+  }
+});
+
+test("elsewhere a stopped request goes out four times on a model and then to the next, in the same words", async () => {
+  const { text, requests, models } = await run([stop, stop, stop, stop, stop, GOOD]);
+  assert.equal(text, GOOD);
+  assert.equal(models, "mmmmbb");
+  assert.equal(new Set(requests.map((r) => r.prompt)).size, 1);
+  const all = await run(() => stop);
+  assert.ok(all.error instanceof Stopped);
+  assert.equal(all.models, "mmmmbbbbcccc");
+});
+
+test("an ordinary fault goes out again, where stops stay as well", async () => {
+  for (const stay of [false, true]) {
+    assert.equal((await run([fault, GOOD], { stay })).models, "mm");
+    assert.equal((await run([fault, fault, fault, fault, GOOD], { stay })).models, "mmmmb");
+    const { error } = await run(() => fault, { stay });
+    assert.ok(error && !(error instanceof Stopped));
+  }
+});
+
+test("a stop behind a fault, and on a later model, ends the sending where stops stay", async () => {
+  assert.equal((await run([fault, stop, GOOD], { stay: true })).models, "mm");
+  assert.equal((await run([other, stop, GOOD], { stay: true })).models, "mb");
+});
+
+test("another failure goes to the next model at once", async () => {
+  for (const bad of [other, "", { stopReason: "length" }]) assert.equal((await run([bad, GOOD])).models, "mb");
+});
+
+test("a model with no room for the request, and the first model once more, are passed over", async () => {
+  assert.equal((await run([other, GOOD], { next: [named("m"), named("b", { contextWindow: 5 }), named("c")] })).models, "mc");
+});
+
+test("behind an abort the partial answer comes back, and no other request starts", async () => {
+  const controller = new AbortController();
+  const { text, requests } = await run(() => { controller.abort(); return { stopReason: "aborted", content: [{ type: "text", text: "half" }] }; }, {}, controller.signal);
+  assert.equal(text, "half");
+  assert.equal(requests.length, 1);
+  assert.equal((await run([GOOD], {}, controller.signal)).requests.length, 0);
+});
+
+test("the wait behind a fault ends with the signal", async () => {
+  const controller = new AbortController();
+  const start = Date.now();
+  setTimeout(() => controller.abort(), 20);
+  const { requests } = await run(() => fault, { baseDelayMs: 60_000 }, controller.signal);
+  assert.equal(requests.length, 1);
+  assert.ok(Date.now() - start < 5_000);
+});
+
+const dir = () => mkdtempSync(join(tmpdir(), "deep-compact-"));
+
+test("stops stay by the variable or by the list of directories", () => {
+  const agent = dir(), work = dir();
+  mkdirSync(join(work, "in"));
+  symlinkSync(work, join(agent, "link"));
+  const stays = (cwd, env = {}) => stopsStay(agent, cwd, env);
+  assert.equal(stays(work), false);
+  for (const [value, want] of [["1", true], ["yes", true], ["0", false], ["", false]]) assert.equal(stays(work, { PI_STOPS_STAY: value }), want);
+  writeFileSync(join(agent, "stops-stay-dirs.txt"), `# a comment\n\n${join(agent, "link")}/\n~/deep-compact-none\n`);
+  assert.equal(stays(work), true);
+  assert.equal(stays(join(work, "in")), true);
+  assert.equal(stays(`${work}-other`), false);
+  assert.equal(stays(join(homedir(), "deep-compact-none/x")), true);
+  assert.equal(stays(tmpdir()), false);
+});
+
+test("a list that stands and cannot be read holds for every directory", () => {
+  const agent = dir();
+  mkdirSync(join(agent, "stops-stay-dirs.txt"));
+  assert.equal(stopsStay(agent, tmpdir(), {}), true);
+  chmodSync(agent, 0o700);
+});
+
+test("the models that follow come from the variable, else from the file, else there are none", () => {
+  const agent = dir(), all = [named("a"), named("b"), named("b", { provider: "q" }), named("c")];
+  const ids = (env = {}) => followers(agent, all, env).map((m) => `${m.provider}/${m.id}`);
+  assert.deepEqual(ids(), []);
+  mkdirSync(join(agent, "extensions"));
+  writeFileSync(join(agent, "extensions/model-ladder.json"), '["c","none","b"]');
+  assert.deepEqual(ids(), ["p/c", "p/b"]);
+  assert.deepEqual(ids({ FILTER_RECOVERY_ORDER: "q/b p/none p/a" }), ["q/b", "p/a"]);
+  assert.deepEqual(ids({ FILTER_RECOVERY_ORDER: "" }), []);
+  for (const broken of ["{", '{"a":1}', "5"]) { writeFileSync(join(agent, "extensions/model-ladder.json"), broken); assert.deepEqual(ids(), []); }
+});

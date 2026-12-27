@@ -1,45 +1,66 @@
 /**
- * Replaces pi's compaction summary with one written by `foldCompaction`. Pi still chooses when to compact and
- * which messages stay. When this extension cannot produce a summary, pi writes its own.
+ * Replaces pi's compaction summary with one written by `foldCompaction`. Pi still chooses when to compact and which
+ * messages stay. This extension is the one writer of the summary: a failure ends the compaction as pi's own failure
+ * does, and the session goes on with its messages.
  */
 import { join } from "node:path";
 import { type CompactionEntry, type ExtensionAPI, getAgentDir, type SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
 import { type Config, DEFAULT_CONFIG, readConfig } from "./config.ts";
-import { type Details, foldCompaction, type Preparation, splitFileLists } from "./fold.ts";
-import { INSTRUCTIONS } from "./instructions.ts";
+import { type Compaction, type Details, foldCompaction, type Preparation, splitFileLists } from "./fold.ts";
+import { followers, Stopped, sender, stopsStay } from "./stops.ts";
 
 const STATUS_KEY = "deep-compact";
-/** Stands in for the window of a session whose model states none. */
-const FALLBACK_WINDOW = 200_000;
+/** The entry that a failure leaves in the session. An older bounded writer of summaries left the same one. */
+const ENTRY = "compaction-cap";
+type Failure = { stop: boolean; tokens: number };
 
 const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter((item) => typeof item === "string") : []);
 
 /**
- * Reads what the last compaction left: its parts, and the file lists, which pi carries forward only from its own
- * compactions. A summary that this extension did not write counts as one part.
+ * Reads what the last compaction left: its text, and the file lists, which pi carries forward only from its own
+ * compactions. Lists that the details do not hold stay in the text.
  */
-export function readEarlier(event: Pick<SessionBeforeCompactEvent, "preparation" | "branchEntries">): { preparation: Preparation; earlier: string[] } {
+export function readEarlier(event: Pick<SessionBeforeCompactEvent, "preparation" | "branchEntries">): { preparation: Preparation; earlier: string } {
   const { preparation } = event;
   const previous = event.branchEntries.findLast((entry): entry is CompactionEntry => entry.type === "compaction");
   const details = (previous?.details ?? {}) as Partial<Record<keyof Details, unknown>>;
   const { read, written, edited } = preparation.fileOps;
   const fileOps = { read: new Set([...read, ...strings(details.readFiles)]), written: new Set(written), edited: new Set([...edited, ...strings(details.modifiedFiles)]) };
-  let earlier = strings(details.parts);
-  if (earlier.length === 0 && preparation.previousSummary?.trim()) {
-    const { body } = splitFileLists(preparation.previousSummary);
-    // Lists that the details do not hold would be lost if they left the text.
-    const held = Array.isArray(details.readFiles) || Array.isArray(details.modifiedFiles);
-    earlier = [held && body.trim() ? body : preparation.previousSummary];
-  }
-  return { preparation: { ...preparation, fileOps }, earlier };
+  const text = preparation.previousSummary ?? "";
+  const held = Array.isArray(details.readFiles) || Array.isArray(details.modifiedFiles);
+  const { body } = splitFileLists(text);
+  return { preparation: { ...preparation, fileOps }, earlier: (held && body.trim() ? body : text).trim() };
 }
 
+/** Pi reads `summary` inside its own try, so this error ends the compaction as pi's own failure with this text. */
+const failed = (text: string) => ({
+  compaction: {
+    get summary(): string {
+      throw new Error(text);
+    },
+  } as Compaction,
+});
+
 export default function deepCompact(pi: ExtensionAPI): void {
+  // Another writer of summaries asks here whether this one is loaded, and then writes none.
+  pi.events.on("deep-compact:writes", (ask) => {
+    (ask as { yes?: boolean }).yes = true;
+  });
+
   pi.on("session_before_compact", async (event, ctx) => {
+    const { branchEntries, preparation: { tokensBefore } } = event;
+    const since = branchEntries.slice(branchEntries.findLastIndex((entry) => entry.type === "compaction") + 1);
+    const mark = since.findLast((entry) => entry.type === "custom" && entry.customType === ENTRY) as { data: Failure } | undefined;
+    if (mark?.data.stop) return failed("the provider stopped a summary of this session, and it is not sent again. Go on in a new session.");
+    if (mark && event.reason === "threshold" && tokensBefore < mark.data.tokens * 1.1) {
+      return failed(`the last summary failed. The next try comes at ${Math.ceil(mark.data.tokens * 1.1)} tokens of context, or by /compact.`);
+    }
+
     const warn = (message: string) => ctx.ui.notify(`deep-compact: ${message}`, "warning");
+    const agentDir = getAgentDir();
     let config: Config = DEFAULT_CONFIG;
     try {
-      config = readConfig(join(getAgentDir(), "deep-compact.json"));
+      config = readConfig(join(agentDir, "deep-compact.json"));
     } catch (error) {
       warn(`deep-compact.json is not usable (${error instanceof Error ? error.message : error}). Using the defaults.`);
     }
@@ -50,26 +71,33 @@ export default function deepCompact(pi: ExtensionAPI): void {
       else warn(`model ${config.model.provider}/${config.model.id} is not available. Using the session's model.`);
     }
     if (!model) return;
-    // For a virtual model pi reports the window of the model that answered last.
-    const sessionWindow = ctx.getContextUsage()?.contextWindow || ctx.model?.contextWindow || FALLBACK_WINDOW;
     try {
       const { preparation, earlier } = readEarlier(event);
       const compaction = await foldCompaction(preparation, {
         model,
-        sessionWindow,
-        earlier,
         effort: config.effort,
-        instructions: event.customInstructions ? `${INSTRUCTIONS}\n\nThe user also asks: ${event.customInstructions}` : INSTRUCTIONS,
-        stream: (requested, context, options) => ctx.modelRegistry.streamSimple(requested, context, options),
+        maxChars: config.maxChars,
+        timeLimitMs: config.timeLimit * 1_000,
+        ...(event.customInstructions ? { focus: event.customInstructions } : {}),
+        earlier,
+        sessionFile: ctx.sessionManager.getSessionFile() ?? "",
+        stream: sender({
+          stream: (requested, context, options) => ctx.modelRegistry.streamSimple(requested, context, options),
+          next: followers(agentDir, ctx.modelRegistry.getAvailable()),
+          stay: stopsStay(agentDir, ctx.cwd),
+        }),
         signal: event.signal,
-        onProgress: (done, count) => ctx.ui.setStatus(STATUS_KEY, `summarized ${done} of ${count} parts`),
+        onProgress: (done, count) => ctx.ui.setStatus(STATUS_KEY, `noted ${done} of ${count} stretches`),
       });
       return { compaction };
     } catch (error) {
-      // Without this answer a cancelled /compact goes on to pi's own summary.
       if (event.signal.aborted) return { cancel: true };
-      warn(`${error instanceof Error ? error.message : error}. Pi writes this summary instead.`);
-      return;
+      try {
+        pi.appendEntry(ENTRY, { stop: error instanceof Stopped, tokens: tokensBefore } satisfies Failure);
+      } catch {
+        // The failure below stands where the session takes no entry.
+      }
+      return failed(error instanceof Error ? error.message : String(error));
     } finally {
       ctx.ui.setStatus(STATUS_KEY, undefined);
     }

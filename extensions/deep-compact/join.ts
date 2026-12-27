@@ -1,0 +1,84 @@
+/** Joins notes on the stretches of a session into one checkpoint of a bounded length. */
+
+/** Headings of the checkpoint in groups. One request writes each group, all at the same time. */
+export const GROUPS: readonly { headings: readonly string[]; share: number }[] = [
+  { headings: ["## Goal", "## Constraints & Preferences"], share: 0.35 },
+  { headings: ["## Progress", "## Next Steps"], share: 0.35 },
+  { headings: ["## Key Decisions", "## Critical Context"], share: 0.3 },
+];
+
+/** Characters of one word in these texts, with its space. Paths and commands make words long. */
+const CHARS_PER_WORD = 7;
+export const wordsFor = (chars: number): number => Math.floor(chars / CHARS_PER_WORD);
+
+/** Cuts text at the last line end inside `limit` and says so. */
+export function clip(text: string, limit: number, note = "[Cut here at the length limit.]"): string {
+  if (text.length <= limit) return text;
+  const kept = text.slice(0, Math.max(0, limit - note.length - 1));
+  const end = kept.lastIndexOf("\n");
+  return `${end > kept.length / 2 ? kept.slice(0, end) : kept.replace(/[\ud800-\udbff]$/, "")}\n${note}`;
+}
+
+/** The lines of a checkpoint by their `## ` heading. Lines ahead of the first heading stand under "". */
+export function sections(text: string): Map<string, string[]> {
+  const found = new Map<string, string[]>();
+  let lines: string[] = [];
+  found.set("", lines);
+  for (const line of text.split("\n")) {
+    if (/^## \S/.test(line)) {
+      const heading = line.trim();
+      lines = found.get(heading) ?? [];
+      found.set(heading, lines);
+    } else if (line.trim()) lines.push(line.trimEnd());
+  }
+  return found;
+}
+
+/**
+ * Joins one group of sections with no model: each line once, the newest lines first in the claim on the room, printed
+ * oldest first. It serves where the time limit or a fault ended the request for this group.
+ */
+export function joinPlainly(notes: readonly string[], headings: readonly string[], limit: number): string {
+  const parsed = notes.map(sections);
+  const known = new Set(GROUPS.flatMap((group) => group.headings));
+  const room = Math.floor(limit / headings.length);
+  return headings
+    .map((heading, at) => {
+      // Text under a heading of its own, or under none, belongs to the last section of the last group.
+      const rest = heading === "## Critical Context" && at === headings.length - 1;
+      const lines = parsed.flatMap((part) => [...(part.get(heading) ?? []), ...(rest ? [...part].filter(([name]) => !known.has(name)).flatMap(([, extra]) => extra) : [])]);
+      const last = new Map(lines.map((line, index) => [line.trim(), index]));
+      const once = lines.filter((line, index) => last.get(line.trim()) === index);
+      const kept: string[] = [];
+      let size = heading.length + 60;
+      while (once.length > 0 && size + (once.at(-1)?.length ?? 0) + 1 <= room) {
+        const line = once.pop() ?? "";
+        size += line.length + 1;
+        kept.unshift(line);
+      }
+      if (once.length > 0) kept.unshift(`[${once.length} older lines are left out here.]`);
+      return [heading, ...kept].join("\n");
+    })
+    .join("\n\n");
+}
+
+/** The request for one group of sections. */
+export function joinPrompt(notes: readonly { label: string; text: string }[], headings: readonly string[], limit: number, rules: string): string {
+  const others = GROUPS.flatMap((group) => group.headings).filter((heading) => !headings.includes(heading));
+  return `${notes.map(({ label, text }) => `<notes label="${label}">\n${text}\n</notes>`).join("\n\n")}
+
+The notes above cover one coding-agent session, oldest first. Together they replace the session's older messages: the agent that goes on has only the finished checkpoint and its most recent messages.
+
+Write these sections of the checkpoint, with exactly these headings, in this order:
+${headings.join("\n")}
+
+Other writers write ${others.join(", ")} at the same moment. Leave their matters to them.
+
+- State each matter once. Join what several notes say about it.
+- Where notes disagree, the later notes hold. Name the earlier value only where the change itself matters.
+- An item that later notes report as done, lifted, replaced or dropped is no longer open or in force.
+- Write at most ${wordsFor(limit)} words in all. This bound stands above every request to be complete.
+- When room is short, keep in this order: rules and limits in force, stops and holds that still stand, open work with its next step, who owns what, reasons for choices and for abandoned approaches, live ids, paths, numbers and commands that a next step needs. Give finished work one line for each result that still matters, and name the file that holds its details.
+${rules}
+Output the sections alone.`;
+}

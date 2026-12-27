@@ -5,6 +5,12 @@ import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 
 const usage = { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.5 } };
 
+/** The headings that a join request asks for, or those of a whole summary. */
+function sections(prompt) {
+  if (!prompt.startsWith("<notes ")) return ["## Goal", "## Progress"];
+  return prompt.split("Other writers write")[0].split("in this order:\n").at(-1).trim().split("\n");
+}
+
 export default function (pi) {
   let count = 0;
   pi.registerProvider("scripted", {
@@ -14,7 +20,7 @@ export default function (pi) {
       const prompt = context.messages.filter((m) => m.role === "user").map((m) => (typeof m.content === "string" ? m.content : m.content.map((b) => b.text ?? "").join(""))).join("\n");
       appendFileSync(process.env.SCRIPTED_LOG, `${JSON.stringify({ prompt, reasoning: options?.reasoning })}\n`);
       const fail = process.env.SCRIPTED_FAIL && prompt.includes(process.env.SCRIPTED_FAIL);
-      const message = { role: "assistant", content: [{ type: "text", text: `SUMMARY ${++count}` }], api: "scripted", provider: "scripted", model: model.id, usage, stopReason: fail ? "error" : "stop", timestamp: Date.now(), ...(fail ? { errorMessage: "ValidationException: scripted refusal" } : {}) };
+      const message = { role: "assistant", content: [{ type: "text", text: `${sections(prompt).join("\n- SUMMARY\n\n")}\n- SUMMARY ${++count}` }], api: "scripted", provider: "scripted", model: model.id, usage, stopReason: fail ? "error" : "stop", timestamp: Date.now(), ...(fail ? { errorMessage: "ValidationException: scripted refusal" } : {}) };
       const stream = createAssistantMessageEventStream();
       queueMicrotask(() => { stream.push({ type: "start", partial: message }); stream.push(fail ? { type: "error", reason: "error", error: message } : { type: "done", reason: "stop", message }); stream.end(); });
       return stream;

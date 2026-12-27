@@ -53,30 +53,35 @@ async function compactWithPi(messages, { commands = [{ type: "compact" }], fail 
     child.stdin.write(`${JSON.stringify(commands[0])}\n`);
   });
   const lines = (path) => (existsSync(path) ? readFileSync(path, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
-  return { responses, notes, requests: lines(log), compactions: lines(file).filter((e) => e.type === "compaction") };
+  return { responses, notes, requests: lines(log), entries: lines(file), compactions: lines(file).filter((e) => e.type === "compaction") };
 }
 
 const turns = (n, size = 20_000) => Array.from({ length: n }, (_, i) => [user(`ask ${i}`), assistant("", [`c${i}`]), result(`BEGIN${i} ${"z".repeat(size - 20)} END${i}`, `c${i}`), assistant(`answer ${i}`)]).flat();
 
 test("pi stores the extension's summary, and the end of a long tool result reaches the model", async () => {
-  const { responses, requests, compactions, notes } = await compactWithPi(turns(12));
+  const { responses, requests, compactions, notes } = await compactWithPi(turns(24));
   assert.equal(responses[0].success, true, JSON.stringify(responses[0]));
   assert.deepEqual(notes, []);
   assert.equal(compactions.length, 1);
   assert.equal(compactions[0].fromHook, true);
-  assert.ok(compactions[0].details.parts.length > 0 && compactions[0].details.parts.every((p) => /^SUMMARY \d+$/.test(p)));
-  assert.ok(requests.every((r) => r.reasoning === "high" && r.prompt.includes("Keep the rules of the work complete.")));
+  assert.deepEqual(Object.keys(compactions[0].details).sort(), ["modifiedFiles", "readFiles"]);
+  for (const heading of ["Goal", "Constraints & Preferences", "Progress", "Next Steps", "Key Decisions", "Critical Context"]) assert.equal(compactions[0].summary.split(`## ${heading}\n`).length, 2, heading);
+  const notesOf = requests.filter((r) => !r.prompt.startsWith("<notes "));
+  assert.ok(notesOf.length > 1 && requests.length === notesOf.length + 3);
+  assert.ok(notesOf.every((r) => r.reasoning === "medium" && r.prompt.includes("Keep the rules of the work complete.")));
   assert.ok(requests.some((r) => r.prompt.includes("BEGIN0") && r.prompt.includes("END0")));
 });
 
-test("a refused request leaves pi's own summary in place", async () => {
-  const { responses, compactions, notes } = await compactWithPi(turns(12), { fail: "Keep the rules of the work complete." });
-  assert.equal(responses[0].success, true, JSON.stringify(responses[0]));
-  assert.equal(compactions[0].fromHook ?? false, false);
-  assert.ok(notes.some((n) => n.includes("Pi writes this summary instead")));
+test("a rejected request ends the compaction as failed, and pi writes no summary of its own", async () => {
+  const { responses, compactions, requests, entries } = await compactWithPi(turns(12), { fail: "Keep the rules of the work complete." });
+  assert.equal(responses[0].success, false);
+  assert.match(responses[0].error, /scripted refusal/);
+  assert.equal(compactions.length, 0);
+  assert.ok(requests.every((r) => r.prompt.includes("Keep the rules of the work complete.")));
+  assert.deepEqual(entries.filter((e) => e.type === "custom").map((e) => [e.customType, e.data.stop]), [["compaction-cap", true]]);
 });
 
-test("a second compaction keeps the file lists of the first", async () => {
+test("a second compaction keeps the file lists of the first and writes its text anew", async () => {
   const first = turns(3);
   const compaction = { type: "compaction", summary: "OLD SUMMARY\n\n<read-files>\n/first.md\n</read-files>", firstKeptEntryId: "e0000008", tokensBefore: 9, details: { readFiles: ["/first.md"], modifiedFiles: ["/first.ts"] }, fromHook: true };
   const { requests, compactions, responses } = await compactWithPi([...first, compaction, ...turns(12)]);
@@ -84,7 +89,7 @@ test("a second compaction keeps the file lists of the first", async () => {
   const last = compactions.at(-1);
   assert.equal(compactions.length, 2);
   assert.ok(last.details.readFiles.includes("/first.md") && last.details.modifiedFiles.includes("/first.ts"));
-  assert.equal(last.details.parts[0], "OLD SUMMARY");
-  assert.ok(requests.every((r) => !r.prompt.includes("OLD SUMMARY")));
+  assert.ok(requests.some((r) => r.prompt.includes("OLD SUMMARY")));
   assert.equal(last.summary.match(/<read-files>/g).length, 1);
+  assert.equal(last.summary.split("## Goal").length, 2);
 });

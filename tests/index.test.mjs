@@ -1,21 +1,23 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, test } from "node:test";
 import deepCompact, { readEarlier } from "../extensions/deep-compact/index.ts";
 import { files, MODEL, preparation, scriptedStream, user } from "./support.mjs";
 
+const SUMMARY = "## Goal\n- one";
+
 let agentDir;
 beforeEach(() => { agentDir = mkdtempSync(join(tmpdir(), "deep-compact-")); process.env.PI_CODING_AGENT_DIR = agentDir; });
 
-function setup(answers, { model = MODEL, models = {}, window } = {}) {
-  const handlers = {};
-  deepCompact({ on: (name, handler) => { handlers[name] = handler; } });
+function setup(answers, { model = MODEL, models = {}, cwd = agentDir } = {}) {
+  const handlers = {}, asks = {}, entries = [];
+  deepCompact({ on: (name, handler) => { handlers[name] = handler; }, events: { on: (name, handler) => { asks[name] = handler; } }, appendEntry: (type, data) => entries.push({ type: "custom", customType: type, data }) });
   const { stream, requests } = scriptedStream(answers);
   const notes = [], status = [];
-  const ctx = { model, getContextUsage: () => (window === undefined ? undefined : { tokens: null, contextWindow: window, percent: null }), ui: { notify: (text, type) => notes.push([type, text]), setStatus: (key, text) => status.push(text) }, modelRegistry: { find: (provider, id) => models[`${provider}/${id}`], streamSimple: stream } };
-  return { handlers, ctx, requests, notes, status, run: (event = {}) => handlers.session_before_compact({ preparation: preparation([user("a")]), branchEntries: [], signal: new AbortController().signal, reason: "manual", willRetry: false, ...event }, ctx) };
+  const ctx = { model, cwd, sessionManager: { getSessionFile: () => "/s/session.jsonl" }, ui: { notify: (text, type) => notes.push([type, text]), setStatus: (key, text) => status.push(text) }, modelRegistry: { find: (provider, id) => models[`${provider}/${id}`], getAvailable: () => Object.values(models), streamSimple: stream } };
+  return { handlers, asks, entries, ctx, requests, notes, status, run: (event = {}) => handlers.session_before_compact({ preparation: preparation([user("a")]), branchEntries: [], signal: new AbortController().signal, reason: "manual", willRetry: false, ...event }, ctx) };
 }
 
 test("it registers the compaction hook and nothing else", () => {
@@ -23,25 +25,18 @@ test("it registers the compaction hook and nothing else", () => {
 });
 
 test("a compaction returns the summary and clears the status", async () => {
-  const s = setup(["SUMMARY"]);
+  const s = setup([SUMMARY]);
   const { compaction } = await s.run();
-  assert.equal(compaction.summary, "SUMMARY");
+  assert.equal(compaction.summary, SUMMARY);
   assert.equal(compaction.firstKeptEntryId, "kept");
-  assert.deepEqual(s.status, ["summarized 0 of 1 parts", "summarized 1 of 1 parts", undefined]);
+  assert.deepEqual(s.status, ["noted 0 of 1 stretches", "noted 1 of 1 stretches", undefined]);
   assert.deepEqual(s.notes, []);
 });
 
 test("text typed after /compact reaches the request behind the rules", async () => {
-  const s = setup(["SUMMARY"]);
+  const s = setup([SUMMARY]);
   await s.run({ customInstructions: "keep the port numbers" });
   assert.ok(s.requests[0].prompt.indexOf("Keep the rules of the work complete.") < s.requests[0].prompt.indexOf("keep the port numbers"));
-});
-
-test("a failure warns, clears the status, and leaves the summary to pi", async () => {
-  const s = setup([{ stopReason: "length" }]);
-  assert.equal(await s.run(), undefined);
-  assert.match(s.notes[0][1], /Pi writes this summary instead/);
-  assert.equal(s.status.at(-1), undefined);
 });
 
 test("a cancelled compaction is cancelled in pi too, warns of nothing, and leaves no status", async () => {
@@ -53,24 +48,6 @@ test("a cancelled compaction is cancelled in pi too, warns of nothing, and leave
   assert.equal(s.status.at(-1), undefined);
 });
 
-test("the window pi reports for the session bounds the parts, also with another summarizer", async () => {
-  const strong = { ...MODEL, provider: "q", id: "strong" };
-  writeFileSync(join(agentDir, "deep-compact.json"), '{"model":"q/strong"}');
-  const details = { parts: ["a".repeat(3_000), "b".repeat(3_000)] };
-  for (const [window, count] of [[10_000, 2], [100_000, 3]]) {
-    const s = setup(() => "s", { models: { "q/strong": strong }, window });
-    const { compaction: out } = await s.run({ branchEntries: [compaction(details)] });
-    assert.equal(out.details.parts.length, count);
-  }
-});
-
-test("a virtual model that states no window uses one request for a short span", async () => {
-  const s = setup(() => "s", { model: { ...MODEL, contextWindow: 0 } });
-  const out = await s.run({ preparation: preparation(Array.from({ length: 40 }, () => user("a"))), branchEntries: [compaction({ parts: ["one", "two"] })] });
-  assert.equal(s.requests.length, 1);
-  assert.deepEqual(out.compaction.details.parts, ["one", "two", "s"]);
-});
-
 test("a session with no model is left to pi", async () => {
   const s = setup([], { model: null });
   assert.equal(await s.run(), undefined);
@@ -80,7 +57,7 @@ test("a session with no model is left to pi", async () => {
 test("the configured model and effort write the summary", async () => {
   writeFileSync(join(agentDir, "deep-compact.json"), '{"model":"q/strong","effort":"xhigh"}');
   const strong = { ...MODEL, provider: "q", id: "strong" };
-  const s = setup(["S"], { models: { "q/strong": strong } });
+  const s = setup([SUMMARY], { models: { "q/strong": strong } });
   await s.run();
   assert.equal(s.requests[0].model, strong);
   assert.equal(s.requests[0].options.reasoning, "xhigh");
@@ -89,8 +66,8 @@ test("the configured model and effort write the summary", async () => {
 test("an unknown model or a broken file warns and the session's model writes the summary", async () => {
   for (const text of ['{"model":"q/none"}', "{"]) {
     writeFileSync(join(agentDir, "deep-compact.json"), text);
-    const s = setup(["S"]);
-    assert.equal((await s.run()).compaction.summary, "S");
+    const s = setup([SUMMARY]);
+    assert.equal((await s.run()).compaction.summary, SUMMARY);
     assert.equal(s.requests[0].model, MODEL);
     assert.equal(s.notes[0][0], "warning");
     assert.match(s.notes[0][1], text === "{" ? /deep-compact\.json is not usable/ : /q\/none is not available/);
@@ -104,44 +81,95 @@ test("file lists of the last compaction move from its text to the new lists", ()
   const input = preparation([], { previousSummary: `## Goal\nx${lists}`, fileOps: files(["/c.md"], ["/d.ts"]) });
   const copy = structuredClone(input);
   const out = readEarlier({ preparation: input, branchEntries: [compaction({ readFiles: ["/old.md"] }), compaction({ readFiles: ["/a.md"], modifiedFiles: ["/b.ts"] }, { fromHook: true }), { type: "message" }] });
-  assert.deepEqual(out.earlier, ["## Goal\nx"]);
+  assert.equal(out.earlier, "## Goal\nx");
   assert.deepEqual([...out.preparation.fileOps.read], ["/c.md", "/a.md"]);
   assert.deepEqual([...out.preparation.fileOps.edited], ["/d.ts", "/b.ts"]);
   assert.deepEqual(input, copy);
 });
 
-test("stored parts come back as they were stored", () => {
-  const out = readEarlier({ preparation: preparation([], { previousSummary: "joined" }), branchEntries: [compaction({ parts: ["one", "two"], readFiles: [], modifiedFiles: [] })] });
-  assert.deepEqual(out.earlier, ["one", "two"]);
-});
-
-test("a first compaction has no earlier parts", () => {
-  assert.deepEqual(readEarlier({ preparation: preparation([]), branchEntries: [] }).earlier, []);
-  assert.deepEqual(readEarlier({ preparation: preparation([], { previousSummary: " " }), branchEntries: [] }).earlier, []);
-  assert.deepEqual(readEarlier({ preparation: preparation([], { previousSummary: "x" }), branchEntries: [] }).earlier, ["x"]);
+test("a first compaction has no earlier text", () => {
+  assert.deepEqual(readEarlier({ preparation: preparation([]), branchEntries: [] }).earlier, "");
+  assert.deepEqual(readEarlier({ preparation: preparation([], { previousSummary: " " }), branchEntries: [] }).earlier, "");
+  assert.deepEqual(readEarlier({ preparation: preparation([], { previousSummary: "x" }), branchEntries: [] }).earlier, "x");
 });
 
 test("a summary whose lists have no details keeps them in its text", () => {
-  assert.deepEqual(readEarlier({ preparation: preparation([], { previousSummary: `x${lists}` }), branchEntries: [compaction(undefined)] }).earlier, [`x${lists}`]);
+  assert.deepEqual(readEarlier({ preparation: preparation([], { previousSummary: `x${lists}` }), branchEntries: [compaction(undefined)] }).earlier, `x${lists}`);
 });
 
 test("details that hold no lists leave them in the text", () => {
-  assert.deepEqual(readEarlier({ preparation: preparation([], { previousSummary: `x${lists}` }), branchEntries: [compaction({ model: "other" })] }).earlier, [`x${lists}`]);
+  assert.deepEqual(readEarlier({ preparation: preparation([], { previousSummary: `x${lists}` }), branchEntries: [compaction({ model: "other" })] }).earlier, `x${lists}`);
 });
 
 test("details of another shape are ignored", () => {
   for (const details of [{ readFiles: "a" }, { readFiles: [1, null, "ok"] }, { parts: { 0: "x" } }, [], 5]) {
     const out = readEarlier({ preparation: preparation([], { previousSummary: "text" }), branchEntries: [compaction(details)] });
     assert.ok([...out.preparation.fileOps.read].every((f) => f === "ok"));
-    assert.deepEqual(out.earlier, ["text"]);
+    assert.equal(out.earlier, "text");
   }
 });
 
-test("the parts of one compaction stand unchanged in the next", async () => {
-  const first = setup(["FIRST"]);
+
+const fails = (out) => { assert.deepEqual(Object.keys(out), ["compaction"]); try { return void out.compaction.summary; } catch (error) { return error.message; } };
+const stopped = { stopReason: "error", errorMessage: "Provider stopped with: refusal", rawStopReason: "refusal" };
+const at = (tokens) => ({ preparation: preparation([user("a")], { tokensBefore: tokens }), reason: "threshold" });
+
+test("another writer of summaries learns that this one is loaded", () => {
+  const ask = {};
+  setup([]).asks["deep-compact:writes"](ask);
+  assert.deepEqual(ask, { yes: true });
+});
+
+test("a failure ends the compaction as pi's own, clears the status, and leaves one mark", async () => {
+  const s = setup([{ stopReason: "length" }]);
+  assert.match(fails(await s.run(at(1_000))), /length/);
+  assert.equal(s.status.at(-1), undefined);
+  assert.deepEqual(s.entries, [{ type: "custom", customType: "compaction-cap", data: { stop: false, tokens: 1_000 } }]);
+});
+
+test("behind a failure the next try of its own comes at a tenth more, and /compact or an overflow tries at once", async () => {
+  const mark = [{ type: "custom", customType: "compaction-cap", data: { stop: false, tokens: 1_000 } }];
+  const s = setup(() => SUMMARY);
+  assert.match(fails(await s.run({ ...at(1_099), branchEntries: mark })), /comes at 1100 tokens/);
+  assert.equal(s.requests.length, 0);
+  assert.equal((await s.run({ ...at(1_101), branchEntries: mark })).compaction.summary, SUMMARY);
+  for (const reason of ["manual", "overflow"]) assert.equal((await s.run({ ...at(1_000), branchEntries: mark, reason })).compaction.summary, SUMMARY);
+  assert.equal((await s.run({ ...at(1_000), branchEntries: [...mark, compaction({})] })).compaction.summary, SUMMARY);
+});
+
+test("a stopped summary is sent once where stops stay, and no summary of the session follows it", async () => {
+  writeFileSync(join(agentDir, "stops-stay-dirs.txt"), agentDir);
+  const s = setup([stopped, SUMMARY], { models: { "q/strong": { ...MODEL, provider: "q", id: "strong" } } });
+  mkdirSync(join(agentDir, "extensions"));
+  writeFileSync(join(agentDir, "extensions/model-ladder.json"), '["strong"]');
+  assert.match(fails(await s.run(at(1_000))), /provider stopped the summary/);
+  assert.equal(s.requests.length, 1);
+  assert.deepEqual(s.entries.map((e) => e.data), [{ stop: true, tokens: 1_000 }]);
+  for (const reason of ["threshold", "manual", "overflow"]) assert.match(fails(await s.run({ ...at(9_000), branchEntries: s.entries, reason })), /not sent again/);
+  assert.equal(s.requests.length, 1);
+});
+
+test("elsewhere a stopped summary goes to the next model of the host's order", async () => {
+  const strong = { ...MODEL, provider: "q", id: "strong" };
+  mkdirSync(join(agentDir, "extensions"));
+  writeFileSync(join(agentDir, "extensions/model-ladder.json"), '["strong"]');
+  const s = setup([stopped, stopped, stopped, stopped, SUMMARY], { models: { "q/strong": strong } });
+  assert.equal((await s.run()).compaction.summary, SUMMARY);
+  assert.deepEqual(s.requests.map((r) => r.model.id), ["m", "m", "m", "m", "strong"]);
+  assert.deepEqual(s.entries, []);
+});
+
+test("the settings bound the summary, and the next one is written from it", async () => {
+  writeFileSync(join(agentDir, "deep-compact.json"), '{"maxChars":5000}');
+  const first = setup([`## Goal\n${"- a line\n".repeat(5_000)}`]);
   const one = (await first.run()).compaction;
-  const second = setup(["SECOND"]);
-  const two = (await second.run({ preparation: preparation([user("b")], { previousSummary: one.summary }), branchEntries: [compaction(one.details, { fromHook: true, summary: one.summary })] })).compaction;
-  assert.deepEqual(two.details.parts, ["FIRST", "SECOND"]);
-  assert.ok(!second.requests[0].prompt.includes("FIRST"));
+  assert.ok(one.summary.length <= 5_000);
+  const second = setup([SUMMARY]);
+  await second.run({ preparation: preparation([user("b")], { previousSummary: one.summary }), branchEntries: [compaction(one.details, { fromHook: true, summary: one.summary })] });
+  assert.ok(second.requests[0].prompt.includes(one.summary.slice(0, 4_000)));
+});
+
+test("a summary in parts of the release before is read whole", () => {
+  const out = readEarlier({ preparation: preparation([], { previousSummary: `one\n\n---\n\ntwo${lists}` }), branchEntries: [compaction({ parts: ["one", "two"], readFiles: [], modifiedFiles: [] })] });
+  assert.equal(out.earlier, "one\n\n---\n\ntwo");
 });
