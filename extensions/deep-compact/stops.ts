@@ -98,6 +98,9 @@ const says = (value: string | undefined) => !["", "0"].includes(value ?? "");
 const saidAtLoad = says(process.env.PI_STOPS_STAY);
 type Session = { cwd: string; sessionManager: { getCwd(): string; getHeader(): { cwd?: string } | null } };
 
+/** The path as the kernel follows it. The other form of this call takes `..` out of the words first. */
+const real = realpathSync.native;
+
 /** The text of a file, or undefined where none stands. A link that leads nowhere and a file that does not read throw. */
 const textAt = (file: string): string | undefined => {
   if (!lstatSync(file, { throwIfNoEntry: false })) return undefined;
@@ -118,14 +121,14 @@ const pathsOf = (line: string): string[] => {
   // The line is walked as it is written: `..` behind a link leaves the directory that the link leads to.
   let stands = path;
   while (!lstatSync(stands, { throwIfNoEntry: false }) && dirname(stands) !== stands) stands = dirname(stands);
-  return [resolve(path), resolve(realpathSync(stands), `./${path.slice(stands.length)}`)];
+  return [resolve(path), resolve(real(stands), `./${path.slice(stands.length)}`)];
 };
 
 /** A directory and each one above it, by its own words and by its real path. */
 const upFrom = (dir: string): string[] => {
   if (!statSync(dir).isDirectory()) throw new Error("the path names no directory");
   const up = (path: string): string[] => [path, ...(dirname(path) === path ? [] : up(dirname(path)))];
-  return [...up(resolve(dir)), ...up(realpathSync(dir))];
+  return [...up(resolve(dir)), ...up(real(dir))];
 };
 
 /**
@@ -145,7 +148,7 @@ export function stopsStay(ctx: Session, agentDir: () => string = getAgentDir): b
     const held = new Set(named.flatMap(pathsOf));
     const header = ctx.sessionManager.getHeader()?.cwd;
     const dirs = [process.cwd(), ctx.cwd, ctx.sessionManager.getCwd(), ...(header ? [header] : [])];
-    return dirs.flatMap(upFrom).some((path) => held.has(path) || held.has(realpathSync(path)));
+    return dirs.flatMap(upFrom).some((path) => held.has(path) || held.has(real(path)));
   } catch {
     return true;
   }
