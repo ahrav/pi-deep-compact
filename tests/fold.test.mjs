@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import fc from "fast-check";
-import { addUsage, fileLists, foldCompaction, NOTES_CHARS, SEGMENT_CHARS, segment, segmentLimit, splitFileLists, TOOL_RESULT_CHARS, widenToolResults } from "../extensions/deep-compact/fold.ts";
+import { addUsage, fileLists, foldCompaction, NOTES_SHARE, SEGMENT_CHARS, segment, segmentLimit, splitFileLists, TOOL_RESULT_CHARS, widenToolResults } from "../extensions/deep-compact/fold.ts";
 import { GROUPS, joinPlainly, pick } from "../extensions/deep-compact/join.ts";
 import { Stopped, sender } from "../extensions/deep-compact/stops.ts";
 import { assistant, files, MODEL, preparation, result, scriptedStream, serialize, usage, user } from "./support.mjs";
@@ -156,7 +156,7 @@ test("notes on each segment go into one text, with each section once", async () 
   assert.deepEqual(out.details, { readFiles: ["r.md"], modifiedFiles: ["e.ts"] });
   assert.equal(out.firstKeptEntryId, "kept");
   assert.equal(out.tokensBefore, 123);
-  assert.equal(out.usage.cost.total, 2 * (1 + 2 + 3 + 4 + 5 + 6));
+  assert.equal(out.usage.cost.total, 2 * (1 + 2 + 3 + 4 + 5 + 6 + 7 + 8));
   assert.deepEqual(progress, [[0, 3], [1, 3], [2, 3], [3, 3]]);
 });
 
@@ -271,7 +271,7 @@ test("no request for notes starts behind their time", async () => {
 
 test("notes that reach the output limit are asked for once more, at half the length and low effort", async () => {
   const { stream, requests } = scriptedStream((i, prompt) => (i === 0 ? { stopReason: "length" } : both(i, prompt)));
-  await foldCompaction(preparation([user("a")]), options(sender({ stream }), { maxChars: 7_000 }));
+  await foldCompaction(preparation([user("a")]), options(sender({ stream }), { maxChars: 6_000 }));
   assert.deepEqual(requests.map((r) => [Number(/Write at most (\d+) words/.exec(r.prompt)[1]), r.options.reasoning]), [[1_000, "high"], [500, "low"]]);
 });
 
@@ -282,7 +282,9 @@ test("a join gives its own sections alone, and one that leaves a section out is 
   assert.equal(out.summary, all);
   const half = scriptedStream((i, prompt) => (isJoin(prompt) ? `${asked(prompt)[0]}\n- half` : both(i, prompt)));
   const plain = await foldCompaction(preparation([big("ONE"), big("TWO")]), options(half.stream));
-  assert.ok(!plain.summary.includes("- half") && plain.summary.includes("- TWO Constraints & Preferences"));
+  const [{ headings }] = GROUPS;
+  assert.ok(headings.length > 1 && !plain.summary.includes(`${headings[0]}\n- half`));
+  for (const heading of headings) assert.ok(plain.summary.includes(`- TWO ${heading.slice(3)}`), heading);
   // A heading with nothing below it counts as left out.
   assert.equal(pick("## Goal\n\n## Progress\n- x", ["## Goal", "## Progress"]), undefined);
 });
@@ -367,7 +369,7 @@ test("the preparation is left as it was", async () => {
 test("notes have a bound of their own", async () => {
   const { stream, requests } = scriptedStream(both);
   await foldCompaction(preparation([big("ONE"), big("TWO")]), options(stream));
-  assert.ok(requests.filter((r) => !isJoin(r.prompt)).every((r) => r.prompt.includes(`Write at most ${Math.floor(NOTES_CHARS / 7)} words in all.`)));
+  assert.ok(requests.filter((r) => !isJoin(r.prompt)).every((r) => r.prompt.includes(`Write at most ${Math.floor((40_000 * NOTES_SHARE) / 6)} words in all.`)));
 });
 
 test("file lists hold their limit and name how many are left out", () => {

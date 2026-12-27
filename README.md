@@ -66,7 +66,7 @@ Put these in `~/.pi/agent/deep-compact.json`. Every field is optional.
 {
   "model": "provider/model-id",
   "effort": "medium",
-  "maxChars": 36000,
+  "maxChars": 60000,
   "timeLimit": 180
 }
 ```
@@ -75,7 +75,7 @@ Put these in `~/.pi/agent/deep-compact.json`. Every field is optional.
 |---|---|---|
 | `model` | the session's model | The model that writes the summary |
 | `effort` | `medium` | `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` |
-| `maxChars` | `36000` | Characters of the whole summary, file lists included. At least 4000 |
+| `maxChars` | `60000` | Characters of the whole summary, file lists included. At least 4000 |
 | `timeLimit` | `180` | Seconds that one compaction may take. At least 20 |
 
 Pi's own settings `compaction.reserveTokens` and `compaction.keepRecentTokens` work as before. Text after `/compact` is
@@ -90,8 +90,8 @@ passed on to every request.
    with its reason, and every open item.
 3. Up to 20,000 characters of each tool result reach the model. Pi's own compaction sends 2,000, so a rule further down a
    brief or a skill file is lost there.
-4. Three requests at the same time join the notes and the summary of the compaction before, each for two sections of the
-   summary. Each matter stands once, and later notes win over earlier ones. A span of one segment takes one request in all.
+4. Five requests at the same time join the notes and the summary of the compaction before, each for its own sections of
+   the summary. Each matter stands once, and later notes win over earlier ones. A span of one segment takes one request in all.
 5. The notes have the first 60% of the time limit. When it ends, the notes written by then count, and the summary names the
    messages that have none and the session's file that holds them. A join that is not finished is made from the notes with
    no model.

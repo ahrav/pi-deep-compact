@@ -67,7 +67,7 @@ test("pi stores the extension's summary, and the end of a long tool result reach
   assert.deepEqual(Object.keys(compactions[0].details).sort(), ["modifiedFiles", "readFiles"]);
   for (const heading of ["Goal", "Constraints & Preferences", "Progress", "Next Steps", "Key Decisions", "Critical Context"]) assert.equal(compactions[0].summary.split(`## ${heading}\n`).length, 2, heading);
   const notesOf = requests.filter((r) => !r.prompt.startsWith("<notes "));
-  assert.ok(notesOf.length > 1 && requests.length === notesOf.length + 3);
+  assert.ok(notesOf.length > 1 && requests.length === notesOf.length + 5);
   assert.ok(notesOf.every((r) => r.reasoning === "medium" && r.prompt.includes("Keep the rules of the work complete.")));
   assert.ok(requests.some((r) => r.prompt.includes("BEGIN0") && r.prompt.includes("END0")));
 });

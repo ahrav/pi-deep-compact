@@ -22,8 +22,8 @@ export const TOOL_RESULT_CHARS = 20_000;
 /** Serialized characters of one segment: about 85k tokens of agent transcript. */
 export const SEGMENT_CHARS = 200_000;
 const PARALLEL_REQUESTS = 8;
-/** Characters that the notes on one segment may take. */
-export const NOTES_CHARS = 16_000;
+/** The notes on one segment may take this share of the summary's length. */
+export const NOTES_SHARE = 0.4;
 /** The share of the time limit that the notes may use. The join has the rest. */
 const NOTES_TIME = 0.6;
 /** The time inside the limit that a request behind its abort and the plain join may use. */
@@ -245,7 +245,7 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
     onProgress?.(0, segments.length);
     const worker = async (): Promise<void> => {
       for (let index = next++; index < segments.length; index = next++) {
-        results[index] = await summarize(segments[index] ?? [], until, alone ? room : NOTES_CHARS, alone ? earlier || undefined : undefined);
+        results[index] = await summarize(segments[index] ?? [], until, alone ? room : maxChars * NOTES_SHARE, alone ? earlier || undefined : undefined);
         onProgress?.(++done, segments.length);
       }
     };
@@ -265,13 +265,13 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
       const all = [...(earlier ? [{ label: "the checkpoint of the time before", text: earlier }] : []), ...notes];
       const claim = room - lost.reduce((sum, line) => sum + line.length + 4, 0) - 4;
       const groups = await Promise.all(
-        GROUPS.map(async ({ headings, share }, index) => {
+        GROUPS.map(async ({ headings, share }) => {
           const limit = Math.floor(claim * share);
           const plain = () => joinPlainly(all.map(({ text }) => text), headings, limit);
           if (Date.now() >= end) return plain();
           try {
             const { text, cut } = await ask(end, async (signal) => {
-              const prompt = joinPrompt(all, headings, limit, index === 0 ? `${JOIN_RULES}${lines}\n` : lines);
+              const prompt = joinPrompt(all, headings, limit, headings.includes("## Constraints & Preferences") ? `${JOIN_RULES}${lines}\n` : lines);
               const context = normalizeContext({ systemPrompt: SYSTEM, messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }] });
               const reasoning = model.reasoning && effort && effort !== "off" ? { reasoning: effort } : {};
               const answer = await (await options.stream(model, context, { signal, cacheRetention: "none", ...reasoning })).result();

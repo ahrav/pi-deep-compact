@@ -1,14 +1,16 @@
 /** Joins notes on the stretches of a session into one checkpoint of a bounded length. */
 
-/** Headings of the checkpoint in groups. One request writes each group, all at the same time. */
+/** Headings of the checkpoint, each with its share of the room. One request writes each section, all at the same time. */
 export const GROUPS: readonly { headings: readonly string[]; share: number }[] = [
-  { headings: ["## Goal", "## Constraints & Preferences"], share: 0.35 },
-  { headings: ["## Progress", "## Next Steps"], share: 0.35 },
-  { headings: ["## Key Decisions", "## Critical Context"], share: 0.3 },
+  { headings: ["## Goal", "## Next Steps"], share: 0.2 },
+  { headings: ["## Constraints & Preferences"], share: 0.25 },
+  { headings: ["## Progress"], share: 0.17 },
+  { headings: ["## Key Decisions"], share: 0.17 },
+  { headings: ["## Critical Context"], share: 0.21 },
 ];
 
 /** Characters of one word in these texts, with its space. Paths and commands make words long. */
-const CHARS_PER_WORD = 7;
+const CHARS_PER_WORD = 6;
 export const wordsFor = (chars: number): number => Math.floor(chars / CHARS_PER_WORD);
 
 /** Cuts text at the last line end inside `limit` and says so. */
@@ -85,8 +87,8 @@ Other writers write ${others.join(", ")} at the same moment. Leave their matters
 - State each matter once. Join what several notes say about it.
 - Where notes disagree, the later notes hold. Name the earlier value only where the change itself matters.
 - An item that later notes report as done, lifted, replaced or dropped is no longer open or in force.
-- Write at most ${wordsFor(limit)} words in all. This bound stands above every request to be complete.
-- When room is short, keep in this order: rules and limits in force, stops and holds that still stand, open work with its next step, who owns what, reasons for choices and for abandoned approaches, live ids, paths, numbers and commands that a next step needs. Give finished work one line for each result that still matters, and name the file that holds its details.
+- Write at most ${wordsFor(limit)} words in all. This bound stands above every request to be complete. Use the room: while words are left, carry over each fact of the notes with its exact figures, names, paths, commands, errors, ids and reasons. A detail that you leave out is lost to the agent.
+- Only when room is short, leave things out, and keep in this order: rules and limits in force, stops and holds that still stand, open work with its next step, who owns what, reasons for choices and for abandoned approaches, live ids, paths, numbers and commands that a next step needs. Shorten finished work first.
 ${rules}
 Output the sections alone.`;
 }
