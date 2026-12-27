@@ -294,6 +294,8 @@ test("a summary that may have been stopped bars the same conversation, and one t
   assert.match(fails(await s.run(at(1_000))), /provider stopped/);
   assert.deepEqual(s.entries.map((e) => e.data), [{ stop: true, kind: "doubt", tokens: 1_000 }]);
   for (const reason of ["threshold", "manual", "overflow"]) assert.match(fails(await s.run({ ...at(1_000), branchEntries: s.entries, reason })), /same conversation is not sent again/);
+  // Back in the tree, ahead of the mark, the conversation is the same.
+  assert.match(fails(await s.run({ ...at(1_000), branchEntries: [], reason: "manual" })), /same conversation is not sent again/);
   assert.match(fails(await s.run({ ...at(1_050), branchEntries: s.entries })), /comes at 1100 tokens/);
   assert.equal(s.requests.length, 1);
   assert.equal((await s.run({ ...at(1_050), branchEntries: s.entries, reason: "manual" })).compaction.summary, SUMMARY);

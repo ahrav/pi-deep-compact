@@ -23,7 +23,8 @@ test("a stop by the content filter or the cyber policy alone may go out again", 
 test("any other stop, a second reason and a reason that does not read may not", () => {
   for (const text of [
     "bio_policy: made", "Provider stopped with: guardrail_intervened", "Provider stopped with: refusal", "Provider stopped with: a_new_reason", "", "terminated",
-    `${FILTER} [code biosecurity]`, `${FILTER}. The input was flagged for biological weapons.`, `Provider stopped with: a_new_reason. ${FILTER}`, "cyber_policy: biosecurity", "cyber_policy: made", "This request was flagged for possible cybersecurity risk.",
+    `${FILTER} [code biosecurity]`, `${FILTER}. The input was flagged for biological weapons.`, `Provider stopped with: a_new_reason. ${FILTER}`, "cyber_policy: biosecurity", "cyber_policy: made", "This request was flagged for possible cybersecurity risk.", "This request was flagged for possible\n cybersecurity\nrisk.",
+    "This request was flagged for possible cybersecurity risk. Learn more here: https://platform.example/docs/cyber_policy",
     "cyber_policy: This request has been flagged for potentially high-risk cyber activity. Learn more here: https://platform.example/docs It names a weapon.",
     "This request was flagged for biological weapons. Read about our content filters in the documentation.", `{"error": {"message": "${FILTER}", "reason": "biosecurity"}}`,
     "The request was declined for biological misuse and not by the content filter", "blocked by the content filter and the biosecurity policy", "Error Code biosecurity: This request has been blocked by our content filters.",

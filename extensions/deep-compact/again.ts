@@ -40,7 +40,10 @@ export const errorText = (answer: AssistantMessage): string | undefined => {
 };
 
 /** True where the text names one of the two and nothing else. A risk is the reason of the cyber policy only beside its code. */
-const whole = (text: unknown) => typeof text === "string" && WHOLE.test(text.replace(/\s+/g, " ").trim()) && (!/cybersecurity risk/i.test(text) || /cyber_policy/i.test(text));
+const whole = (said: unknown) => {
+  const text = typeof said === "string" ? said.replace(/\s+/g, " ").trim() : "";
+  return WHOLE.test(text) && (!/cybersecurity risk/i.test(text) || /cyber_policy/i.test(text.replace(/https?:\/\/\S+/g, "")));
+};
 /** True for a code beside the text that names no other reason. */
 const neutral = (code: unknown) => code === undefined || typeof code === "number" || CARRIER.test(String(code)) || RAW.test(String(code));
 

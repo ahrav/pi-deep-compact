@@ -126,7 +126,12 @@ test("words that look like a stop close nothing where the host's own test reads 
   const login = { stopReason: "error", errorMessage: "AccessDeniedException: User: arn:aws:sts::1:assumed-role/safety/x is not authorized to perform: bedrock:InvokeModel" };
   assert.equal((await run([lost, GOOD])).models, "mm");
   assert.equal((await run([login, GOOD])).models, "mb");
-  assert.equal((await run([words, GOOD])).error.kind, "closed");
+  assert.equal((await run([words, GOOD])).error.kind, "doubt");
+  assert.equal((await run([{ stopReason: "error", errorMessage: "this prompt is blocked" }, GOOD])).error.kind, "closed");
+  // A stop that closes the session goes ahead of a doubt of another request.
+  const { stream } = scriptedStream((n) => (n === 0 ? words : new Promise((done) => setTimeout(() => done(stop), 20))));
+  const send = sender({ stream, baseDelayMs: 1 });
+  assert.deepEqual((await Promise.allSettled([send(MODEL, context, {}), send(MODEL, context, {})])).map(({ reason }) => reason.kind), ["doubt", "closed"]);
   try {
     const agent = (process.env.PI_CODING_AGENT_DIR = dir());
     mkdirSync(join(agent, "extensions"));

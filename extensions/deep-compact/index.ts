@@ -72,7 +72,9 @@ export default function deepCompact(pi: ExtensionAPI): void {
     if (barred()) return failed(BARRED);
     const since = branchEntries.slice(branchEntries.findLastIndex((entry) => entry.type === "compaction") + 1);
     const last = marks(since).at(-1);
-    if (last?.kind === "doubt" && tokensBefore <= (last.tokens ?? 0)) return failed("the last summary may have been stopped by the provider, and the same conversation is not sent again. A later one that has grown is.");
+    // A move in the tree leads back to the same conversation past the mark, and its size tells it there.
+    const doubted = marks(session.sessionManager.getEntries()).some((mark) => mark.kind === "doubt" && mark.tokens === tokensBefore);
+    if (doubted || (last?.kind === "doubt" && tokensBefore <= (last.tokens ?? 0))) return failed("the last summary may have been stopped by the provider, and the same conversation is not sent again. A later one that has grown is.");
     const next = (last?.tokens ?? 0) * 1.1;
     if (event.reason === "threshold" && tokensBefore < next) return failed(`the last summary failed. The next try comes at ${Math.ceil(next)} tokens of context, or by /compact.`);
 

@@ -50,6 +50,8 @@ const FAULT = new RegExp(
 );
 /** Refusals of the transport and of a relay. They judge no request. */
 const TRANSPORT = /(?:NGHTTP2_)?REFUSED_STREAM|connection\W{0,2}refused|refused by the harness/gi;
+/** Words of a limit. A provider that blocks a login for a while uses the words of a stop too. */
+const LIMITED = /\b429\b|rate.?limit|throttl|too many requests|temporar/i;
 /** The name of a host that was not found, and the caller of a rejected login. A name judges no request. */
 const NAMES = /\bgetaddrinfo \w+ \S+|\bUser: \S+(?= is not authorized to perform)/gi;
 /** The words that pi writes ahead of a provider's stop reason. */
@@ -108,8 +110,8 @@ function stopOf(answer: AssistantMessage, text: string, reads: Reads): Kind | un
   const stopReasons = [...(errorMessage ?? "").matchAll(WRITTEN)].map(([, reason]) => reason);
   const judged = [read, { ...read, stopReason: "stop", stopReasons } as AssistantMessage].map(reads);
   if (judged.includes(true)) return "closed";
-  // The words here are wider than those of the other test, so where that one reads no stop there is a doubt.
-  if (unknown || STOP.test(`${rawStopReason} ${errorMessage}`) || NAMED.test(errorMessage ?? "")) return judged.includes(undefined) ? "closed" : "doubt";
+  // The words here are wider than those of the other test, so where that one reads no stop there is a doubt, and so there is beside a limit.
+  if (unknown || STOP.test(`${rawStopReason} ${errorMessage}`) || NAMED.test(errorMessage ?? "")) return judged.includes(undefined) && !LIMITED.test(errorMessage ?? "") ? "closed" : "doubt";
   // A short answer with no heading can be a model that declines in words.
   return answer.stopReason === "stop" && text.length > 0 && text.length < 1_000 && !/^#/m.test(text) ? "doubt" : undefined;
 }
@@ -258,7 +260,7 @@ export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_0
   /** Each request that brought no summary. The word that stops stay can come later, in a wait or beside an abort, and a stop from before it counts then. */
   const ends: { answer: AssistantMessage; text: string; stop: Kind | undefined }[] = [];
   const hold = (reads: Reads) => {
-    const end = ends.find(({ stop }) => stop && stop !== "again") ?? (stays() ? ends.find((each) => (each.stop ??= stopOf(each.answer, each.text, reads))) : undefined);
+    const end = ends.find(({ stop }) => stop === "closed") ?? ends.find(({ stop }) => stop === "doubt") ?? (stays() ? ends.find((each) => (each.stop ??= stopOf(each.answer, each.text, reads))) : undefined);
     if (end?.stop) throw stoppedBy(end.answer, end.stop);
     bar?.();
   };
