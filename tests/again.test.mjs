@@ -12,21 +12,25 @@ test("a stop by the content filter or the cyber policy alone may go out again", 
     "This request has been blocked by our content filters. Please adjust your text prompt to submit a new request.", `${FILTER} [Stopped by the provider for the request's content]`,
     "This request violates our cyber use policy", "blocked by the content filter and the cyber policy".replace(/^/, "The request was "), "Cyber safeguards flagged this message.",
     "cyber_policy: This request was flagged for possible cybersecurity risk.", "This content was flagged for potentially high-risk cyber activity [code cyber_policy]",
-    "Provider stopped with: content_filtered", "Response incomplete: content_filter", "Provider finish_reason: content_filter", "cyber_policy", "content_filter",
+    "cyber_policy: This request has been flagged for potentially high-risk cyber activity. Learn more here: https://platform.example/docs/cyber-safety",
+    "HTTP 400: Output blocked by content filtering policy", "Provider stopped with: content_filtered", "Response incomplete: content_filter", "Provider finish_reason: content_filter", "cyber_policy", "content_filter",
   ]) assert.equal(goesAgain(end(text)), true, text);
   assert.equal(goesAgain(end(FILTER, { rawStopReason: "content_filtered" })), true);
   assert.equal(goesAgain(end(FILTER, code("ValidationException"))), true);
+  assert.equal(goesAgain(end(FILTER, { diagnostics: [{ type: "x", timestamp: 1, error: { name: "Error", message: FILTER, code: 400 } }] })), true);
 });
 
 test("any other stop, a second reason and a reason that does not read may not", () => {
   for (const text of [
     "bio_policy: made", "Provider stopped with: guardrail_intervened", "Provider stopped with: refusal", "Provider stopped with: a_new_reason", "", "terminated",
-    `${FILTER} [code biosecurity]`, `${FILTER}. The input was flagged for biological weapons.`, `Provider stopped with: a_new_reason. ${FILTER}`, "cyber_policy: biosecurity", "cyber_policy: made",
+    `${FILTER} [code biosecurity]`, `${FILTER}. The input was flagged for biological weapons.`, `Provider stopped with: a_new_reason. ${FILTER}`, "cyber_policy: biosecurity", "cyber_policy: made", "This request was flagged for possible cybersecurity risk.",
+    "cyber_policy: This request has been flagged for potentially high-risk cyber activity. Learn more here: https://platform.example/docs It names a weapon.",
     "This request was flagged for biological weapons. Read about our content filters in the documentation.", `{"error": {"message": "${FILTER}", "reason": "biosecurity"}}`,
     "The request was declined for biological misuse and not by the content filter", "blocked by the content filter and the biosecurity policy", "Error Code biosecurity: This request has been blocked by our content filters.",
   ]) assert.equal(goesAgain(end(text)), false, text);
   assert.equal(goesAgain(end(FILTER, { rawStopReason: "misuse" })), false);
   assert.equal(goesAgain(end(FILTER, code("AccessDeniedException"))), false);
+  for (const error of [{ message: "guardrail_intervened", code: "guardrail_intervened" }, { message: FILTER, code: "guardrail_intervened" }, { message: `${FILTER} and biosecurity` }]) assert.equal(goesAgain(end(FILTER, { diagnostics: [{ type: "x", timestamp: 1, error }] })), false);
   assert.equal(goesAgain({ ...end(FILTER), errorMessage: { message: FILTER } }), false);
   assert.equal(goesAgain({ ...end(undefined), stopReason: "stop" }), false);
 });

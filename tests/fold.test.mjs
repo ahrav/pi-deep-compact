@@ -299,6 +299,11 @@ test("a stopped request to shorten ends the compaction, and a faulty one is made
   assert.ok((await run(new Error("no model"))).summary.includes("- A Goal kept"));
 });
 
+test("a stop that closes the session goes ahead of an earlier one by the content filter", async () => {
+  const { stream } = scriptedStream((_, prompt) => (labelOf(prompt) === "TWO" ? new Promise((done) => setTimeout(() => done({ stopReason: "error", errorMessage: "Provider stopped with: refusal" }), 60)) : { stopReason: "error", errorMessage: "Provider stopped with: content_filtered" }));
+  await assert.rejects(foldCompaction(preparation([big("ONE"), big("TWO")]), options(sender({ stream, stay: true }))), (error) => error instanceof Stopped && error.kind === "closed");
+});
+
 test("a stop beside another failure is the one that is reported, in either order", async () => {
   const stopped = { stopReason: "error", errorMessage: "Provider stopped with: refusal", rawStopReason: "refusal" };
   const bad = { stopReason: "error", errorMessage: "ValidationException: bad request" };

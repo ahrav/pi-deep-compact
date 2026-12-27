@@ -7,12 +7,12 @@ import { join } from "node:path";
 import { type CompactionEntry, type ExtensionAPI, type ExtensionContext, getAgentDir, type SessionBeforeCompactEvent, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { type Config, DEFAULT_CONFIG, readConfig } from "./config.ts";
 import { type Compaction, type Details, foldCompaction, joinParts, type Preparation, splitFileLists } from "./fold.ts";
-import { Barred, followers, isListed, list, Stopped, sender, stopsStay } from "./stops.ts";
+import { Barred, followers, isListed, type Kind, list, Stopped, sender, stopsStay } from "./stops.ts";
 
 const STATUS_KEY = "deep-compact";
 /** The entry that a failure leaves in the session. An older bounded writer of summaries left the same one. */
 const ENTRY = "compaction-cap";
-type Failure = { stop: boolean; closed?: boolean; tokens: number };
+type Failure = { stop: boolean; kind?: Kind; tokens: number };
 
 const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter((item) => typeof item === "string") : []);
 
@@ -66,12 +66,14 @@ export default function deepCompact(pi: ExtensionAPI): void {
     // A closed stop holds under every setting, any other one where stops stay.
     const barred = () => {
       const closed = !stays();
-      return marks(session.sessionManager.getEntries()).some((mark) => mark.stop && (mark.closed || !closed)) || isListed(agentDir, origin, closed);
+      return marks(session.sessionManager.getEntries()).some((mark) => mark.stop && (mark.kind === "closed" || !closed)) || isListed(agentDir, origin, closed);
     };
     const BARRED = "the provider stopped a summary of this session, and it is not sent again. Go on in a new session.";
     if (barred()) return failed(BARRED);
     const since = branchEntries.slice(branchEntries.findLastIndex((entry) => entry.type === "compaction") + 1);
-    const next = (marks(since).at(-1)?.tokens ?? 0) * 1.1;
+    const last = marks(since).at(-1);
+    if (last?.kind === "doubt" && tokensBefore <= (last.tokens ?? 0)) return failed("the last summary may have been stopped by the provider, and the same conversation is not sent again. A later one that has grown is.");
+    const next = (last?.tokens ?? 0) * 1.1;
     if (event.reason === "threshold" && tokensBefore < next) return failed(`the last summary failed. The next try comes at ${Math.ceil(next)} tokens of context, or by /compact.`);
 
     // The status line of a session that was reloaded meanwhile throws, and the summary still counts.
@@ -121,14 +123,14 @@ export default function deepCompact(pi: ExtensionAPI): void {
     } catch (error) {
       const stop = error instanceof Stopped;
       // A cancelled compaction leaves no mark, except for a stop that must stay.
-      if (!(error instanceof Barred) && (!event.signal.aborted || (stop && (error.closed || stays())))) {
+      if (!(error instanceof Barred) && (!event.signal.aborted || (stop && (error.kind !== "again" || stays())))) {
         try {
-          if (stop) list(agentDir, origin, error.closed);
+          if (stop) list(agentDir, origin, error.kind === "closed");
         } catch {
           // The entry below holds the stop for this session.
         }
         try {
-          pi.appendEntry(ENTRY, { stop, ...(stop && error.closed ? { closed: true } : {}), tokens: tokensBefore } satisfies Failure);
+          pi.appendEntry(ENTRY, { stop, ...(stop && { kind: error.kind }), tokens: tokensBefore } satisfies Failure);
         } catch {
           // The end below stands where the session takes no entry.
         }

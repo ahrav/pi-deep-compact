@@ -167,6 +167,8 @@ passed on to every request.
   then to the next model. Where stops have to stay, the request is sent once.
 - **Any other stop** closes the request at its first send, under every setting: a refusal, a guardrail, a second reason beside
   the two, or a reason that does not read.
+- **What may be a stop** is sent once too: a short answer with no heading, or words of a stop in which the test of
+  `model-fallback.ts` reads none. The same conversation is not sent again, and a later one that has grown is.
 - **Behind a stop that closes or has to stay,** no later compaction of the session, its source or its forks sends a request. Go
   on in a new session. `~/.pi/agent/deep-compact-stops.txt` lists these sessions by the id of their first entry.
 - **Where stops have to stay:** one of these is enough, and each is asked again at every send.

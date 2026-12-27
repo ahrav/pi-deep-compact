@@ -10,14 +10,14 @@ const CYBER = String.raw`cyber(?:[ _-]?security)?(?:[ _-]us(?:e|age))?[ _-]polic
 const CODE = "content[_-]?filter(?:ed)?|cyber_policy";
 /** What pi, Bedrock and other clients put ahead of a provider's text. */
 const HEAD =
-  `(?:(?:(?:validation|throttling|model stream|internal server) error|ModelErrorException|service unavailable|429 rate limit|(?:error code )?(?:${CODE})): )?` +
+  `(?:(?:(?:validation|throttling|model stream|internal server) error|ModelErrorException|service unavailable|429 rate limit|HTTP \\d{3}|(?:error code )?(?:${CODE})): )?` +
   String.raw`(?:The model returned the following errors: |Too many requests\. )?`;
 /** One sentence that names the filter or the policy as what stopped the request. */
 const SENTENCE =
   String.raw`(?:(?:the|this|your) )?(?:generated )?(?:output|request|response|prompt|input|text|content|image|message) ` +
   String.raw`(?:(?:(?:has been|was|is) )?(?:blocked|stopped|rejected) (?:by|under) |violates )(?:(?:our|the|a) )?(?:${FILTER}|${CYBER})(?: and (?:by )?(?:(?:our|the|a) )?(?:${FILTER}|${CYBER}))?` +
   "|Cyber safeguards flagged this (?:message|request)" +
-  "|(?:the|this|your) (?:request|content|message|prompt) (?:has been|was) flagged for (?:(?:potentially )?high-risk cyber activity|possible cybersecurity risk)";
+  String.raw`|(?:(?:the|this|your) )?(?:output|request|response|prompt|input|text|content|message) (?:has been|was|is) flagged for (?:potentially high-risk cyber activity|possible cybersecurity risk)\.?(?: Learn more here: https?://\S+)?`;
 /** What follows such a sentence and names no reason: how to ask again, a code, and the mark of an extension that keeps stops. */
 const TAIL = String.raw`(?: Please adjust your text prompt to submit a new request\.)?(?: \[code (?:invalid_request_error|${CODE})\])?(?: \[Stopped by the provider for the request's content\])?`;
 /** The whole text of such a stop. A text of any other shape can name a second reason. */
@@ -30,8 +30,21 @@ const RAW = new RegExp(`^(?:${CODE}|error|failed)$`, "i");
 /** The exceptions of Bedrock that carry a provider's text. Each says nothing about the reason of a stop. */
 const CARRIER = /^(?:Validation|Throttling|ModelStreamError|ModelError|InternalServer|ServiceUnavailable)Exception$/;
 
+/** One of the two names anywhere in a text. */
+export const NAMED = new RegExp(`(?<![a-z0-9])(?:${FILTER}|${CYBER}|${CODE})(?![a-z0-9])`, "i");
+
+/** The error text of an answer. A provider can hand on an object in its place. */
+export const errorText = (answer: AssistantMessage): string | undefined => {
+  const said: unknown = answer.errorMessage;
+  return said === undefined || typeof said === "string" ? said : JSON.stringify(said);
+};
+
+/** True where the text names one of the two and nothing else. A risk is the reason of the cyber policy only beside its code. */
+const whole = (text: unknown) => typeof text === "string" && WHOLE.test(text.replace(/\s+/g, " ").trim()) && (!/cybersecurity risk/i.test(text) || /cyber_policy/i.test(text));
+/** True for a code beside the text that names no other reason. */
+const neutral = (code: unknown) => code === undefined || typeof code === "number" || CARRIER.test(String(code)) || RAW.test(String(code));
+
 export function goesAgain({ errorMessage, rawStopReason, diagnostics, stopReason }: AssistantMessage): boolean {
-  if (stopReason === "stop" || typeof errorMessage !== "string") return false;
-  const codes = (diagnostics ?? []).map(({ details }) => (details as { errorCode?: unknown } | undefined)?.errorCode).filter((code) => code !== undefined);
-  return WHOLE.test(errorMessage.replace(/\s+/g, " ").trim()) && (rawStopReason === undefined || RAW.test(rawStopReason)) && codes.every((code) => CARRIER.test(String(code)));
+  if (stopReason === "stop" || !whole(errorMessage) || !(rawStopReason === undefined || RAW.test(rawStopReason))) return false;
+  return (diagnostics ?? []).every(({ details, error }) => neutral((details as { errorCode?: unknown } | undefined)?.errorCode) && (!error || (neutral(error.code) && whole(error.message))));
 }

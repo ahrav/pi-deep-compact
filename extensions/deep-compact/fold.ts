@@ -246,8 +246,8 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
       return { text: answer.text.trim(), cut: signal.aborted };
     } catch (error) {
       if (error instanceof Stopped) {
-        // A stop of this compaction goes ahead of a bar, since it has to leave its mark.
-        if (!stop || stop instanceof Barred) stop = error;
+        // A stop of this compaction goes ahead of a bar, and one that closes the session ahead of any other, since each has to leave its mark.
+        if (!stop || stop instanceof Barred || (error.kind === "closed" && stop.kind !== "closed")) stop = error;
         failure.abort();
       }
       if (error instanceof Stopped || hard.aborted || !clock.aborted) throw error;

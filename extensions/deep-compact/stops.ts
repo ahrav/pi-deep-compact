@@ -8,17 +8,23 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { type AssistantMessage, isRetryableAssistantError, type Model } from "@earendil-works/pi-ai";
 import { type compact, getAgentDir } from "@earendil-works/pi-coding-agent";
-import { goesAgain } from "./again.ts";
+import { errorText, goesAgain, NAMED } from "./again.ts";
 
 export type Stream = NonNullable<Parameters<typeof compact>[7]>;
 type AnyModel = Model<any>;
 
-/** A provider stopped the request because of its content. Where `closed`, the request goes out no more, whatever the settings say. */
+/**
+ * What a stop does where stops do not have to stay. `again`: the request may go out again. `closed`: a provider stopped it for
+ * another reason, and the session sends no summary any more. `doubt`: it may be a stop, so this conversation is not sent again.
+ */
+export type Kind = "again" | "closed" | "doubt";
+
+/** A provider stopped the request because of its content. */
 export class Stopped extends Error {
-  readonly closed: boolean;
-  constructor(message: string, closed = false) {
+  readonly kind: Kind;
+  constructor(message: string, kind: Kind = "again") {
     super(message);
-    this.closed = closed;
+    this.kind = kind;
   }
 }
 
@@ -44,6 +50,8 @@ const FAULT = new RegExp(
 );
 /** Refusals of the transport and of a relay. They judge no request. */
 const TRANSPORT = /(?:NGHTTP2_)?REFUSED_STREAM|connection\W{0,2}refused|refused by the harness/gi;
+/** The name of a host that was not found, and the caller of a rejected login. A name judges no request. */
+const NAMES = /\bgetaddrinfo \w+ \S+|\bUser: \S+(?= is not authorized to perform)/gi;
 /** The words that pi writes ahead of a provider's stop reason. */
 const REASON = /\b(?:provider stopped with|provider finish_reason|response incomplete|native_finish_reason|interaction ended with status):? *([\w.-]+)/gi;
 /** A stop reason that stands in an error text. */
@@ -55,7 +63,8 @@ const GRACE_MS = 1_000;
 
 const textOf = (answer: AssistantMessage) => answer.content.map((part) => (part.type === "text" ? part.text : "")).join("").trim();
 
-type Reads = (answer: AssistantMessage) => boolean;
+/** Whether an answer is a stop, or undefined where nobody can say. */
+type Reads = (answer: AssistantMessage) => boolean | undefined;
 /** How long the file of `wider` may take to load. */
 const LOAD_MS = 10_000;
 
@@ -66,13 +75,13 @@ const LOAD_MS = 10_000;
  */
 async function wider(agentDir: string, stays: () => boolean): Promise<Reads> {
   const file = join(agentDir, "extensions/model-fallback.ts");
-  const doubt: Reads = ({ stopReason }) => stopReason === "error" && stays();
-  if (!existsSync(file)) return () => false;
+  const doubt: Reads = ({ stopReason }) => (stopReason === "error" && stays()) || undefined;
+  if (!existsSync(file)) return () => undefined;
   const slow = new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), LOAD_MS).unref());
   const loaded = await Promise.race([import(pathToFileURL(file).href) as Promise<{ stopped?: unknown }>, slow]).catch(() => undefined);
   if (!loaded) return doubt;
   const { stopped } = loaded;
-  if (typeof stopped !== "function") return () => false;
+  if (typeof stopped !== "function") return () => undefined;
   return (answer) => {
     try {
       return stopped(answer) === true;
@@ -82,11 +91,13 @@ async function wider(agentDir: string, stays: () => boolean): Promise<Reads> {
   };
 }
 
-/** True where a provider stopped the request for its content, or may have: a reason that no list here names counts too. */
-function isStop(answer: AssistantMessage, text: string, reads: Reads): boolean {
-  let unknown = /without a provider reason/i.test(answer.errorMessage ?? "");
+/** The kind of the stop where a provider stopped the request for its content, or may have. A reason that no list here names counts too. */
+function stopOf(answer: AssistantMessage, text: string, reads: Reads): Kind | undefined {
+  if (goesAgain(answer)) return "again";
+  const said = errorText(answer);
+  let unknown = /without a provider reason/i.test(said ?? "");
   const rawStopReason = answer.rawStopReason?.split(".").filter((part) => !FAULT.test(part)).join(".");
-  const errorMessage = answer.errorMessage?.replace(TRANSPORT, "cut").replace(REASON, (_, reason: string) => {
+  const errorMessage = said?.replace(TRANSPORT, "cut").replace(NAMES, "a name").replace(REASON, (_, reason: string) => {
     // The period of a sentence can follow the reason.
     if (FAULT.test(reason.replace(/\.+$/, ""))) return "cut";
     unknown = true;
@@ -95,9 +106,12 @@ function isStop(answer: AssistantMessage, text: string, reads: Reads): boolean {
   const read = { ...answer, rawStopReason, errorMessage } as AssistantMessage;
   // At another end than an error the wider test reads the words alone: those of the text, and more of them in a stop reason.
   const stopReasons = [...(errorMessage ?? "").matchAll(WRITTEN)].map(([, reason]) => reason);
-  if (unknown || STOP.test(`${rawStopReason} ${errorMessage}`) || reads(read) || reads({ ...read, stopReason: "stop", stopReasons } as AssistantMessage)) return true;
-  // A short answer with no heading is a model that declines in words.
-  return answer.stopReason === "stop" && text.length > 0 && text.length < 1_000 && !/^#/m.test(text);
+  const judged = [read, { ...read, stopReason: "stop", stopReasons } as AssistantMessage].map(reads);
+  if (judged.includes(true)) return "closed";
+  // The words here are wider than those of the other test, so where that one reads no stop there is a doubt.
+  if (unknown || STOP.test(`${rawStopReason} ${errorMessage}`) || NAMED.test(errorMessage ?? "")) return judged.includes(undefined) ? "closed" : "doubt";
+  // A short answer with no heading can be a model that declines in words.
+  return answer.stopReason === "stop" && text.length > 0 && text.length < 1_000 && !/^#/m.test(text) ? "doubt" : undefined;
 }
 
 const says = (value: string | undefined) => !["", "0"].includes(value ?? "");
@@ -168,7 +182,7 @@ export function stopsStay(ctx: Session, agentDir: () => string = getAgentDir): b
 
 /**
  * The sessions with a stopped summary, by the id of their first entry. A fork keeps that id, so the list covers a session,
- * its source and each other fork of it. The word `closed` behind an id marks a stop that holds under every setting. A list
+ * its source and each other fork of it. The word `closed` behind an id marks a stop that holds under every setting, and the id stands alone ahead of it, as every version reads it. A list
  * that stands and cannot be read covers every session.
  */
 const listOf = (agentDir: string) => join(agentDir, "deep-compact-stops.txt");
@@ -176,14 +190,14 @@ const listOf = (agentDir: string) => join(agentDir, "deep-compact-stops.txt");
 export function isListed(agentDir: string, id: string | undefined, closed = false): boolean {
   try {
     const lines = id === undefined ? [] : (textAt(listOf(agentDir)) ?? "").split("\n");
-    return lines.includes(`${id} closed`) || (!closed && lines.includes(id ?? ""));
+    return lines.includes(closed ? `${id} closed` : (id ?? ""));
   } catch {
     return true;
   }
 }
 
 export function list(agentDir: string, id: string | undefined, closed = false): void {
-  if (id !== undefined) appendFileSync(listOf(agentDir), `${id}${closed ? " closed" : ""}\n`);
+  if (id !== undefined) appendFileSync(listOf(agentDir), `${id}\n${closed ? `${id} closed\n` : ""}`);
 }
 
 /**
@@ -229,7 +243,7 @@ export interface SenderOptions {
 /**
  * A stream function that gives the first good answer to a request. The words of the request stay as they are.
  *
- * - A stop: with `stay` it ends all sending, and so does each stop that `goesAgain` does not name. Else the request goes out
+ * - A stop: with `stay` it ends all sending, and so does each stop of another kind than `again`. Else the request goes out
  *   up to three more times on the same model, then to the next model that has room for it.
  * - An ordinary fault, such as a limit or a cut connection: up to three more times with a growing wait, then the next model.
  * - An answer that ends on its length: `TooLong`, so that the caller asks for less.
@@ -240,16 +254,12 @@ export interface SenderOptions {
 export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_000 }: SenderOptions): Stream {
   let test: Promise<Reads> | undefined;
   const stays = () => (typeof stay === "function" ? stay() : stay);
-  const stoppedBy = (answer: AssistantMessage) => new Stopped(`the provider stopped the summary (${answer.errorMessage ?? answer.rawStopReason ?? "the model declined"})`, !goesAgain(answer));
+  const stoppedBy = (answer: AssistantMessage, kind: Kind) => new Stopped(`the provider stopped the summary (${errorText(answer) ?? answer.rawStopReason ?? "the model declined"})`, kind);
   /** Each request that brought no summary. The word that stops stay can come later, in a wait or beside an abort, and a stop from before it counts then. */
-  const ends: { answer: AssistantMessage; text: string; stop: boolean }[] = [];
+  const ends: { answer: AssistantMessage; text: string; stop: Kind | undefined }[] = [];
   const hold = (reads: Reads) => {
-    // An end in doubt is a stop only where stops stay, so it is read again. A stop remains one.
-    const end = ends.find(({ answer, stop }) => stop && !goesAgain(answer)) ?? (stays() ? ends.find(({ answer, text, stop }) => stop || isStop(answer, text, reads)) : undefined);
-    if (end) {
-      end.stop = true;
-      throw stoppedBy(end.answer);
-    }
+    const end = ends.find(({ stop }) => stop && stop !== "again") ?? (stays() ? ends.find((each) => (each.stop ??= stopOf(each.answer, each.text, reads))) : undefined);
+    if (end?.stop) throw stoppedBy(end.answer, end.stop);
     bar?.();
   };
   return async (first, context, options) => {
@@ -291,14 +301,14 @@ export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_0
         });
         if (denied) throw denied;
         const text = textOf(answer);
-        const stop = isStop(answer, text, reads);
+        const stop = stopOf(answer, text, reads);
         if (!stop && !signal.aborted && answer.stopReason === "stop" && text) return running;
         // A stop can come beside an abort, and it counts there too.
         ends.push({ answer, text, stop });
         hold(reads);
         if (signal.aborted) return running;
         if (stop) {
-          failure = stoppedBy(answer);
+          failure = stoppedBy(answer, stop);
           continue;
         }
         if (answer.stopReason === "length") throw new TooLong("the answer ended on length");

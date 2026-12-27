@@ -162,7 +162,7 @@ test("a stopped summary is sent once where stops stay, and no summary of the ses
   writeFileSync(join(agentDir, "extensions/model-ladder.json"), '["strong"]');
   assert.match(fails(await s.run(at(1_000))), /provider stopped the summary/);
   assert.equal(s.requests.length, 1);
-  assert.deepEqual(s.entries.map((e) => e.data), [{ stop: true, tokens: 1_000 }]);
+  assert.deepEqual(s.entries.map((e) => e.data), [{ stop: true, kind: "again", tokens: 1_000 }]);
   // The mark holds on each branch of the session's file, so the branch of the event is empty here.
   for (const reason of ["threshold", "manual", "overflow"]) for (const branchEntries of [s.entries, []]) assert.match(fails(await s.run({ ...at(9_000), branchEntries, reason })), /not sent again/);
   assert.equal(s.requests.length, 1);
@@ -239,7 +239,7 @@ test("a cancel in the wait behind a stop leaves the mark once stops stay", async
   const s = setup((n) => { if (n === 0) return stopped; setTimeout(() => { writeFileSync(join(agentDir, "stops-stay-dirs.txt"), agentDir); controller.abort(); }, 50); return { stopReason: "error", errorMessage: "terminated" }; });
   assert.deepEqual(await s.run({ ...at(1_000), signal: controller.signal }), { cancel: true });
   assert.equal(s.requests.length, 2);
-  assert.deepEqual(s.entries.map((e) => e.data), [{ stop: true, tokens: 1_000 }]);
+  assert.deepEqual(s.entries.map((e) => e.data), [{ stop: true, kind: "again", tokens: 1_000 }]);
 });
 
 test("a reload during a compaction turns no retry off", async () => {
@@ -258,7 +258,7 @@ test("a stop beside a cancel is kept where stops stay", async () => {
   const controller = new AbortController();
   const s = setup(() => { controller.abort(); return { ...stopped, stopReason: "aborted" }; });
   assert.deepEqual(await s.run({ ...at(1_000), signal: controller.signal }), { cancel: true });
-  assert.deepEqual(s.entries.map((e) => e.data), [{ stop: true, tokens: 1_000 }]);
+  assert.deepEqual(s.entries.map((e) => e.data), [{ stop: true, kind: "again", tokens: 1_000 }]);
 });
 
 test("elsewhere a stop by the content filter on every model is a failure like any other: /compact tries again", async () => {
@@ -272,7 +272,7 @@ test("a stop for another reason closes the summaries of the session, its source 
   const branch = [{ type: "model_change", id: "first", parentId: null }];
   const s = setup([refused, SUMMARY]);
   assert.match(fails(await s.run({ ...at(1_000), branchEntries: branch })), /provider stopped the summary/);
-  assert.deepEqual(s.entries.map((e) => e.data), [{ stop: true, closed: true, tokens: 1_000 }]);
+  assert.deepEqual(s.entries.map((e) => e.data), [{ stop: true, kind: "closed", tokens: 1_000 }]);
   for (const reason of ["threshold", "manual", "overflow"]) assert.match(fails(await s.run({ ...at(9_000), reason })), /not sent again/);
   const fork = setup([SUMMARY]);
   assert.match(fails(await fork.run({ branchEntries: branch })), /not sent again/);
@@ -286,7 +286,17 @@ test("a stop for another reason closes the summaries of the session, its source 
   const controller = new AbortController();
   const cancelled = setup(() => { controller.abort(); return { ...refused, stopReason: "aborted" }; });
   assert.deepEqual(await cancelled.run({ ...at(1_000), signal: controller.signal }), { cancel: true });
-  assert.deepEqual(cancelled.entries.map((e) => e.data), [{ stop: true, closed: true, tokens: 1_000 }]);
+  assert.deepEqual(cancelled.entries.map((e) => e.data), [{ stop: true, kind: "closed", tokens: 1_000 }]);
+});
+
+test("a summary that may have been stopped bars the same conversation, and one that has grown goes", async () => {
+  const s = setup(["I can't help with that.", SUMMARY]);
+  assert.match(fails(await s.run(at(1_000))), /provider stopped/);
+  assert.deepEqual(s.entries.map((e) => e.data), [{ stop: true, kind: "doubt", tokens: 1_000 }]);
+  for (const reason of ["threshold", "manual", "overflow"]) assert.match(fails(await s.run({ ...at(1_000), branchEntries: s.entries, reason })), /same conversation is not sent again/);
+  assert.match(fails(await s.run({ ...at(1_050), branchEntries: s.entries })), /comes at 1100 tokens/);
+  assert.equal(s.requests.length, 1);
+  assert.equal((await s.run({ ...at(1_050), branchEntries: s.entries, reason: "manual" })).compaction.summary, SUMMARY);
 });
 
 test("a mark with no data stands in nobody's way", async () => {

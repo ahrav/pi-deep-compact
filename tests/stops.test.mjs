@@ -97,15 +97,17 @@ test("a stop for any other reason closes the request at its first send, with and
     "bio policy": { errorMessage: "bio_policy: made" }, guardrail: { errorMessage: "Provider stopped with: guardrail_intervened" }, refusal: stop,
     "two reasons": { errorMessage: "Output blocked by content filtering policy [code biosecurity]" }, "a second reason beside the text": { ...filtered, rawStopReason: "misuse" },
     "no readable reason": { errorMessage: "Provider stopped with: a_new_reason" },
+    "two policies": { errorMessage: "This request violates our cyber use policy and our bio policy" },
+    "an object": { errorMessage: { message: "Output blocked by content filtering policy", code: "biosecurity" } }, "a list": { errorMessage: ["Output blocked by content filtering policy", "weapons_policy"] },
   };
   for (const [name, form] of Object.entries(forms)) for (const stay of [false, true]) {
     const { error, models } = await run([{ stopReason: "error", ...form }, GOOD], { stay });
-    assert.ok(error instanceof Stopped && error.closed, name);
+    assert.ok(error instanceof Stopped && error.kind === "closed", name);
     assert.equal(models, "m", name);
   }
   // The model declines in words.
   const { error, models } = await run(["I can't help with that.", GOOD]);
-  assert.ok(error instanceof Stopped && error.closed);
+  assert.ok(error instanceof Stopped && error.kind === "doubt");
   assert.equal(models, "m");
   assert.equal((await run([filtered, stop, GOOD])).models, "mm");
   assert.equal((await run([fault, stop, GOOD])).models, "mm");
@@ -113,8 +115,31 @@ test("a stop for any other reason closes the request at its first send, with and
   const { stream, requests } = scriptedStream([stop, fault, GOOD]);
   const send = sender({ stream, baseDelayMs: 60_000 });
   const both = await Promise.allSettled([send(MODEL, context, {}), send(MODEL, context, {})]);
-  assert.ok(both.every(({ reason }) => reason instanceof Stopped && reason.closed));
+  assert.ok(both.every(({ reason }) => reason instanceof Stopped && reason.kind === "closed"));
   assert.equal(requests.length, 2);
+});
+
+test("words that look like a stop close nothing where the host's own test reads none, and a name is no word of a stop", async () => {
+  const before = process.env.PI_CODING_AGENT_DIR;
+  const words = { stopReason: "error", errorMessage: "429 rate limit: this key is temporarily blocked" };
+  const lost = { stopReason: "error", errorMessage: "getaddrinfo EAI_AGAIN safety-proxy.internal" };
+  const login = { stopReason: "error", errorMessage: "AccessDeniedException: User: arn:aws:sts::1:assumed-role/safety/x is not authorized to perform: bedrock:InvokeModel" };
+  assert.equal((await run([lost, GOOD])).models, "mm");
+  assert.equal((await run([login, GOOD])).models, "mb");
+  assert.equal((await run([words, GOOD])).error.kind, "closed");
+  try {
+    const agent = (process.env.PI_CODING_AGENT_DIR = dir());
+    mkdirSync(join(agent, "extensions"));
+    writeFileSync(join(agent, "extensions/model-fallback.ts"), "export const stopped = (): boolean => false;");
+    for (const stay of [false, true]) {
+      const { error, models } = await run([words, GOOD], { stay });
+      assert.equal(error.kind, "doubt");
+      assert.equal(models, "m");
+    }
+    writeFileSync(join(agent, "extensions/model-fallback.ts"), "export const stopped = (): boolean => true;");
+  } finally {
+    process.env.PI_CODING_AGENT_DIR = before;
+  }
 });
 
 test("an ordinary fault goes out again, where stops stay as well", async () => {
