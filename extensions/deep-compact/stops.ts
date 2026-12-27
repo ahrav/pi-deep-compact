@@ -2,7 +2,7 @@
  * What follows a request that brings no summary. A provider's stop on the request's content, an ordinary fault, and
  * every other failure have rules of their own, see `sender`.
  */
-import { appendFileSync, existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { appendFileSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -14,6 +14,9 @@ type AnyModel = Model<any>;
 
 /** A provider stopped the request because of its content. */
 export class Stopped extends Error {}
+
+/** A stop from before keeps the request from being sent. It brings no new stop, so it leaves no mark. */
+export class Barred extends Stopped {}
 
 /** The answer reached the model's output limit. */
 export class TooLong extends Error {}
@@ -95,6 +98,19 @@ const says = (value: string | undefined) => !["", "0"].includes(value ?? "");
 const saidAtLoad = says(process.env.PI_STOPS_STAY);
 type Session = { cwd: string; sessionManager: { getCwd(): string; getHeader(): { cwd?: string } | null } };
 
+/** The text of a file, or undefined where none stands. A link that leads nowhere and a file that does not read throw. */
+const textAt = (file: string): string | undefined => {
+  if (!lstatSync(file, { throwIfNoEntry: false })) return undefined;
+  // A plain open of a pipe would wait for its writer.
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    if (fstatSync(fd).isFIFO()) throw new Error("the file is a pipe");
+    return readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
+};
+
 /** The paths of a line of the list: its own words and its real path. A line may name a directory that this host lacks, and the part of it that stands has to read. */
 const pathsOf = (line: string): string[] => {
   const path = line.replace(/^~(?=\/|$)/, homedir());
@@ -104,28 +120,31 @@ const pathsOf = (line: string): string[] => {
   return [resolve(path), join(realpathSync(stands), relative(stands, resolve(path)))];
 };
 
+/** A directory and each one above it, by its own words and by its real path. */
+const upFrom = (dir: string): string[] => {
+  if (!statSync(dir).isDirectory()) throw new Error("the path names no directory");
+  const up = (path: string): string[] => [path, ...(dirname(path) === path ? [] : up(dirname(path)))];
+  return [...up(resolve(dir)), ...up(realpathSync(dir))];
+};
+
 /**
  * True where a stopped request must not be sent again in the session of `ctx`. Each of these is enough: PI_STOPS_STAY, now
  * or when this file loaded, set to anything but an empty value or 0; and a line of `stops-stay-dirs.txt` that names the
  * directory of the session, that of the process, or one above either. pi resumes a session in the directory of its own
- * header and leaves the directory of the process as it is, so both count. The list stands in `agentDir` or in ~/.pi/agent.
- * `~` is the home directory and `#` opens a comment line. A list, a line or a directory that stands and does not read says
- * that stops stay.
+ * header and leaves the directory of the process as it is, so both count. The list stands in the agent directory or in
+ * ~/.pi/agent. `~` is the home directory and `#` opens a comment line. A list, a line or a directory that stands and does
+ * not read says that stops stay.
  */
-export function stopsStay(ctx: Session, agentDir: string): boolean {
+export function stopsStay(ctx: Session, agentDir: () => string = getAgentDir): boolean {
   try {
     if (saidAtLoad || says(process.env.PI_STOPS_STAY)) return true;
-    const lists = [agentDir, join(homedir(), ".pi", "agent")].map((dir) => join(dir, "stops-stay-dirs.txt"));
-    const standing = lists.filter((file) => lstatSync(file, { throwIfNoEntry: false }));
-    // A read of a pipe would wait for its writer.
-    if (!standing.every((file) => statSync(file).isFile())) return true;
-    const lines = standing.flatMap((file) => readFileSync(file, "utf8").split("\n"));
+    const lines = [agentDir(), join(homedir(), ".pi", "agent")].flatMap((dir) => (textAt(join(dir, "stops-stay-dirs.txt")) ?? "").split("\n"));
     const named = lines.map((line) => line.trim()).filter((line) => line && !line.startsWith("#"));
     if (!named.length) return false;
-    const above = named.flatMap(pathsOf).map((path) => `${path.replace(/\/+$/, "")}/`);
+    const held = new Set(named.flatMap(pathsOf));
     const header = ctx.sessionManager.getHeader()?.cwd;
     const dirs = [process.cwd(), ctx.cwd, ctx.sessionManager.getCwd(), ...(header ? [header] : [])];
-    return dirs.flatMap((dir) => [resolve(dir), realpathSync(dir)]).some((dir) => above.some((path) => `${dir}/`.startsWith(path)));
+    return dirs.flatMap(upFrom).some((path) => held.has(path) || held.has(realpathSync(path)));
   } catch {
     return true;
   }
@@ -139,9 +158,9 @@ const listOf = (agentDir: string) => join(agentDir, "deep-compact-stops.txt");
 
 export function isListed(agentDir: string, id: string | undefined): boolean {
   try {
-    return id !== undefined && readFileSync(listOf(agentDir), "utf8").split("\n").includes(id);
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== "ENOENT";
+    return id !== undefined && (textAt(listOf(agentDir)) ?? "").split("\n").includes(id);
+  } catch {
+    return true;
   }
 }
 
@@ -184,6 +203,8 @@ export interface SenderOptions {
   next?: readonly AnyModel[];
   /** A stopped request is sent once, on one model. A function is asked at each send and behind each stop. */
   stay?: boolean | (() => boolean);
+  /** Asked at the same moments. It throws where the session may send no summary. */
+  bar?: () => void;
   baseDelayMs?: number;
 }
 
@@ -198,15 +219,17 @@ export interface SenderOptions {
  *
  * Behind an abort the answer is what the model had written by then.
  */
-export function sender({ stream, next = [], stay = false, baseDelayMs = 2_000 }: SenderOptions): Stream {
+export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_000 }: SenderOptions): Stream {
   let test: Promise<Reads> | undefined;
   const stays = () => (typeof stay === "function" ? stay() : stay);
   const stoppedBy = (answer: AssistantMessage) => new Stopped(`the provider stopped the summary (${answer.errorMessage ?? answer.rawStopReason ?? "the model declined"})`);
   /** Each request that brought no summary. The word that stops stay can come later, in a wait or beside an abort, and a stop from before it counts then. */
-  const ends: [AssistantMessage, string][] = [];
+  const ends: { answer: AssistantMessage; text: string; stop: boolean }[] = [];
   const hold = (reads: Reads) => {
-    const stop = stays() && ends.find(([answer, text]) => isStop(answer, text, reads));
-    if (stop) throw stoppedBy(stop[0]);
+    // An end in doubt is a stop only where stops stay, so it is read again. A stop remains one.
+    const end = stays() && ends.find(({ answer, text, stop }) => stop || isStop(answer, text, reads));
+    if (end) throw stoppedBy(end.answer);
+    bar?.();
   };
   return async (first, context, options) => {
     const signal = options?.signal ?? new AbortController().signal;
@@ -218,8 +241,16 @@ export function sender({ stream, next = [], stay = false, baseDelayMs = 2_000 }:
     const reads = await Promise.race([test, gone]);
     // Some providers hand a stopped request to another model by themselves. Where stops stay, the request names none: neither
     // here nor behind a virtual model, whose own model pi puts in later.
+    // The payload is the last thing ahead of the send, so the rules are read there again. A provider can turn a throw into an answer.
+    let denied: unknown;
     const guarded = { ...options, onPayload: async (payload: unknown, model: AnyModel) => {
       const sent = (await options?.onPayload?.(payload, model)) ?? payload;
+      try {
+        hold(reads);
+      } catch (error) {
+        denied = error;
+        throw error;
+      }
       if (typeof sent !== "object" || sent === null || !("fallbacks" in sent) || !stays()) return sent;
       const { fallbacks: _, ...rest } = sent;
       return rest;
@@ -233,14 +264,16 @@ export function sender({ stream, next = [], stay = false, baseDelayMs = 2_000 }:
         const ended = Promise.resolve(running).then((answer) => answer.result());
         const late = new Promise<never>((_, reject) => signal.addEventListener("abort", () => setTimeout(() => reject(new Error("the request did not end")), GRACE_MS).unref(), { once: true }));
         const answer = await Promise.race([ended, late]).catch((error) => {
+          if (denied) throw denied;
           hold(reads);
           throw error;
         });
+        if (denied) throw denied;
         const text = textOf(answer);
         const stop = isStop(answer, text, reads);
         if (!stop && !signal.aborted && answer.stopReason === "stop" && text) return running;
         // A stop can come beside an abort, and it counts there too.
-        ends.push([answer, text]);
+        ends.push({ answer, text, stop });
         hold(reads);
         if (signal.aborted) return running;
         if (stop) {

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, test } from "node:test";
@@ -217,6 +217,19 @@ test("a mark counts from the moment that stops stay, also inside a compaction", 
   const fork = setup(() => { writeFileSync(join(agentDir, "deep-compact-stops.txt"), "first\n"); return fault; });
   assert.match(fails(await fork.run({ ...at(1_000), branchEntries: [{ type: "model_change", id: "first", parentId: null }] })), /not sent again/);
   assert.equal(fork.requests.length, 1);
+});
+
+test("a list of stopped sessions that does not read for a while bars the send and leaves no mark", async () => {
+  process.env.PI_STOPS_STAY = "1";
+  const ledger = join(agentDir, "deep-compact-stops.txt"), branchEntries = [{ type: "model_change", id: "first", parentId: null }];
+  const s = setup((n) => { if (n > 0) return SUMMARY; mkdirSync(ledger); return { stopReason: "error", errorMessage: "terminated" }; });
+  assert.match(fails(await s.run({ ...at(1_000), branchEntries })), /not sent again/);
+  assert.equal(s.requests.length, 1);
+  assert.deepEqual(s.entries, []);
+  rmSync(ledger, { recursive: true });
+  assert.equal((await s.run({ ...at(1_000), branchEntries })).compaction.summary, SUMMARY);
+  symlinkSync(join(agentDir, "none"), ledger);
+  assert.match(fails(await s.run({ ...at(1_000), branchEntries })), /not sent again/);
 });
 
 test("a cancel in the wait behind a stop leaves the mark once stops stay", async () => {

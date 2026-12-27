@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { MODEL, scriptedStream } from "./support.mjs";
-import { followers, isListed, list, Stopped, sender, stopsStay, TooLong } from "../extensions/deep-compact/stops.ts";
+import { Barred, followers, isListed, list, Stopped, sender, stopsStay, TooLong } from "../extensions/deep-compact/stops.ts";
 
 const GOOD = "## Goal\n- one";
 // The agent directory of the machine can hold a stop test of its own.
@@ -179,11 +179,11 @@ test("stops stay by the setting, now or when the file loaded", async () => {
   const agent = dir();
   for (const [value, want] of [["1", true], ["yes", true], ["false", true], [" ", true], ["0", false], ["", false]]) {
     process.env.PI_STOPS_STAY = value;
-    assert.equal(stopsStay(session(), agent), want, `now ${value}`);
+    assert.equal(stopsStay(session(), () => agent), want, `now ${value}`);
     const loaded = await import(`../extensions/deep-compact/stops.ts?at=${encodeURIComponent(value)}`);
     delete process.env.PI_STOPS_STAY;
-    assert.equal(loaded.stopsStay(session(), agent), want, `at the load ${value}`);
-    assert.equal(stopsStay(session(), agent), false);
+    assert.equal(loaded.stopsStay(session(), () => agent), want, `at the load ${value}`);
+    assert.equal(stopsStay(session(), () => agent), false);
   }
 });
 
@@ -193,16 +193,21 @@ test("stops stay by each directory of a session, by that of the process, and by 
   symlinkSync(work, link);
   for (const line of [work, below, `  ${work}/  `, link, `${link}/in`]) {
     const agent = listing("# a comment", "", line);
-    assert.equal(stopsStay(session(), agent), false, line);
-    assert.equal(stopsStay(session(below, { header: plain, manager: plain }), agent), true, `the session under ${line}`);
-    assert.equal(stopsStay(session(join(link, "in")), agent), true, `the session by a link under ${line}`);
-    assert.equal(stopsStay(session(plain, { header: below }), agent), true, `the header under ${line}`);
-    assert.equal(stopsStay(session(plain, { manager: below }), agent), true, `the manager under ${line}`);
-    assert.equal(within(below, () => stopsStay(session(), agent)), true, `the process under ${line}`);
-    assert.equal(stopsStay(session(plain, { header: null }), agent), false);
+    assert.equal(stopsStay(session(), () => agent), false, line);
+    assert.equal(stopsStay(session(below, { header: plain, manager: plain }), () => agent), true, `the session under ${line}`);
+    assert.equal(stopsStay(session(join(link, "in")), () => agent), true, `the session by a link under ${line}`);
+    assert.equal(stopsStay(session(plain, { header: below }), () => agent), true, `the header under ${line}`);
+    assert.equal(stopsStay(session(plain, { manager: below }), () => agent), true, `the manager under ${line}`);
+    assert.equal(within(below, () => stopsStay(session(), () => agent)), true, `the process under ${line}`);
+    assert.equal(stopsStay(session(plain, { header: null }), () => agent), false);
   }
+  // A link below the listed directory leads out of it, and the way to it goes through a link to that directory.
+  const out = join(work, "out"), alias = join(dir(), "alias");
+  symlinkSync(plain, out);
+  symlinkSync(work, alias);
+  for (const at of [out, join(alias, "out")]) assert.equal(stopsStay(session(at), () => listing(work)), true, at);
   mkdirSync(`${work}-other`);
-  for (const agent of [listing(`${work}-other`), listing(join(work, "none"), "~/none", `# ${work}`), listing("# no directory", ""), dir()]) assert.equal(within(work, () => stopsStay(session(work), agent)), false);
+  for (const agent of [listing(`${work}-other`), listing(join(work, "none"), "~/none", `# ${work}`), listing("# no directory", ""), dir()]) assert.equal(within(work, () => stopsStay(session(work), () => agent)), false);
 });
 
 test("the list of the home directory counts beside that of another agent directory", () => {
@@ -211,8 +216,8 @@ test("the list of the home directory counts beside that of another agent directo
   mkdirSync(join(home, ".pi/agent"), { recursive: true });
   writeFileSync(join(home, ".pi/agent", LIST), "~/work");
   try {
-    assert.equal(stopsStay(session(work), dir()), true);
-    assert.equal(stopsStay(session(), dir()), false);
+    assert.equal(stopsStay(session(work), () => dir()), true);
+    assert.equal(stopsStay(session(), () => dir()), false);
   } finally {
     rmSync(join(home, ".pi/agent", LIST));
   }
@@ -222,25 +227,32 @@ test("a source that stands and does not read says that stops stay", () => {
   const dead = join(dir(), "dead"), agent = dir(), gone = dir(), listed = listing("~/none");
   symlinkSync("/none/at/all", dead);
   symlinkSync(dead, join(agent, LIST));
-  assert.equal(stopsStay(session(), agent), true, "a list that is a dead link");
+  assert.equal(stopsStay(session(), () => agent), true, "a list that is a dead link");
   rmSync(join(agent, LIST));
   mkdirSync(join(agent, LIST));
-  assert.equal(stopsStay(session(), agent), true, "a list that is a directory");
+  assert.equal(stopsStay(session(), () => agent), true, "a list that is a directory");
   rmSync(join(agent, LIST), { recursive: true });
   execFileSync("mkfifo", [join(agent, LIST)]);
-  assert.equal(stopsStay(session(), agent), true, "a list that is a pipe");
+  assert.equal(stopsStay(session(), () => agent), true, "a list that is a pipe");
   const shut = listing("/none");
   chmodSync(join(shut, LIST), 0);
   // Root reads every file.
-  if (process.getuid() !== 0) assert.equal(stopsStay(session(), shut), true, "a list with no right to read it");
-  for (const line of ["work", "./work", "~other/work", dead, join(dead, "below")]) assert.equal(stopsStay(session(), listing(line)), true, `the line ${line}`);
-  assert.equal(stopsStay(session(), listed), false);
+  if (process.getuid() !== 0) assert.equal(stopsStay(session(), () => shut), true, "a list with no right to read it");
+  for (const line of ["work", "./work", "~other/work", dead, join(dead, "below")]) assert.equal(stopsStay(session(), () => listing(line)), true, `the line ${line}`);
+  assert.equal(stopsStay(session(), () => listed), false);
   rmSync(gone, { recursive: true });
-  for (const at of [session(gone), session(plain, { header: gone }), session(plain, { manager: gone })]) assert.equal(stopsStay(at, listed), true, "a directory that is gone");
+  for (const at of [session(gone), session(plain, { header: gone }), session(plain, { manager: gone })]) assert.equal(stopsStay(at, () => listed), true, "a directory that is gone");
   const under = dir();
-  assert.equal(within(under, () => { rmSync(under, { recursive: true }); return stopsStay(session(), listed); }), true, "the directory of the process is gone");
+  assert.equal(within(under, () => { rmSync(under, { recursive: true }); return stopsStay(session(), () => listed); }), true, "the directory of the process is gone");
+  const file = join(dir(), "file");
+  writeFileSync(file, "");
+  assert.equal(stopsStay(session(file), () => listed), true, "a directory whose place a file took");
+  assert.equal(stopsStay(session(), () => { throw new Error("the path is no file"); }), true, "an agent directory that does not read");
+  const none = dir();
+  symlinkSync("/dev/null", join(none, LIST));
+  assert.equal(stopsStay(session(), () => none), false, "a list that leads to no text");
   const stale = { get cwd() { throw new Error("the context is stale"); }, sessionManager: session().sessionManager };
-  assert.equal(stopsStay(stale, listed), true, "a session that does not read");
+  assert.equal(stopsStay(stale, () => listed), true, "a session that does not read");
 });
 
 test("the word that stops stay is asked at each send, and a stop from before it is not sent again", async () => {
@@ -252,6 +264,18 @@ test("the word that stops stay is asked at each send, and a stop from before it 
   }
   let count = 0;
   assert.equal((await run((n) => { count = n + 1; return [fault, GOOD][n]; }, { stay: () => count >= 1 })).models, "mm");
+  // A test that takes back its word on the same answer turns no stop into a fault.
+  const before = process.env.PI_CODING_AGENT_DIR;
+  try {
+    const agent = (process.env.PI_CODING_AGENT_DIR = dir());
+    mkdirSync(join(agent, "extensions"));
+    writeFileSync(join(agent, "extensions/model-fallback.ts"), "let asked = 0; export const stopped = (): boolean => { if (asked++ === 0) throw new Error('no'); return false; };");
+    const { error, models } = await run([fault, GOOD], { stay: true });
+    assert.ok(error instanceof Stopped);
+    assert.equal(models, "m");
+  } finally {
+    process.env.PI_CODING_AGENT_DIR = before;
+  }
   // A stop of one request holds each other request of the sender from then on.
   let word = false;
   const { stream, requests } = scriptedStream((n) => { if (n === 1) word = true; return [stop, { ...other }, GOOD][n]; });
@@ -259,6 +283,34 @@ test("the word that stops stay is asked at each send, and a stop from before it 
   const [first, second] = await Promise.allSettled([send(MODEL, context, {}), send(MODEL, context, {})]);
   assert.ok(first.reason instanceof Stopped && second.reason instanceof Stopped);
   assert.equal(requests.length, 2);
+});
+
+test("the rules are read at the payload too, and a denial there ends the request", async () => {
+  // pi asks for the login between the call and the payload, and an adapter turns a throw of the payload hook into an answer.
+  const adapter = (answers, meanwhile) => {
+    const reached = [];
+    let calls = 0;
+    return { reached, stream: async (model, _, options) => {
+      const call = calls++;
+      meanwhile(call);
+      const base = { role: "assistant", content: [{ type: "text", text: GOOD }], stopReason: "stop" };
+      let answer;
+      try {
+        await options.onPayload({ call }, model);
+        reached.push(call);
+        answer = { ...base, ...answers[call] };
+      } catch (error) { answer = { ...base, content: [], stopReason: "error", errorMessage: `terminated: ${error.message}` }; }
+      return { result: async () => answer };
+    } };
+  };
+  let word = false;
+  const one = adapter([stop], (call) => { word = call === 1; });
+  await assert.rejects(sender({ stream: one.stream, stay: () => word, baseDelayMs: 1 })(MODEL, context, {}), (error) => error instanceof Stopped && !(error instanceof Barred));
+  assert.deepEqual(one.reached, [0]);
+  let shut = false;
+  const two = adapter([], () => { shut = true; });
+  await assert.rejects(sender({ stream: two.stream, stay: true, bar: () => { if (shut) throw new Barred("barred"); }, baseDelayMs: 1 })(MODEL, context, {}), Barred);
+  assert.deepEqual(two.reached, []);
 });
 
 test("the list of stopped sessions", () => {

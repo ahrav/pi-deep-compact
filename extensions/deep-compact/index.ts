@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { type CompactionEntry, type ExtensionAPI, type ExtensionContext, getAgentDir, type SessionBeforeCompactEvent, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { type Config, DEFAULT_CONFIG, readConfig } from "./config.ts";
 import { type Compaction, type Details, foldCompaction, joinParts, type Preparation, splitFileLists } from "./fold.ts";
-import { followers, isListed, list, Stopped, sender, stopsStay } from "./stops.ts";
+import { Barred, followers, isListed, list, Stopped, sender, stopsStay } from "./stops.ts";
 
 const STATUS_KEY = "deep-compact";
 /** The entry that a failure leaves in the session. An older bounded writer of summaries left the same one. */
@@ -59,7 +59,7 @@ export default function deepCompact(pi: ExtensionAPI): void {
     // Asked again at each send, and the first yes holds for the whole compaction. A reload meanwhile takes `ctx` away, and the session stays the same.
     const session = { cwd: ctx.cwd, sessionManager: ctx.sessionManager };
     let held = false;
-    const stays = () => (held ||= stopsStay(session, getAgentDir()));
+    const stays = () => (held ||= stopsStay(session));
     const marks = (entries: readonly SessionEntry[]) => entries.flatMap((entry) => (entry.type === "custom" && entry.customType === ENTRY ? [(entry.data ?? {}) as Partial<Failure>] : []));
     // A stop holds for every branch and every fork, so a move to another one does not send the request again.
     const origin = branchEntries[0]?.id;
@@ -102,13 +102,13 @@ export default function deepCompact(pi: ExtensionAPI): void {
         earlier,
         sessionFile: ctx.sessionManager.getSessionFile() ?? "",
         stream: sender({
-          stream: (requested, context, options) => {
-            // The word, or the mark of a fork, can come during this compaction.
-            if (barred()) throw new Stopped(BARRED);
-            return registry.streamSimple(requested, context, options);
-          },
+          stream: (requested, context, options) => registry.streamSimple(requested, context, options),
           next: followers(agentDir, ctx.modelRegistry.getAvailable()),
           stay: stays,
+          // The word, or the mark of a fork, can come during this compaction.
+          bar: () => {
+            if (barred()) throw new Barred(BARRED);
+          },
         }),
         signal: event.signal,
         onProgress: (done, count) => status(`noted ${done} of ${count} stretches`),
@@ -117,7 +117,7 @@ export default function deepCompact(pi: ExtensionAPI): void {
     } catch (error) {
       const stop = error instanceof Stopped;
       // A cancelled compaction leaves no mark, except for a stop that must stay.
-      if (!event.signal.aborted || (stop && stays())) {
+      if (!(error instanceof Barred) && (!event.signal.aborted || (stop && stays()))) {
         try {
           if (stop) list(agentDir, origin);
         } catch {
