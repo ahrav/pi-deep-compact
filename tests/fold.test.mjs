@@ -156,6 +156,37 @@ test("the notes on each segment stand whole, as the parts of the summary, in the
   assert.deepEqual(progress, [[0, 3], [1, 3], [2, 3], [3, 3]]);
 });
 
+test("a shortened text past its limit is cut, and the parts behind it stay byte for byte", async () => {
+  const over = (prompt) => { const words = Number(/Write at most (\d+) words/.exec(prompt)[1]); return write(prompt, "- a shortened line\n".repeat(Math.ceil((words * 6 * 1.2) / asked(prompt).length / 19))); };
+  const { stream } = scriptedStream((i, prompt) => (isShort(prompt) ? over(prompt) : both(i, prompt)));
+  const parts = [old("A", 30_000), old("B", 30_000), old("C", 12_000)];
+  const out = await foldCompaction(preparation([big("ONE"), big("TWO")]), options(stream, { earlier: parts }));
+  assert.deepEqual(out.details.parts.slice(1), [parts[2], NOTE("ONE"), NOTE("TWO")]);
+  assert.ok(out.summary.length <= 40_000 && out.summary.length > 38_000);
+  // Notes that are too long leave less than a quarter to an old part, and that is enough for this one.
+  const long = scriptedStream((_, prompt) => `## Goal\n${`- ${labelOf(prompt)} line\n`.repeat(1_500)}`);
+  const whole = await foldCompaction(preparation([big("ONE"), big("TWO")]), options(long.stream, { earlier: [old("A", 9_000)] }));
+  assert.ok(whole.summary.length <= 40_000);
+});
+
+test("a line that names a stretch with no notes outlives each later cut", async () => {
+  const late = scriptedStream((i, prompt, signal) => (labelOf(prompt) === "TWO" ? slow(`## Progress\n${"- half a line\n".repeat(2_500)}`)(i, prompt, signal) : both(i, prompt)));
+  let out = await foldCompaction(preparation([big("ONE"), { ...big("TWO"), timestamp: Date.UTC(2026, 0, 2) }]), options(late.stream, { timeLimitMs: 6_000, maxChars: 20_000, sessionFile: "/s/x.jsonl" }));
+  const named = "messages from 2026-01-02T00:00 to 2026-01-02T00:00 UTC here. Those messages stand in /s/x.jsonl.";
+  assert.ok(out.summary.includes(named) && out.summary.length <= 20_000);
+  for (const fails of [false, true, true]) {
+    const { stream } = scriptedStream((i, prompt) => { if (!isShort(prompt)) return `## Progress\n${"- a line of the notes\n".repeat(450)}`; if (fails) throw new Error("no model"); return both(i, prompt); });
+    out = await foldCompaction(preparation([user("next")]), options(stream, { earlier: out.details.parts, maxChars: 20_000 }));
+    assert.equal(out.summary.split(named).length, 2, String(fails));
+    assert.ok(out.summary.length <= 20_000 && joinParts(out.details.parts).length <= 20_000);
+  }
+});
+
+test("a part with hundreds of headings holds its limit", () => {
+  const many = Array.from({ length: 200 }, (_, i) => `## Item ${i}\n- a line of this item`).join("\n");
+  assert.ok(tidy(many, 3_822).length <= 3_822 && tidy(many, 3_822).includes("Item 60"));
+});
+
 test("one part has no heading of its own", async () => {
   const { stream, requests } = scriptedStream(() => "## Goal\n- one");
   const out = await foldCompaction(preparation([user("a")]), options(stream));

@@ -35,7 +35,10 @@ What the test does not show:
 - The limit was chosen on these five sessions, so its figure can be a little too good. All sessions come from one user, and
   automated agents ran them. Claude Opus 5.6 wrote the summaries and the answers.
 - The agent answered from its context and had no tools.
-- A limit costs something once it cuts. REALCASE
+- A limit costs something once it cuts. In one session in use, two spans of 600,000 tokens each were compacted one behind
+  the other, and an agent answered 43 questions about both. Version 0.1 with Claude Fable 5.2 had stored 271,055
+  characters there and took 441 to 506 seconds; its summary gave 62%. With Claude Opus 5.6, version 0.1 gave 52% from about
+  191,000 characters, and version 0.3 gave 52% from about 141,000 in 153 and 167 seconds. One session shows little.
 
 ### Version 0.1: parts side by side
 
@@ -133,9 +136,9 @@ Put these in `~/.pi/agent/deep-compact.json`. Every field is optional.
 | `maxChars` | `150000` | Characters of the whole summary, file lists included. At least 4000 |
 | `timeLimit` | `240` | Seconds that one compaction may take. At least 20 |
 
-A slow model can reach the time limit. Claude Fable 5.2 wrote about 100 tokens a second here, and its notes on 600,000 tokens
-were cut at the limit in three of three sessions. Claude Opus 5.6 wrote about 150 and finished in all ten. Name a faster
-model in `model` for sessions on a slow one.
+A slow model can reach the time limit. Claude Fable 5.2 wrote about 100 tokens a second here, and its summaries of 600,000
+tokens ended at the limit of 240 seconds each time, with some notes cut. Claude Opus 5.6 wrote about 150 and took at most
+167 seconds. Name a faster model in `model` for sessions on a slow one.
 
 Pi's own settings `compaction.reserveTokens` and `compaction.keepRecentTokens` work as before. Text after `/compact` is
 passed on to every request.

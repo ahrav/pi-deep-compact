@@ -4,7 +4,7 @@
  * does, and the session goes on with its messages.
  */
 import { join } from "node:path";
-import { type CompactionEntry, type ExtensionAPI, getAgentDir, type SessionBeforeCompactEvent, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { type CompactionEntry, type ExtensionAPI, type ExtensionContext, getAgentDir, type SessionBeforeCompactEvent, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { type Config, DEFAULT_CONFIG, readConfig } from "./config.ts";
 import { type Compaction, type Details, foldCompaction, type Preparation, splitFileLists } from "./fold.ts";
 import { followers, isListed, list, Stopped, sender, stopsStay } from "./stops.ts";
@@ -29,9 +29,11 @@ export function readEarlier(event: Pick<SessionBeforeCompactEvent, "preparation"
   const text = preparation.previousSummary ?? "";
   const held = Array.isArray(details.readFiles) || Array.isArray(details.modifiedFiles);
   const { body } = splitFileLists(text);
-  const parts = strings(details.parts).filter((part) => part.trim());
   const whole = (held && body.trim() ? body : text).trim();
-  return { preparation: { ...preparation, fileOps }, earlier: parts.length > 0 ? parts : whole ? [whole] : [] };
+  // Another writer can store something else under this name, so the parts count only where the text holds each of them.
+  const parts = strings(details.parts);
+  const known = Array.isArray(details.parts) && parts.length === details.parts.length && parts.every((part) => part.trim() && text.includes(part));
+  return { preparation: { ...preparation, fileOps }, earlier: known && parts.length > 0 ? parts : whole ? [whole] : [] };
 }
 
 /** Pi reads `summary` inside its own try, so this error ends the compaction as pi's own failure with this text. */
@@ -49,7 +51,7 @@ export default function deepCompact(pi: ExtensionAPI): void {
     (ask as { yes?: boolean }).yes = true;
   });
 
-  pi.on("session_before_compact", async (event, ctx) => {
+  const write = async (event: SessionBeforeCompactEvent, ctx: ExtensionContext) => {
     const { branchEntries, preparation: { tokensBefore } } = event;
     const agentDir = getAgentDir();
     const stay = stopsStay(agentDir, ctx.cwd);
@@ -112,7 +114,19 @@ export default function deepCompact(pi: ExtensionAPI): void {
       if (event.signal.aborted) return { cancel: true };
       return failed(error instanceof Error ? error.message : String(error));
     } finally {
-      ctx.ui.setStatus(STATUS_KEY, undefined);
+      try {
+        ctx.ui.setStatus(STATUS_KEY, undefined);
+      } catch {
+        // A session that was reloaded meanwhile has no status line, and the result above still counts.
+      }
+    }
+  };
+  // A throw here would let pi write a summary of its own.
+  pi.on("session_before_compact", async (event, ctx) => {
+    try {
+      return await write(event, ctx);
+    } catch (error) {
+      return event.signal.aborted ? { cancel: true } : failed(error instanceof Error ? error.message : String(error));
     }
   });
 }

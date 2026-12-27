@@ -117,7 +117,8 @@ export function tidy(text: string, limit: number): string {
   const whole = [...parts].map(([heading, bodies]) => [heading, ...bodies].filter(Boolean).join("\n")).join("\n\n");
   if (whole.length <= limit) return whole;
   const lines = [...parts].map(([heading, bodies]) => ({ heading, lines: bodies.join("\n").split("\n").filter((line) => line.trim()) }));
-  return parts.size > 1 ? fit(lines, limit) : clip(whole, limit);
+  // Where each section would get less than a line and its notice, the text is cut from its end.
+  return parts.size > 1 && limit / parts.size >= 100 ? fit(lines, limit) : clip(whole, limit);
 }
 
 /**

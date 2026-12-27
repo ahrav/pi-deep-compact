@@ -2,7 +2,7 @@
  * What follows a request that brings no summary. A provider's stop on the request's content, an ordinary fault, and
  * every other failure have rules of their own, see `sender`.
  */
-import { appendFileSync, readFileSync, realpathSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -18,9 +18,18 @@ export class Stopped extends Error {}
 /** The answer reached the model's output limit. */
 export class TooLong extends Error {}
 
+/** Stop reasons for a fault of the model's output, of the request's form or of the provider. None judges the content. */
+const FAULTS =
+  "(?:malformed_\\w+|no_image|unexpected_tool_call|too_many_tool_calls|schema_enforcement_failed|error|failed|cancelled|network_error|" +
+  "missing_thought_signature|max_messages|steered|budget_exceeded)";
+const FAULT = new RegExp(`^${FAULTS}$`, "i");
+/** Those reasons in an error text, and refusals of the transport and of a relay. */
+const NO_STOP = new RegExp(`(?:NGHTTP2_)?REFUSED_STREAM|connection\\W{0,2}refused|refused by the harness|provider[ _-]{0,3}stopped with: ${FAULTS}\\b`, "gi");
+
 /** The words of a provider's stop in an error text or in a raw stop reason. Doubt counts as a stop. */
 const STOP = new RegExp(
-  "provider[ _-]{0,3}stopped with: (?!error|malformed)|stopped by the provider|content.{0,3}filter|usage[^a-z0-9]*polic|safeguard|" +
+  `provider[ _-]{0,3}stopped with: (?!${FAULTS}\\b)|stopped by the provider|` +
+    "content.{0,3}filter|usage[^a-z0-9]*polic|safeguard|" +
     "safety|classifier|guardrail|blocked|refusal|refused to|sensitive|cyber[ _-]{0,3}polic|high[- ]risk cyber|" +
     "content management polic|model[ _-]?armor|blocklist|prohibited|recitation|spii|moderation|flagged|inappropriate|content exists risk",
   "i",
@@ -32,16 +41,42 @@ const GRACE_MS = 1_000;
 
 const textOf = (answer: AssistantMessage) => answer.content.map((part) => (part.type === "text" ? part.text : "")).join("").trim();
 
-/** Refusals of the transport and of a relay, and faults of the model's output. They judge no request. */
-const NO_STOP = /NGHTTP2_REFUSED_STREAM|refused by the harness|provider[ _-]{0,3}stopped with: (?:error|malformed)\w*/gi;
 type Reads = (answer: AssistantMessage) => boolean;
-/** The stop test of `extensions/model-fallback.ts` in the agent directory, which reads more forms than STOP. Without that file STOP stands alone. */
-const wider = (agentDir: string): Promise<Reads | undefined> =>
-  import(pathToFileURL(join(agentDir, "extensions/model-fallback.ts")).href).then((file: { stopped?: Reads }) => file.stopped, () => undefined);
+/** How long the file of `wider` may take to load. */
+const LOAD_MS = 10_000;
+
+/**
+ * The stop test of `extensions/model-fallback.ts` in the agent directory, which reads more forms than STOP. Without that
+ * file or that test STOP stands alone. Where the file does not load or its test throws, nobody can say what an error
+ * was, so each one counts as a stop where stops stay.
+ */
+async function wider(agentDir: string, stay: boolean): Promise<Reads> {
+  const file = join(agentDir, "extensions/model-fallback.ts");
+  const doubt: Reads = ({ stopReason }) => stay && stopReason === "error";
+  if (!existsSync(file)) return () => false;
+  const slow = new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), LOAD_MS).unref());
+  const loaded = await Promise.race([import(pathToFileURL(file).href) as Promise<{ stopped?: unknown }>, slow]).catch(() => undefined);
+  if (!loaded) return doubt;
+  const { stopped } = loaded;
+  if (typeof stopped !== "function") return () => false;
+  return (answer) => {
+    try {
+      return stopped(answer) === true;
+    } catch {
+      return doubt(answer);
+    }
+  };
+}
+
+/** The answer as the wider test gets it: without the words that judge no request. */
+function judged(answer: AssistantMessage): AssistantMessage {
+  const { rawStopReason: raw, errorMessage: said, ...rest } = answer;
+  return { ...rest, ...(raw && !FAULT.test(raw) ? { rawStopReason: raw } : {}), ...(said === undefined ? {} : { errorMessage: said.replace(NO_STOP, "cut") }) };
+}
 
 /** A short answer with no heading is a model that declines in words, which counts as a stop. */
-const isStop = (answer: AssistantMessage, text: string, reads?: Reads) =>
-  STOP.test(`${answer.rawStopReason} ${answer.errorMessage}`) || reads?.({ ...answer, errorMessage: answer.errorMessage?.replace(NO_STOP, "cut") } as AssistantMessage) === true || (answer.stopReason === "stop" && text.length > 0 && text.length < 1_000 && !/^#/m.test(text));
+const isStop = (answer: AssistantMessage, text: string, reads: Reads) =>
+  STOP.test(`${answer.rawStopReason} ${answer.errorMessage}`) || reads(judged(answer)) || (answer.stopReason === "stop" && text.length > 0 && text.length < 1_000 && !/^#/m.test(text));
 
 const real = (path: string): string => {
   try {
@@ -137,12 +172,15 @@ export interface SenderOptions {
  * Behind an abort the answer is what the model had written by then.
  */
 export function sender({ stream, next = [], stay = false, baseDelayMs = 2_000 }: SenderOptions): Stream {
+  let test: Promise<Reads> | undefined;
   return async (first, context, options) => {
     const signal = options?.signal ?? new AbortController().signal;
     const size = context.messages.reduce((sum, { content }) => sum + (typeof content === "string" ? content.length : content.reduce((n, part) => n + ("text" in part ? part.text.length : 0), 0)), 0);
     const roomy = next.filter((model) => (model.id !== first.id || model.provider !== first.provider) && (!model.contextWindow || size <= model.contextWindow * 1.2));
     let failure = new Error("no request was sent");
-    const reads = await wider(getAgentDir());
+    test ??= wider(getAgentDir(), stay);
+    const gone = new Promise<never>((_, reject) => (signal.aborted ? reject(signal.reason) : signal.addEventListener("abort", () => reject(signal.reason), { once: true })));
+    const reads = await Promise.race([test, gone]);
     // Some providers hand a stopped request to another model by themselves. Where stops stay, the request names none: neither
     // here nor behind a virtual model, whose own model pi puts in later.
     const alone = stay ? { ...options, onPayload: async (payload: unknown, model: AnyModel) => {

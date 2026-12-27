@@ -159,10 +159,26 @@ export interface Details {
 const PARTS_NOTE = "This summary is in parts, oldest first. Each part covers its own stretch of the work. Where two parts disagree, the later part is current.";
 /** Characters of a part's own heading and rule. */
 const PART_CHARS = 40;
-/** The least share of the summary for what is left of the oldest parts. */
+/** What is left of the oldest parts has at least this share of the summary, where the new notes keep to their length. */
 const OLD_SHARE = 0.25;
+/** The same where the new notes are longer than asked for. */
+const LEAST_SHARE = 0.1;
 export const joinParts = (parts: readonly string[]): string =>
   parts.length === 1 ? (parts[0] ?? "") : [PARTS_NOTE, ...parts.map((part, index) => `# Part ${index + 1} of ${parts.length}\n\n${part}`)].join("\n\n---\n\n");
+
+/** The start of the line that names a stretch with no notes. */
+const LOST = "- The time limit ended the notes on the ";
+/** Lines of that kind that one part keeps. The newest stay. */
+const MOST_LOST = 12;
+
+/** `text` in at most `limit` characters, with each line of `from` that names a stretch with no notes. */
+function cutTo(text: string, limit: number, from = text): string {
+  const isLost = (line: string) => line.startsWith(LOST);
+  const lost = [...new Set(from.split("\n").filter(isLost))].slice(-MOST_LOST).join("\n");
+  if (text.length <= limit && (from === text || !lost)) return text;
+  if (!lost) return tidy(text, limit);
+  return `${tidy(text.split("\n").filter((line) => !isLost(line)).join("\n").trim(), limit - lost.length - 2)}\n\n${lost}`.trim();
+}
 
 export interface FoldOptions {
   model: CompactArgs[1];
@@ -300,8 +316,8 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
     const notes = results.map(({ text, cut }, index) => {
       const part = segments[index] ?? [];
       const span = `messages from ${time(part[0])} to ${time(part.at(-1))} UTC`;
-      const lost = `The time limit ended the notes on the ${span} here. ${options.sessionFile ? `Those messages stand in ${options.sessionFile}.` : ""}`.trim();
-      return { label: `${index + 1} of ${results.length}, ${span}`, text: [text, cut ? `- ${lost}` : ""].filter(Boolean).join("\n\n") };
+      const lost = `${LOST}${span} here. ${options.sessionFile ? `Those messages stand in ${options.sessionFile}.` : ""}`.trim();
+      return { label: `${index + 1} of ${results.length}, ${span}`, text: [text, cut ? lost : ""].filter(Boolean).join("\n\n") };
     });
     // The new notes stand whole. Of the earlier parts the newest stay whole too, and the oldest ones share what is left.
     const claim = room - joinParts([]).length - PART_CHARS * (parts.length + notes.length);
@@ -313,10 +329,15 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
       let left = claim * (1 - OLD_SHARE) - size(fresh);
       while (first > 1 && (left -= parts[first - 1]?.length ?? 0) >= 0) first--;
       const rest = [...parts.slice(first), ...fresh];
-      if (first > 0) kept = [await shorten(parts.slice(0, first), notes, Math.max(claim - size(rest), Math.floor(claim * OLD_SHARE))), ...rest];
-      // Parts that are longer than asked for lose the oldest lines of their longest sections.
+      if (first > 0) {
+        const oldest = parts.slice(0, first);
+        const limit = Math.max(claim - size(rest), Math.floor(claim * LEAST_SHARE));
+        // The model can write past its limit, and the parts behind this one have no room to give.
+        kept = [cutTo(await shorten(oldest, notes, limit), limit, oldest.join("\n")), ...rest];
+      }
+      // Notes that are longer than asked for lose the oldest lines of their longest sections.
       const share = shares(kept.map((text) => text.length), claim);
-      kept = kept.map((text, index) => (text.length > (share[index] ?? 0) ? tidy(text, share[index] ?? 0) : text));
+      kept = kept.map((text, index) => cutTo(text, share[index] ?? 0));
     }
     const body = joinParts(kept);
     const summary = [clip(body, room), lists].filter(Boolean).join("\n\n");

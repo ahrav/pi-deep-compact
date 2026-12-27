@@ -7,6 +7,8 @@ import { followers, isListed, list, Stopped, sender, stopsStay, TooLong } from "
 import { MODEL, scriptedStream } from "./support.mjs";
 
 const GOOD = "## Goal\n- one";
+// The agent directory of the machine can hold a stop test of its own.
+process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), "deep-compact-"));
 const stop = { stopReason: "error", errorMessage: "Provider stopped with: refusal", rawStopReason: "refusal" };
 const fault = { stopReason: "error", errorMessage: "terminated" };
 const other = { stopReason: "error", errorMessage: "ValidationException: bad request" };
@@ -42,9 +44,38 @@ test("the stop test of model-fallback.ts in the agent directory counts too, and 
     assert.ok(error instanceof Stopped);
     assert.equal(models, "m");
     assert.ok(!((await run(() => garbled, { stay: true })).error instanceof Stopped));
+    for (const reason of ["malformed_model_output", "network_error", "schema_enforcement_failed"]) assert.ok(!((await run(() => ({ ...garbled, errorMessage: `Provider stopped with: ${reason}`, rawStopReason: reason }), { stay: true })).error instanceof Stopped), reason);
+    assert.ok((await run(() => ({ ...garbled, errorMessage: "Provider stopped with: a_new_reason" }), { stay: true })).error instanceof Stopped);
   } finally {
     if (before === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = before;
+  }
+});
+
+test("a stop test that does not load or throws leaves each error in doubt, and holds no good answer up", async () => {
+  const before = process.env.PI_CODING_AGENT_DIR;
+  const bad = { stopReason: "error", errorMessage: "a fault with no known word" };
+  try {
+    for (const source of ["export const stopped = ;", "throw new Error('no');", "export const stopped = ({ errorMessage }: { errorMessage: string }): boolean => errorMessage.includes('x') && missing;"]) {
+      const dir = (process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), "deep-compact-")));
+      mkdirSync(join(dir, "extensions"));
+      writeFileSync(join(dir, "extensions/model-fallback.ts"), source);
+      assert.equal((await run([GOOD], { stay: true })).text, GOOD, source);
+      const { error, models } = await run(() => ({ ...bad, errorMessage: "x fault" }), { stay: true });
+      assert.ok(error instanceof Stopped, source);
+      assert.equal(models, "m");
+      assert.equal((await run(() => bad)).models, "mbc", source);
+    }
+    writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "extensions/model-fallback.ts"), "export const other = 1;");
+    assert.ok(!((await run(() => bad, { stay: true })).error instanceof Stopped));
+    const dir = (process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), "deep-compact-")));
+    mkdirSync(join(dir, "extensions"));
+    writeFileSync(join(dir, "extensions/model-fallback.ts"), "await new Promise((done) => setTimeout(done, 3_000)); export const stopped = (): boolean => false;");
+    const start = Date.now();
+    assert.ok((await run([GOOD], { stay: true }, AbortSignal.timeout(100))).error);
+    assert.ok(Date.now() - start < 2_000);
+  } finally {
+    process.env.PI_CODING_AGENT_DIR = before;
   }
 });
 
