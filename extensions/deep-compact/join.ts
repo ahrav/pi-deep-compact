@@ -1,4 +1,4 @@
-/** Joins notes on the stretches of a session into one checkpoint of a bounded length. */
+/** Shortens the oldest parts of a summary, and joins or cuts parts with no model. */
 
 /** Headings of the checkpoint, each with its share of the room. One request writes each section, all at the same time. */
 export const GROUPS: readonly { headings: readonly string[]; share: number }[] = [
@@ -8,6 +8,8 @@ export const GROUPS: readonly { headings: readonly string[]; share: number }[] =
   { headings: ["## Key Decisions"], share: 0.17 },
   { headings: ["## Critical Context"], share: 0.21 },
 ];
+
+const HEADINGS: readonly string[] = GROUPS.flatMap(({ headings }) => headings);
 
 /** Characters of one word in these texts, with its space. Paths and commands make words long. */
 const CHARS_PER_WORD = 6;
@@ -38,6 +40,17 @@ export function sections(text: string): Map<string, string[]> {
 
 type Section = { heading: string; lines: string[] };
 
+/** Room for each of `sizes` in `limit`: the short ones take theirs first, and what they leave goes to the rest in equal shares. */
+export function shares(sizes: readonly number[], limit: number): number[] {
+  const share = new Array<number>(sizes.length).fill(0);
+  let room = limit;
+  for (const [at, index] of sizes.map((_, i) => i).sort((a, b) => (sizes[a] ?? 0) - (sizes[b] ?? 0)).entries()) {
+    share[index] = Math.min(sizes[index] ?? 0, Math.floor(room / (sizes.length - at)));
+    room -= share[index] ?? 0;
+  }
+  return share;
+}
+
 /**
  * Prints sections in at most `limit` characters. A short section leaves its room to the longer ones, and a section that
  * does not fit loses its oldest lines and says how many.
@@ -45,13 +58,7 @@ type Section = { heading: string; lines: string[] };
 function fit(parts: readonly Section[], limit: number): string {
   const NOTE = 60;
   const sizes = parts.map(({ heading, lines }) => lines.reduce((sum, line) => sum + line.length + 1, heading.length + 2));
-  const share = new Array<number>(parts.length).fill(0);
-  let room = limit;
-  // The shortest sections take their room first, so what they leave goes to the rest in equal shares.
-  for (const [at, index] of parts.map((_, i) => i).sort((a, b) => (sizes[a] ?? 0) - (sizes[b] ?? 0)).entries()) {
-    share[index] = Math.min(sizes[index] ?? 0, Math.floor(room / (parts.length - at)));
-    room -= share[index] ?? 0;
-  }
+  const share = shares(sizes, limit);
   return parts
     .map(({ heading, lines }, index) => {
       if ((sizes[index] ?? 0) <= (share[index] ?? 0)) return [heading, ...lines].join("\n");
@@ -110,7 +117,8 @@ export function tidy(text: string, limit: number): string {
   const whole = [...parts].map(([heading, bodies]) => [heading, ...bodies].filter(Boolean).join("\n")).join("\n\n");
   if (whole.length <= limit) return whole;
   const lines = [...parts].map(([heading, bodies]) => ({ heading, lines: bodies.join("\n").split("\n").filter((line) => line.trim()) }));
-  return parts.size > 1 ? fit(lines, limit) : clip(whole, limit);
+  // Where each section would get less than a line and its notice, the text is cut from its end.
+  return parts.size > 1 && limit / parts.size >= 100 ? fit(lines, limit) : clip(whole, limit);
 }
 
 /**
@@ -132,23 +140,27 @@ export function pick(answer: string, headings: readonly string[]): string | unde
   return headings.every((heading) => found.get(heading)?.length) ? headings.map((heading) => `${heading}\n${found.get(heading)?.join("\n")}`).join("\n\n") : undefined;
 }
 
-/** The request for one group of sections. */
-export function joinPrompt(notes: readonly { label: string; text: string }[], headings: readonly string[], limit: number, rules: string): string {
-  const others = GROUPS.flatMap((group) => group.headings).filter((heading) => !headings.includes(heading));
-  return `${notes.map(({ label, text }) => `<notes label="${label}">\n${text}\n</notes>`).join("\n\n")}
+/** The request that shortens one group of sections of the earlier checkpoint. */
+export function shortenPrompt(checkpoint: string, notes: readonly { label: string; text: string }[], headings: readonly string[], limit: number, rules: string): string {
+  const others = HEADINGS.filter((heading) => !headings.includes(heading));
+  return `<checkpoint>
+${checkpoint}
+</checkpoint>
 
-The notes above cover one coding-agent session, oldest first. Together they replace the session's older messages: the agent that goes on has only the finished checkpoint and its most recent messages.
+${notes.map(({ label, text }) => `<notes label="${label}">\n${text}\n</notes>`).join("\n\n")}
 
-Write these sections of the checkpoint, with exactly these headings, in this order:
+The checkpoint above covers the older part of one coding-agent session. The notes behind it cover what came later, and a program carries them over whole. The agent that goes on reads your text first and the notes after it.
+
+Write a shorter form of these sections of the checkpoint, with exactly these headings, in this order:
 ${headings.join("\n")}
 
 Other writers write ${others.join(", ")} at the same moment. Leave their matters to them.
 
-- State each matter once. Join what several notes say about it.
-- Where notes disagree, the later notes hold. Name the earlier value only where the change itself matters.
-- An item that later notes report as done, lifted, replaced or dropped is no longer open or in force.
-- Write at most ${wordsFor(limit)} words in all. This bound stands above every request to be complete. Use the room: while words are left, carry over each fact of the notes with its exact figures, names, paths, commands, errors, ids and reasons. A detail that you leave out is lost to the agent.
+- Take each fact from the checkpoint. The notes tell you which facts still hold.
+- Leave out what the notes say again, and what they report as done, lifted, replaced or dropped.
+- Write at most ${wordsFor(limit)} words in all. This bound stands above every request to be complete. Use the room: while words are left, carry over each fact with its exact figures, names, paths, commands, errors, ids and reasons. A detail that you leave out is lost to the agent.
 - Only when room is short, leave things out, and keep in this order: rules and limits in force, stops and holds that still stand, open work with its next step, who owns what, reasons for choices and for abandoned approaches, live ids, paths, numbers and commands that a next step needs. Shorten finished work first.
+- Where a section holds nothing more, write "- none" below its heading.
 ${rules}
 Output the sections alone.`;
 }

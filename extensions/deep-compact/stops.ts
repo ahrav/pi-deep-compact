@@ -2,11 +2,12 @@
  * What follows a request that brings no summary. A provider's stop on the request's content, an ordinary fault, and
  * every other failure have rules of their own, see `sender`.
  */
-import { appendFileSync, readFileSync, realpathSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { type AssistantMessage, isRetryableAssistantError, type Model } from "@earendil-works/pi-ai";
-import type { compact } from "@earendil-works/pi-coding-agent";
+import { type compact, getAgentDir } from "@earendil-works/pi-coding-agent";
 
 export type Stream = NonNullable<Parameters<typeof compact>[7]>;
 type AnyModel = Model<any>;
@@ -17,13 +18,26 @@ export class Stopped extends Error {}
 /** The answer reached the model's output limit. */
 export class TooLong extends Error {}
 
-/** The words of a provider's stop in an error text or in a raw stop reason. Doubt counts as a stop. */
+/** The words of a provider's stop in an error text or in a raw stop reason. */
 const STOP = new RegExp(
-  "provider[ _-]{0,3}stopped with: (?!error|malformed)|stopped by the provider|content.{0,3}filter|usage[^a-z0-9]*polic|safeguard|" +
+  "stopped by the provider|content.{0,3}filter|usage[^a-z0-9]*polic|safeguard|" +
     "safety|classifier|guardrail|blocked|refusal|refused to|sensitive|cyber[ _-]{0,3}polic|high[- ]risk cyber|" +
-    "content management polic|model[ _-]?armor|blocklist|prohibited|recitation|spii|moderation|flagged|inappropriate|content exists risk",
+    "content management polic|model[ _-]?armor|blocklist|prohibited|recitation|spii|moderation|flagged|inappropriate|content exists risk|" +
+    "(?:bio|content|misalignment)_policy|pup_limited|\\bescalation\\b",
   "i",
 );
+/** Stop reasons for a fault of the model's output, of the provider or of the request's form, and for an answer cut at a bound. None judges the content. */
+const FAULT = new RegExp(
+  "^(?:malformed_(?:model_output|tool_use|function_call|response)|no_image|unexpected_tool_call|too_many_tool_calls|schema_enforcement_failed|" +
+    "error|failed|cancelled|network_error|missing_thought_signature|max_messages|steered|budget_exceeded)$",
+  "i",
+);
+/** Refusals of the transport and of a relay. They judge no request. */
+const TRANSPORT = /(?:NGHTTP2_)?REFUSED_STREAM|connection\W{0,2}refused|refused by the harness/gi;
+/** The words that pi writes ahead of a provider's stop reason. */
+const REASON = /\b(?:provider stopped with|provider finish_reason|response incomplete|native_finish_reason|interaction ended with status):? *([\w.-]+)/gi;
+/** A stop reason that stands in an error text. */
+const WRITTEN = /(?:(?:stop|finish)[ _-]?reasons?\W*|incomplete: *)(?=([\w.:=/-]+))/gi;
 /** Sends of one request on one model: the first and three more. */
 const SENDS = 4;
 /** How long a request may take to end behind its abort, so that its partial text can still be read. */
@@ -31,9 +45,50 @@ const GRACE_MS = 1_000;
 
 const textOf = (answer: AssistantMessage) => answer.content.map((part) => (part.type === "text" ? part.text : "")).join("").trim();
 
-/** A short answer with no heading is a model that declines in words, which counts as a stop. */
-const isStop = (answer: AssistantMessage, text: string) =>
-  STOP.test(`${answer.rawStopReason} ${answer.errorMessage}`) || (answer.stopReason === "stop" && text.length > 0 && text.length < 1_000 && !/^#/m.test(text));
+type Reads = (answer: AssistantMessage) => boolean;
+/** How long the file of `wider` may take to load. */
+const LOAD_MS = 10_000;
+
+/**
+ * The stop test of `extensions/model-fallback.ts` in the agent directory, which reads more forms than STOP. Without that
+ * file or that test STOP stands alone. Where the file does not load or its test throws, nobody can say what an error
+ * was, so each one counts as a stop where stops stay.
+ */
+async function wider(agentDir: string, stay: boolean): Promise<Reads> {
+  const file = join(agentDir, "extensions/model-fallback.ts");
+  const doubt: Reads = ({ stopReason }) => stay && stopReason === "error";
+  if (!existsSync(file)) return () => false;
+  const slow = new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), LOAD_MS).unref());
+  const loaded = await Promise.race([import(pathToFileURL(file).href) as Promise<{ stopped?: unknown }>, slow]).catch(() => undefined);
+  if (!loaded) return doubt;
+  const { stopped } = loaded;
+  if (typeof stopped !== "function") return () => false;
+  return (answer) => {
+    try {
+      return stopped(answer) === true;
+    } catch {
+      return doubt(answer);
+    }
+  };
+}
+
+/** True where a provider stopped the request for its content, or may have: a reason that no list here names counts too. */
+function isStop(answer: AssistantMessage, text: string, reads: Reads): boolean {
+  let unknown = /without a provider reason/i.test(answer.errorMessage ?? "");
+  const rawStopReason = answer.rawStopReason?.split(".").filter((part) => !FAULT.test(part)).join(".");
+  const errorMessage = answer.errorMessage?.replace(TRANSPORT, "cut").replace(REASON, (_, reason: string) => {
+    // The period of a sentence can follow the reason.
+    if (FAULT.test(reason.replace(/\.+$/, ""))) return "cut";
+    unknown = true;
+    return `stop_reason: ${reason}`;
+  });
+  const read = { ...answer, rawStopReason, errorMessage } as AssistantMessage;
+  // At another end than an error the wider test reads the words alone: those of the text, and more of them in a stop reason.
+  const stopReasons = [...(errorMessage ?? "").matchAll(WRITTEN)].map(([, reason]) => reason);
+  if (unknown || STOP.test(`${rawStopReason} ${errorMessage}`) || reads(read) || reads({ ...read, stopReason: "stop", stopReasons } as AssistantMessage)) return true;
+  // A short answer with no heading is a model that declines in words.
+  return answer.stopReason === "stop" && text.length > 0 && text.length < 1_000 && !/^#/m.test(text);
+}
 
 const real = (path: string): string => {
   try {
@@ -129,11 +184,15 @@ export interface SenderOptions {
  * Behind an abort the answer is what the model had written by then.
  */
 export function sender({ stream, next = [], stay = false, baseDelayMs = 2_000 }: SenderOptions): Stream {
+  let test: Promise<Reads> | undefined;
   return async (first, context, options) => {
     const signal = options?.signal ?? new AbortController().signal;
     const size = context.messages.reduce((sum, { content }) => sum + (typeof content === "string" ? content.length : content.reduce((n, part) => n + ("text" in part ? part.text.length : 0), 0)), 0);
     const roomy = next.filter((model) => (model.id !== first.id || model.provider !== first.provider) && (!model.contextWindow || size <= model.contextWindow * 1.2));
     let failure = new Error("no request was sent");
+    test ??= wider(getAgentDir(), stay);
+    const gone = new Promise<never>((_, reject) => (signal.aborted ? reject(signal.reason) : signal.addEventListener("abort", () => reject(signal.reason), { once: true })));
+    const reads = await Promise.race([test, gone]);
     // Some providers hand a stopped request to another model by themselves. Where stops stay, the request names none: neither
     // here nor behind a virtual model, whose own model pi puts in later.
     const alone = stay ? { ...options, onPayload: async (payload: unknown, model: AnyModel) => {
@@ -152,7 +211,7 @@ export function sender({ stream, next = [], stay = false, baseDelayMs = 2_000 }:
         const answer = await Promise.race([ended, late]);
         const text = textOf(answer);
         // A stop can come beside an abort, and it counts there too.
-        if (isStop(answer, text)) {
+        if (isStop(answer, text, reads)) {
           failure = new Stopped(`the provider stopped the summary (${answer.errorMessage ?? answer.rawStopReason ?? "the model declined"})`);
           if (stay) throw failure;
           if (signal.aborted) return running;

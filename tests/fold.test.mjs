@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import fc from "fast-check";
-import { addUsage, fileLists, foldCompaction, NOTES_SHARE, SEGMENT_CHARS, segment, segmentLimit, splitFileLists, TOOL_RESULT_CHARS, widenToolResults } from "../extensions/deep-compact/fold.ts";
+import { addUsage, fileLists, foldCompaction, joinParts, NEW_SHARE, SEGMENT_CHARS, segment, segmentLimit, splitFileLists, TOOL_RESULT_CHARS, widenToolResults } from "../extensions/deep-compact/fold.ts";
 import { GROUPS, joinPlainly, pick, tidy } from "../extensions/deep-compact/join.ts";
 import { Stopped, sender } from "../extensions/deep-compact/stops.ts";
 import { assistant, files, MODEL, preparation, result, scriptedStream, serialize, usage, user } from "./support.mjs";
@@ -122,80 +122,135 @@ test("file lists split from the end of a summary and nowhere else", () => {
 const options = (stream, more = {}) => ({ model: MODEL, effort: "high", maxChars: 40_000, timeLimitMs: 60_000, stream, ...more });
 const big = (label) => user(`${label} ${"x".repeat(150_000)}`);
 const labelOf = (prompt) => /\[User\]: ([A-Z]+) /.exec(prompt)?.[1];
-const isJoin = (prompt) => prompt.startsWith("<notes ");
+const isShort = (prompt) => prompt.startsWith("<checkpoint>");
 const HEADINGS = GROUPS.flatMap((group) => group.headings);
-/** The sections that a join request asks for. */
+/** The sections that a request to shorten asks for. */
 const asked = (prompt) => HEADINGS.filter((heading) => prompt.split("Other writers write")[0].split("in this order:")[1].includes(heading));
 const write = (prompt, text) => asked(prompt).map((heading) => `${heading}\n${text}`).join("\n\n");
 const NOTE = (label) => HEADINGS.map((heading) => `${heading}\n- ${label} ${heading.slice(3)}`).join("\n\n");
-/** Answers each request for notes with NOTE and each join with its sections. */
-const both = (_, prompt) => (isJoin(prompt) ? write(prompt, "- joined") : NOTE(labelOf(prompt) ?? "short"));
+/** Answers each request for notes with NOTE and each request to shorten with its sections. */
+const both = (_, prompt) => (isShort(prompt) ? write(prompt, "- shorter") : NOTE(labelOf(prompt) ?? "short"));
+/** An earlier part of SIZE characters or a little more. */
+const old = (label, size) => HEADINGS.map((heading) => `${heading}\n${`- ${label} ${heading.slice(3)} kept\n`.repeat(Math.ceil(size / 6 / 28))}`).join("\n");
 
-test("notes on each segment go into one text, with each section once", async () => {
-  const { stream, requests } = scriptedStream(both);
+test("the notes on each segment stand whole, as the parts of the summary, in the order of the segments", async () => {
+  const delays = { ONE: 30, TWO: 1, THREE: 15 };
+  const { stream, requests } = scriptedStream(async (i, prompt) => { await new Promise((done) => setTimeout(done, delays[labelOf(prompt)] ?? 0)); return both(i, prompt); });
   const progress = [];
   const out = await foldCompaction(
-    preparation([big("ONE"), big("TWO")], { turnPrefixMessages: [big("THREE")], isSplitTurn: true, fileOps: files(["r.md"], ["e.ts"]) }),
-    options(stream, { earlier: "BEFORE", focus: "PORTS", onProgress: (done, count) => progress.push([done, count]) }),
+    preparation([big("ONE"), big("TWO")], { turnPrefixMessages: [big("THREE")], isSplitTurn: true, previousSummary: "BEFORE", fileOps: files(["r.md"], ["e.ts"]) }),
+    options(stream, { earlier: ["BEFORE"], focus: "PORTS", onProgress: (done, count) => progress.push([done, count]) }),
   );
-  const notes = requests.filter((r) => !isJoin(r.prompt)), joins = requests.filter((r) => isJoin(r.prompt));
-  assert.deepEqual(notes.map((r) => labelOf(r.prompt)).sort(), ["ONE", "THREE", "TWO"]);
-  for (const r of notes) {
+  assert.deepEqual(requests.map((r) => labelOf(r.prompt)).sort(), ["ONE", "THREE", "TWO"]);
+  for (const r of requests) {
     assert.ok(r.prompt.includes("Keep the rules of the work complete.") && r.prompt.includes("PORTS") && !r.prompt.includes("BEFORE"));
     assert.equal(r.options.reasoning, "high");
     assert.equal(r.prompt.match(/\[User\]: /g).length, 1);
   }
-  assert.equal(joins.length, GROUPS.length);
-  assert.deepEqual(joins.flatMap((r) => asked(r.prompt)), HEADINGS);
-  for (const { prompt } of joins) {
-    const order = ["BEFORE", "- ONE Goal", "- TWO Goal", "- THREE Goal"].map((text) => prompt.indexOf(text));
-    assert.ok(order[0] >= 0 && order.every((at, i) => i === 0 || at > order[i - 1]), order.join());
-    assert.ok(prompt.includes("PORTS"));
-  }
-  assert.equal(out.summary, `${HEADINGS.map((heading) => `${heading}\n- joined`).join("\n\n")}\n\n<read-files>\nr.md\n</read-files>\n\n<modified-files>\ne.ts\n</modified-files>`);
-  assert.deepEqual(out.details, { readFiles: ["r.md"], modifiedFiles: ["e.ts"] });
+  const parts = ["BEFORE", NOTE("ONE"), NOTE("TWO"), NOTE("THREE")];
+  assert.equal(out.summary, `${joinParts(parts)}\n\n<read-files>\nr.md\n</read-files>\n\n<modified-files>\ne.ts\n</modified-files>`);
+  assert.deepEqual(out.details, { readFiles: ["r.md"], modifiedFiles: ["e.ts"], parts });
   assert.equal(out.firstKeptEntryId, "kept");
   assert.equal(out.tokensBefore, 123);
-  assert.equal(out.usage.cost.total, 2 * (1 + 2 + 3 + 4 + 5 + 6 + 7 + 8));
+  assert.equal(out.usage.cost.total, 2 * (1 + 2 + 3));
   assert.deepEqual(progress, [[0, 3], [1, 3], [2, 3], [3, 3]]);
 });
 
-test("notes stand in the order of their segments when they arrive in another order", async () => {
-  const delays = { ONE: 30, TWO: 1, THREE: 15 };
-  const { stream, requests } = scriptedStream(async (i, prompt) => { await new Promise((done) => setTimeout(done, delays[labelOf(prompt)] ?? 0)); return both(i, prompt); });
-  await foldCompaction(preparation([big("ONE"), big("TWO"), big("THREE")]), options(stream));
-  const { prompt } = requests.find((r) => isJoin(r.prompt));
-  assert.ok(prompt.indexOf("- ONE Goal") < prompt.indexOf("- TWO Goal") && prompt.indexOf("- TWO Goal") < prompt.indexOf("- THREE Goal"));
+test("a shortened text past its limit is cut, and the parts behind it stay byte for byte", async () => {
+  const over = (prompt) => { const words = Number(/Write at most (\d+) words/.exec(prompt)[1]); return write(prompt, "- a shortened line\n".repeat(Math.ceil((words * 6 * 1.2) / asked(prompt).length / 19))); };
+  const { stream } = scriptedStream((i, prompt) => (isShort(prompt) ? over(prompt) : both(i, prompt)));
+  const parts = [old("A", 30_000), old("B", 30_000), old("C", 12_000)];
+  const out = await foldCompaction(preparation([big("ONE"), big("TWO")]), options(stream, { earlier: parts }));
+  assert.deepEqual(out.details.parts.slice(1), [parts[2], NOTE("ONE"), NOTE("TWO")]);
+  assert.ok(out.summary.length <= 40_000 && out.summary.length > 38_000);
+  // Notes that are too long leave less than a quarter to an old part, and that is enough for this one.
+  const long = scriptedStream((_, prompt) => `## Goal\n${`- ${labelOf(prompt)} line\n`.repeat(1_500)}`);
+  const whole = await foldCompaction(preparation([big("ONE"), big("TWO")]), options(long.stream, { earlier: [old("A", 9_000)] }));
+  assert.ok(whole.summary.length <= 40_000);
 });
 
-test("a short span takes one request, with the earlier checkpoint in it", async () => {
+test("a line that names a stretch with no notes outlives each later cut", async () => {
+  const late = scriptedStream((i, prompt, signal) => (labelOf(prompt) === "TWO" ? slow(`## Progress\n${"- half a line\n".repeat(2_500)}`)(i, prompt, signal) : both(i, prompt)));
+  let out = await foldCompaction(preparation([big("ONE"), { ...big("TWO"), timestamp: Date.UTC(2026, 0, 2) }]), options(late.stream, { timeLimitMs: 6_000, maxChars: 20_000, sessionFile: "/s/x.jsonl" }));
+  const named = "messages from 2026-01-02T00:00 to 2026-01-02T00:00 UTC here. Those messages stand in /s/x.jsonl.";
+  assert.ok(out.summary.includes(named) && out.summary.length <= 20_000);
+  for (const fails of [false, true, true]) {
+    const { stream } = scriptedStream((i, prompt) => { if (!isShort(prompt)) return `## Progress\n${"- a line of the notes\n".repeat(450)}`; if (fails) throw new Error("no model"); return both(i, prompt); });
+    out = await foldCompaction(preparation([user("next")]), options(stream, { earlier: out.details.parts, maxChars: 20_000 }));
+    assert.equal(out.summary.split(named).length, 2, String(fails));
+    assert.ok(out.summary.length <= 20_000 && joinParts(out.details.parts).length <= 20_000);
+  }
+});
+
+test("omission lines past their number or their room are counted in one line", async () => {
+  const line = (n) => `- The time limit ended the notes on the messages from ${n} here. Those messages stand in /s/${"d".repeat(180)}.jsonl.`;
+  for (const [maxChars, size] of [[4_000, 200], [40_000, 40_000]]) {
+    let earlier = [`## Progress\n${"- x\n".repeat(size / 4)}${Array.from({ length: 13 }, (_, i) => line(i)).join("\n")}`];
+    for (let round = 0; round < 3; round++) {
+      const out = await foldCompaction(preparation([user("next")]), options(scriptedStream((i, prompt) => (isShort(prompt) ? both(i, prompt) : `## Progress\n${"- a line of the notes\n".repeat(maxChars / 40)}`)).stream, { earlier, maxChars }));
+      earlier = out.details.parts;
+      assert.ok(out.summary.length <= maxChars && joinParts(earlier).length <= maxChars);
+      const [, older = 0] = /the messages of (\d+) earlier stretches/.exec(out.summary) ?? [];
+      assert.equal(Number(older) + out.summary.split("Those messages stand in").length - 1, 13, `${maxChars} ${round}`);
+    }
+  }
+});
+
+test("a single note that fits without a preface is not cut", async () => {
+  const note = `## Goal\n${"- ab\n".repeat(3_970)}`.trim();
+  assert.ok(note.length > 19_830 && note.length <= 20_000);
+  assert.equal((await foldCompaction(preparation([user("a")]), options(scriptedStream([note]).stream, { maxChars: 20_000 }))).summary, note);
+});
+
+test("a part with hundreds of headings holds its limit", () => {
+  const many = Array.from({ length: 200 }, (_, i) => `## Item ${i}\n- a line of this item`).join("\n");
+  assert.ok(tidy(many, 3_822).length <= 3_822 && tidy(many, 3_822).includes("Item 60"));
+});
+
+test("one part has no heading of its own", async () => {
   const { stream, requests } = scriptedStream(() => "## Goal\n- one");
-  const out = await foldCompaction(preparation([user("a")]), options(stream, { earlier: "BEFORE" }));
+  const out = await foldCompaction(preparation([user("a")]), options(stream));
   assert.equal(requests.length, 1);
-  assert.match(requests[0].prompt, /<previous-summary>\nBEFORE\n<\/previous-summary>/);
   assert.equal(out.summary, "## Goal\n- one");
+});
+
+test("past the bound the oldest parts are shortened, and the newest ones and the new notes stay byte for byte", async () => {
+  const { stream, requests } = scriptedStream(both);
+  const parts = [old("A", 30_000), old("B", 30_000), old("C", 12_000)];
+  const out = await foldCompaction(preparation([big("ONE"), big("TWO")]), options(stream, { earlier: parts }));
+  const short = requests.filter((r) => isShort(r.prompt));
+  assert.deepEqual(short.flatMap((r) => asked(r.prompt)), HEADINGS);
+  for (const { prompt } of short) {
+    const [checkpoint, notes] = prompt.split("</checkpoint>");
+    assert.ok(checkpoint.includes("- A Goal kept") && checkpoint.includes("- B Goal kept") && !checkpoint.includes("- C Goal kept"));
+    assert.ok(notes.indexOf("- ONE Goal") > 0 && notes.indexOf("- ONE Goal") < notes.indexOf("- TWO Goal"));
+  }
+  assert.deepEqual(out.details.parts, [HEADINGS.map((heading) => `${heading}\n- shorter`).join("\n\n"), parts[2], NOTE("ONE"), NOTE("TWO")]);
+  assert.equal(out.summary, joinParts(out.details.parts));
 });
 
 test("the summary holds its bound whatever the model writes and however many files were touched", async () => {
   const long = (heading) => `${heading}\n${Array.from({ length: 9_000 }, (_, i) => `- line ${i} of the notes`).join("\n")}`;
   const touched = Array.from({ length: 2_000 }, (_, i) => `/some/long/path/to/a/file-${i}.ts`);
   for (const maxChars of [4_000, 30_000, 40_000]) for (const messages of [[user("a")], [big("ONE"), big("TWO")]]) {
-    const { stream } = scriptedStream((_, prompt) => (isJoin(prompt) ? asked(prompt) : HEADINGS).map(long).join("\n"));
-    const out = await foldCompaction(preparation(messages, { fileOps: files(touched, touched.slice(0, 900)) }), options(stream, { maxChars, earlier: "e".repeat(300_000) }));
+    const { stream } = scriptedStream((_, prompt) => (isShort(prompt) ? asked(prompt) : HEADINGS).map(long).join("\n"));
+    const out = await foldCompaction(preparation(messages, { fileOps: files(touched, touched.slice(0, 900)) }), options(stream, { maxChars, earlier: ["e".repeat(200_000), old("A", 100_000)] }));
     assert.ok(out.summary.length <= maxChars, `${out.summary.length} > ${maxChars}`);
     assert.ok(out.summary.length > maxChars * 0.7);
     assert.equal(out.details.readFiles.length + out.details.modifiedFiles.length, 2_000);
     assert.match(out.summary, /\[\d+ more\]\n<\/modified-files>$/);
-    if (messages.length > 1) for (const heading of HEADINGS.filter((_, i) => i % 2 === 0)) assert.ok(out.summary.includes(heading), heading);
+    for (const heading of HEADINGS) assert.ok(out.summary.includes(heading), heading);
   }
 });
 
-test("five compactions in a row stay inside the bound", async () => {
-  let earlier = "";
-  for (let round = 0; round < 5; round++) {
-    const { stream } = scriptedStream((_, prompt) => (isJoin(prompt) ? write(prompt, `- ${prompt.length} ${"w ".repeat(20_000)}`) : NOTE("x").repeat(20)));
-    earlier = (await foldCompaction(preparation([big("ONE"), big("TWO")]), options(stream, { earlier, maxChars: 30_000 }))).summary;
-    assert.ok(earlier.length <= 30_000);
+test("nine compactions in a row stay inside the bound, and what they store does too", async () => {
+  let earlier = [];
+  for (let round = 0; round < 9; round++) {
+    const { stream } = scriptedStream((_, prompt) => (isShort(prompt) ? write(prompt, `- ${prompt.length} ${"w ".repeat(20_000)}`) : NOTE("x").repeat(20)));
+    const out = await foldCompaction(preparation([big("ONE"), big("TWO")]), options(stream, { earlier, maxChars: 30_000 }));
+    assert.ok(out.summary.length <= 30_000);
+    earlier = out.details.parts;
+    assert.ok(joinParts(earlier).length <= 30_000);
   }
 });
 
@@ -207,22 +262,18 @@ test("behind the time limit the notes written by then count, and the summary say
   const start = Date.now();
   const out = await foldCompaction(preparation([big("ONE"), big("TWO"), big("THREE")]), options(stream, { timeLimitMs: 6_000, sessionFile: "/s/x.jsonl" }));
   assert.ok(Date.now() - start < 6_000);
-  assert.ok(out.summary.includes("- joined"));
+  assert.ok(out.summary.includes("- ONE Goal") && out.summary.includes("1. half") && out.summary.includes("- THREE Goal"));
   assert.match(out.summary, /The time limit ended the notes on the messages from .* here\. Those messages stand in \/s\/x\.jsonl\./);
 });
 
-test("a join that the time limit ends is made from the notes", async () => {
-  const note = (label) => `${NOTE(label)}\n- the same line\n\n## Extra\n- extra ${label}`;
-  const { stream } = scriptedStream((i, prompt, signal) => (isJoin(prompt) ? slow("## Goal\n- half a jo")(i, prompt, signal) : note(labelOf(prompt))));
+test("a request to shorten that the time limit ends is made from the parts", async () => {
+  const { stream } = scriptedStream((i, prompt, signal) => (isShort(prompt) ? slow("## Goal\n- half a jo")(i, prompt, signal) : both(i, prompt)));
   const start = Date.now();
-  const out = await foldCompaction(preparation([big("ONE"), big("TWO")]), options(stream, { timeLimitMs: 6_000 }));
+  const out = await foldCompaction(preparation([big("ONE"), big("TWO")]), options(stream, { timeLimitMs: 6_000, earlier: [old("A", 60_000)] }));
   assert.ok(Date.now() - start < 6_000);
-  assert.ok(!out.summary.includes("half a jo"));
-  // Lines under headings of their own join the last section, so that one is read by its order alone.
-  for (const heading of HEADINGS.slice(0, -1)) assert.ok(out.summary.includes(`${heading}\n- ONE ${heading.slice(3)}\n- TWO ${heading.slice(3)}`), heading);
-  assert.ok(out.summary.indexOf("- ONE Critical Context") < out.summary.indexOf("- TWO Critical Context"));
-  assert.equal(out.summary.match(/- the same line/g).length, 2);
-  assert.ok(out.summary.includes("- extra ONE") && out.summary.includes("- extra TWO"));
+  assert.ok(!out.summary.includes("half a jo") && out.summary.length <= 40_000);
+  for (const heading of HEADINGS) assert.ok(out.details.parts[0].includes(`${heading}\n`) && out.details.parts[0].includes(`- A ${heading.slice(3)} kept`), heading);
+  assert.deepEqual(out.details.parts.slice(1), [NOTE("ONE"), NOTE("TWO")]);
 });
 
 test("a request that ignores its abort does not hold the compaction", async () => {
@@ -238,14 +289,14 @@ test("no notes at all inside the limit is a failure", async () => {
   await assert.rejects(foldCompaction(preparation([big("ONE"), big("TWO")]), options(stream, { timeLimitMs: 3_500 })), /time limit/);
 });
 
-test("a stopped join ends the compaction, and a faulty one is made from the notes", async () => {
+test("a stopped request to shorten ends the compaction, and a faulty one is made from the parts", async () => {
   const run = (error) => foldCompaction(preparation([big("ONE"), big("TWO")]), options(async (model, context, given) => {
     const { stream } = scriptedStream(both);
-    if (isJoin(context.messages.filter((m) => m.role === "user").map((m) => m.content.map((b) => b.text).join("")).join(""))) throw error;
+    if (isShort(context.messages.filter((m) => m.role === "user").map((m) => m.content.map((b) => b.text).join("")).join(""))) throw error;
     return stream(model, context, given);
-  }));
+  }, { earlier: [old("A", 60_000)] }));
   await assert.rejects(run(new Stopped("no")), Stopped);
-  assert.ok((await run(new Error("no model"))).summary.includes("- ONE Goal"));
+  assert.ok((await run(new Error("no model"))).summary.includes("- A Goal kept"));
 });
 
 test("a stop beside another failure is the one that is reported, in either order", async () => {
@@ -257,61 +308,58 @@ test("a stop beside another failure is the one that is reported, in either order
   }
 });
 
-test("a stop at the time limit ends the compaction, and no join goes out", async () => {
+test("a stop at the time limit ends the compaction, and nothing is shortened behind it", async () => {
   const { stream, requests } = scriptedStream((i, prompt, signal) => (labelOf(prompt) === "TWO" ? new Promise((done) => signal.addEventListener("abort", () => setTimeout(() => done({ stopReason: "aborted", rawStopReason: "refusal" }), 100), { once: true })) : both(i, prompt)));
-  await assert.rejects(foldCompaction(preparation([big("ONE"), big("TWO")]), options(sender({ stream, stay: true }), { timeLimitMs: 6_000 })), Stopped);
-  assert.ok(!requests.some((r) => isJoin(r.prompt)));
+  await assert.rejects(foldCompaction(preparation([big("ONE"), big("TWO")]), options(sender({ stream, stay: true }), { timeLimitMs: 6_000, earlier: [old("A", 60_000)] })), Stopped);
+  assert.ok(!requests.some((r) => isShort(r.prompt)));
 });
 
 test("no request for notes starts behind their time", async () => {
-  const { stream, requests } = scriptedStream((i, prompt, signal) => (isJoin(prompt) ? both(i, prompt) : slow("## Goal\n- x")(i, prompt, signal)));
+  const { stream, requests } = scriptedStream((i, prompt, signal) => (isShort(prompt) ? both(i, prompt) : slow("## Goal\n- x")(i, prompt, signal)));
   await foldCompaction(preparation(Array.from({ length: 20 }, () => big("A"))), options(stream, { timeLimitMs: 6_000 }));
-  assert.equal(requests.filter((r) => !isJoin(r.prompt)).length, 8);
+  assert.equal(requests.filter((r) => !isShort(r.prompt)).length, 8);
 });
 
 test("notes that reach the output limit are asked for once more, at half the length and low effort", async () => {
   const { stream, requests } = scriptedStream((i, prompt) => (i === 0 ? { stopReason: "length" } : both(i, prompt)));
   await foldCompaction(preparation([user("a")]), options(sender({ stream }), { maxChars: 6_000 }));
-  assert.deepEqual(requests.map((r) => [Number(/Write at most (\d+) words/.exec(r.prompt)[1]), r.options.reasoning]), [[1_000, "high"], [500, "low"]]);
+  assert.deepEqual(requests.map((r) => [Number(/Write no more than (\d+) words/.exec(r.prompt)[1]), r.options.reasoning]), [[1_000, "high"], [500, "low"]]);
 });
 
-test("a join gives its own sections alone, and one that leaves a section out is made from the notes", async () => {
-  const all = HEADINGS.map((heading) => `${heading}\n- all`).join("\n\n");
-  const everything = scriptedStream((i, prompt) => (isJoin(prompt) ? all : both(i, prompt)));
-  const out = await foldCompaction(preparation([big("ONE"), big("TWO")]), options(everything.stream));
-  assert.equal(out.summary, all);
-  const half = scriptedStream((i, prompt) => (isJoin(prompt) ? `${asked(prompt)[0]}\n- half` : both(i, prompt)));
-  const plain = await foldCompaction(preparation([big("ONE"), big("TWO")]), options(half.stream));
+test("a request to shorten gives its own sections alone, and one that leaves a section out is made from the parts", async () => {
+  const all = HEADINGS.map((heading) => `${heading}\n- all`).join("\n\n"), earlier = [old("A", 60_000)];
+  const everything = scriptedStream((i, prompt) => (isShort(prompt) ? all : both(i, prompt)));
+  const out = await foldCompaction(preparation([big("ONE"), big("TWO")]), options(everything.stream, { earlier }));
+  assert.equal(out.details.parts[0], all);
+  const half = scriptedStream((i, prompt) => (isShort(prompt) ? `${asked(prompt)[0]}\n- half` : both(i, prompt)));
+  const plain = await foldCompaction(preparation([big("ONE"), big("TWO")]), options(half.stream, { earlier }));
   const [{ headings }] = GROUPS;
   assert.ok(headings.length > 1 && !plain.summary.includes(`${headings[0]}\n- half`));
-  for (const heading of headings) assert.ok(plain.summary.includes(`- TWO ${heading.slice(3)}`), heading);
+  for (const heading of headings) assert.ok(plain.summary.includes(`- A ${heading.slice(3)} kept`), heading);
   // A heading with nothing below it counts as left out.
   assert.equal(pick("## Goal\n\n## Progress\n- x", ["## Goal", "## Progress"]), undefined);
 });
 
-test("a text of one request keeps its last sections past the bound, and joins a section that stands twice", async () => {
+test("notes past the bound keep their last sections", async () => {
   const long = HEADINGS.map((heading) => `${heading}\n${"- a line of the notes\n".repeat(900)}- last of ${heading.slice(3)}`).join("\n\n");
   const out = await foldCompaction(preparation([user("a")]), options(scriptedStream([long]).stream, { maxChars: 20_000 }));
   assert.ok(out.summary.length <= 20_000);
   assert.ok(out.summary.length > 19_000);
   for (const heading of HEADINGS) { assert.equal(out.summary.split(`${heading}\n`).length, 2, heading); assert.ok(out.summary.includes(`- last of ${heading.slice(3)}`), heading); }
-  const twice = await foldCompaction(preparation([user("a")]), options(scriptedStream(["## Goal\n- one\n\n## Progress\n- x\n\n## Goal\n- two"]).stream));
-  assert.equal(twice.summary.split("## Goal\n").length, 2);
-  assert.ok(twice.summary.includes("- one\n- two"));
 });
 
-test("a join keeps a section of a name of its own, and leaves the sections of the others", () => {
+test("a shortened text keeps a section of a name of its own, and leaves the sections of the others", () => {
   assert.equal(pick("intro\n## Critical Context\n- a\n## Environment\n- port 8080\n## Goal\n- not mine\n### x\n## Critical Context\n- b", ["## Critical Context"]), "## Critical Context\n- a\n### Environment\n- port 8080\n- b");
   assert.equal(pick("## Environment\n- port 8080\n\n## Critical Context\n- a", ["## Critical Context"]), "## Critical Context\n### Environment\n- port 8080\n- a");
 });
 
-test("a join that ends on its length is asked for once more, and then made from the notes", async () => {
+test("a request to shorten that ends on its length is asked for once more, and then made from the parts", async () => {
   for (const times of [1, 9]) {
     const seen = {};
-    const { stream, requests } = scriptedStream((i, prompt) => { if (!isJoin(prompt)) return both(i, prompt); const key = asked(prompt)[0]; seen[key] = (seen[key] ?? 0) + 1; return seen[key] <= times ? { stopReason: "length" } : both(i, prompt); });
-    const out = await foldCompaction(preparation([big("ONE"), big("TWO")]), options(sender({ stream })));
-    assert.equal(requests.filter((r) => isJoin(r.prompt)).length, 2 * GROUPS.length);
-    assert.ok(out.summary.includes(times === 1 ? "- joined" : "- TWO Goal"));
+    const { stream, requests } = scriptedStream((i, prompt) => { if (!isShort(prompt)) return both(i, prompt); const key = asked(prompt)[0]; seen[key] = (seen[key] ?? 0) + 1; return seen[key] <= times ? { stopReason: "length" } : both(i, prompt); });
+    const out = await foldCompaction(preparation([big("ONE"), big("TWO")]), options(sender({ stream }), { earlier: [old("A", 60_000)] }));
+    assert.equal(requests.filter((r) => isShort(r.prompt)).length, 2 * GROUPS.length);
+    assert.ok(out.summary.includes(times === 1 ? "- shorter" : "- A Goal kept"));
   }
 });
 
@@ -321,21 +369,7 @@ test("notes that end on their length twice fail the compaction", async () => {
   assert.equal(requests.length, 2);
 });
 
-test("a join with no model keeps all the notes where they fit", async () => {
-  const note = (label) => `## Goal\n- ${label}\n\n## Progress\n${Array.from({ length: 400 }, (_, i) => `- ${label} step ${i} is done`).join("\n")}`;
-  const { stream } = scriptedStream((_, prompt) => { if (isJoin(prompt)) throw new Error("no model"); return note(labelOf(prompt)); });
-  const out = await foldCompaction(preparation([big("ONE"), big("TWO")]), options(stream));
-  assert.ok(out.summary.includes("- ONE step 0 is done") && out.summary.includes("- TWO step 399 is done"));
-  assert.ok(!out.summary.includes("left out"));
-});
 
-test("equal items under different labels all stay where the notes fit", async () => {
-  const text = "## Progress\n**API**\n- tests pass\n- lint clean\n**UI**\n- tests pass\n- lint clean";
-  const { stream } = scriptedStream((_, prompt) => { if (isJoin(prompt)) throw new Error("no model"); return text; });
-  const out = await foldCompaction(preparation([big("ONE"), big("TWO")]), options(stream));
-  assert.ok(out.summary.includes("**API**\n- tests pass\n- lint clean\n**UI**\n- tests pass\n- lint clean"));
-  assert.equal(out.summary.match(/- tests pass/g).length, 4);
-});
 
 test("an item is the same only with its own lines and under its own sub-heading", () => {
   const plain = (...notes) => joinPlainly(notes.map((note) => `## Progress\n${note}`), ["## Progress"], 2_000);
@@ -381,7 +415,7 @@ test("the plain join leaves a sub-heading with its lines", () => {
 });
 
 test("every stretch with no notes is named", async () => {
-  const { stream } = scriptedStream((i, prompt, signal) => (labelOf(prompt) === "OK" ? NOTE("OK").repeat(40) : isJoin(prompt) ? write(prompt, "- w ".repeat(9_000)) : slow("")(i, prompt, signal)));
+  const { stream } = scriptedStream((i, prompt, signal) => (labelOf(prompt) === "OK" ? NOTE("OK").repeat(40) : isShort(prompt) ? write(prompt, "- w ".repeat(9_000)) : slow("")(i, prompt, signal)));
   const input = [big("OK"), ...Array.from({ length: 7 }, (_, i) => ({ ...big("LOST"), timestamp: Date.UTC(2026, 0, i + 1) }))];
   const out = await foldCompaction(preparation(input), options(stream, { timeLimitMs: 6_000, maxChars: 6_000 }));
   assert.ok(out.summary.length <= 6_000);
@@ -392,7 +426,7 @@ test("at most eight requests run at once", async () => {
   let running = 0, peak = 0;
   const { stream, requests } = scriptedStream(async (i, prompt) => { peak = Math.max(peak, ++running); await new Promise((done) => setTimeout(done, 5)); running--; return both(i, prompt); });
   await foldCompaction(preparation(Array.from({ length: 20 }, () => big("A"))), options(stream));
-  assert.equal(requests.length, 20 + GROUPS.length);
+  assert.equal(requests.length, 20);
   assert.equal(peak, 8);
 });
 
@@ -400,7 +434,7 @@ test("every message of the span reaches exactly one request, whole up to the cap
   await fc.assert(fc.asyncProperty(messages.filter((m) => m.length > 0), fc.nat(25), async (input, cut) => {
     const { stream, requests } = scriptedStream(both);
     await foldCompaction(preparation(input.slice(0, cut), { turnPrefixMessages: input.slice(cut) }), options(stream, { model: { ...MODEL, contextWindow: 3_000 } }));
-    const bodies = requests.filter((r) => !isJoin(r.prompt)).map((r) => r.prompt.slice("<conversation>\n".length, r.prompt.indexOf("\n</conversation>")));
+    const bodies = requests.filter((r) => !isShort(r.prompt)).map((r) => r.prompt.slice("<conversation>\n".length, r.prompt.indexOf("\n</conversation>")));
     assert.equal(bodies.filter(Boolean).join("\n\n"), serialize(widenToolResults(input)));
   }), { numRuns: 60 });
 });
@@ -452,10 +486,12 @@ test("the preparation is left as it was", async () => {
   assert.deepEqual(input, copy);
 });
 
-test("notes have a bound of their own", async () => {
-  const { stream, requests } = scriptedStream(both);
-  await foldCompaction(preparation([big("ONE"), big("TWO")]), options(stream));
-  assert.ok(requests.filter((r) => !isJoin(r.prompt)).every((r) => r.prompt.includes(`Write at most ${Math.floor((40_000 * NOTES_SHARE) / 6)} words in all.`)));
+test("the notes share the summary's room, and beside earlier parts they leave some of it", async () => {
+  for (const [earlier, share] of [[[], 1], [["## Goal\n- before"], NEW_SHARE]]) {
+    const { stream, requests } = scriptedStream(both);
+    await foldCompaction(preparation([big("ONE"), big("TWO")]), options(stream, { earlier }));
+    assert.ok(requests.every((r) => r.prompt.includes(`Write no more than ${Math.floor(Math.floor((40_000 * share) / 2) / 6)} words in all.`)));
+  }
 });
 
 test("file lists hold their limit and name how many are left out", () => {
