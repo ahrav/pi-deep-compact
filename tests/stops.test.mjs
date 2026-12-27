@@ -128,6 +128,7 @@ test("words that look like a stop close nothing where the host's own test reads 
   assert.equal((await run([lost, GOOD])).models, "mm");
   assert.equal((await run([login, GOOD])).models, "mb");
   assert.equal((await run([words, GOOD])).error.kind, "doubt");
+  assert.equal((await run([{ stopReason: "error", errorMessage: "Throttling error: Too many requests. This request has been blocked by our content filters. Reason: biological weapons." }, GOOD])).error.kind, "closed");
   assert.equal((await run([{ stopReason: "error", errorMessage: "this prompt is blocked" }, GOOD])).error.kind, "closed");
   // A stop that closes the session goes ahead of a doubt of another request.
   const { stream } = scriptedStream((n) => (n === 0 ? words : new Promise((done) => setTimeout(() => done(stop), 20))));

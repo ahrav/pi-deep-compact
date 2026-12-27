@@ -50,7 +50,7 @@ const FAULT = new RegExp(
 );
 /** Refusals of the transport and of a relay. They judge no request. */
 const TRANSPORT = /(?:NGHTTP2_)?REFUSED_STREAM|connection\W{0,2}refused|refused by the harness/gi;
-/** Words of a limit. A provider that blocks a login for a while uses the words of a stop too. */
+/** Words of a limit. A provider that blocks a login for a while uses one word of a stop too, and that word alone. */
 const LIMITED = /\b429\b|rate.?limit|throttl|too many requests|temporar/i;
 /** The name of a host that was not found, and the caller of a rejected login. A name judges no request. */
 const NAMES = /\bgetaddrinfo \w+ \S+|\bUser: \S+(?= is not authorized to perform)/gi;
@@ -110,8 +110,10 @@ function stopOf(answer: AssistantMessage, text: string, reads: Reads): Kind | un
   const stopReasons = [...(errorMessage ?? "").matchAll(WRITTEN)].map(([, reason]) => reason);
   const judged = [read, { ...read, stopReason: "stop", stopReasons } as AssistantMessage].map(reads);
   if (judged.includes(true)) return "closed";
-  // The words here are wider than those of the other test, so where that one reads no stop there is a doubt, and so there is beside a limit.
-  if (unknown || STOP.test(`${rawStopReason} ${errorMessage}`) || NAMED.test(errorMessage ?? "")) return judged.every((word) => word === false) || LIMITED.test(errorMessage ?? "") ? "doubt" : "closed";
+  const words = `${rawStopReason} ${errorMessage}`;
+  const says = (text: string) => unknown || STOP.test(text) || NAMED.test(text);
+  // The words here are wider than those of the other test, so where that one reads no stop there is a doubt. So there is where a limit says `blocked`.
+  if (says(words)) return judged.every((word) => word === false) || (LIMITED.test(words) && !says(words.replace(/\bblocked\b/gi, ""))) ? "doubt" : "closed";
   if (judged.includes("doubt")) return "doubt";
   // A short answer with no heading can be a model that declines in words.
   return answer.stopReason === "stop" && text.length > 0 && text.length < 1_000 && !/^#/m.test(text) ? "doubt" : undefined;
