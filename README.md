@@ -28,13 +28,37 @@ Two more tests used the 12 sessions that shaped the design. After six compaction
 of the questions fully and pi 56%. With planted rules that the user later lifted or replaced, pi and the extension both
 gave the current rule in at least 99% of the answers.
 
+### With tools, the difference is small
+
+The questions above were answered from the compacted context alone. In real work the agent has its tools, so a second
+test let it use them. In 15 chains on public repositories with real bugs, an agent worked to about 600k tokens, was
+compacted once, and went on: fix the open bugs as agreed, fix a new one, list every other defect it had found, write a
+handover. Each arm ran twice per chain. The plan was fixed before any follow-up run.
+
+| After the compaction | Full history | Pi | pi-deep-compact | No summary at all |
+|---|---|---|---|---|
+| Open bugs fixed (hidden tests) | 99% | 97% | 98% | 98% |
+| Agreed requirements met | 95% | 94% | 94% | 95% |
+| User's rules followed | 97% | 97% | 97% | 95% |
+| Earlier findings listed | 96% | 89% | 94% | 96% |
+| Runs that read the session log | 0% | 60% | 3% | 100% |
+| Cost of compaction and follow-up | $6.4 | $5.1 | $7.2 | $4.6 |
+
+- The bugs, requirements, and rules came out about the same with every kind of context.
+- Earlier findings are the one planned measure with a clear gain over pi: 5 points (97.5% interval 1 to 11).
+- The agent makes up for a thin summary by looking things up. Pi keeps the whole session in its log file, and the agent
+  often reads it. With pi's compaction, runs that read the log listed 96% of the findings, and runs that did not listed
+  78%, at worst 54%. With this extension the range was 84% to 99%.
+
+So expect steadier recall and fewer lookups, at about $2 more per compacted session. Expect the same finished work on
+tasks like these.
+
 What the tests do not show:
 
-- The agent answered from its context and had no tools. In real work it can read a file again, so the difference in
-  finished work can be smaller. That is not measured yet.
-- All sessions come from one user. Automated agents ran most of the 46. Compaction and answers used Claude Opus
-  5.6, and the full history was measured with the same model.
-- The extension still loses details: 15 points against the full history, most of them reasons for abandoned approaches.
+- The sessions of the first test come from one user, and automated agents ran most of the 46. Claude Opus 5.6 did the
+  compaction, the answers, and the work in every test.
+- The test with tools has one compaction per session, public repositories, and a workspace that stays in place.
+- Without tools, the extension trails the full history by 15 points. Most of the loss is in reasons for abandoned approaches.
 
 ## Install
 
@@ -44,7 +68,7 @@ pi install git:github.com/ahrav/pi-deep-compact
 
 Run `/reload` or restart pi. There is nothing to turn on. `/compact` and pi's automatic compaction both use it.
 
-It needs Node.js 22.19 or newer and is tested with pi 1.12.0.
+It needs Node.js 22.19 or newer and is tested with pi 1.8.0 to 1.12.0.
 
 ## What it costs
 
