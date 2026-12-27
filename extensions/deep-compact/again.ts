@@ -30,6 +30,8 @@ const RAW = new RegExp(`^(?:${CODE}|error|failed)$`, "i");
 /** The exceptions of Bedrock that carry a provider's text. Each says nothing about the reason of a stop. */
 const CARRIER = /^(?:Validation|Throttling|ModelStreamError|ModelError|InternalServer|ServiceUnavailable)Exception$/;
 
+/** The names of an exception that say nothing about a reason. */
+const PLAIN = /^(?:Error|ThrownValue|APIError|BadRequestError|RateLimitError|InternalServerError)$/;
 /** One of the two names anywhere in a text. */
 export const NAMED = new RegExp(`(?<![a-z0-9])(?:${FILTER}|${CYBER}|${CODE})(?![a-z0-9])`, "i");
 
@@ -42,12 +44,16 @@ export const errorText = (answer: AssistantMessage): string | undefined => {
 /** True where the text names one of the two and nothing else. A risk is the reason of the cyber policy only beside its code. */
 const whole = (said: unknown) => {
   const text = typeof said === "string" ? said.replace(/\s+/g, " ").trim() : "";
-  return WHOLE.test(text) && (!/cybersecurity risk/i.test(text) || /cyber_policy/i.test(text.replace(/https?:\/\/\S+/g, "")));
+  return WHOLE.test(text) && (!/cybersecurity risk/i.test(text) || /cyber_policy/i.test(text.replace(/https?:\/\/\S+/gi, "")));
 };
 /** True for a code beside the text that names no other reason. */
 const neutral = (code: unknown) => code === undefined || typeof code === "number" || CARRIER.test(String(code)) || RAW.test(String(code));
 
 export function goesAgain({ errorMessage, rawStopReason, diagnostics, stopReason }: AssistantMessage): boolean {
-  if (stopReason === "stop" || !whole(errorMessage) || !(rawStopReason === undefined || RAW.test(rawStopReason))) return false;
-  return (diagnostics ?? []).every(({ details, error }) => neutral((details as { errorCode?: unknown } | undefined)?.errorCode) && (!error || (neutral(error.code) && whole(error.message))));
+  if (stopReason === "stop" || !whole(errorMessage) || !(rawStopReason === undefined || RAW.test(String(rawStopReason)))) return false;
+  if (diagnostics === undefined) return true;
+  // A provider's own fields can hold anything, and what has another form than pi's names nothing that reads.
+  if (!Array.isArray(diagnostics)) return false;
+  return diagnostics.every((one: { details?: { errorCode?: unknown } | null; error?: { name?: unknown; code?: unknown; message?: unknown } | null } | null) =>
+    one !== null && typeof one === "object" && neutral(one.details?.errorCode) && (!one.error || (neutral(one.error.code) && (neutral(one.error.name) || PLAIN.test(String(one.error.name))) && whole(one.error.message))));
 }

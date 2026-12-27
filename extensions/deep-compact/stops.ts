@@ -65,8 +65,8 @@ const GRACE_MS = 1_000;
 
 const textOf = (answer: AssistantMessage) => answer.content.map((part) => (part.type === "text" ? part.text : "")).join("").trim();
 
-/** Whether an answer is a stop, or undefined where nobody can say. */
-type Reads = (answer: AssistantMessage) => boolean | undefined;
+/** Whether an answer is a stop. `doubt`: the test failed where stops stay. Undefined: there is no word on it. */
+type Reads = (answer: AssistantMessage) => boolean | "doubt" | undefined;
 /** How long the file of `wider` may take to load. */
 const LOAD_MS = 10_000;
 
@@ -77,7 +77,7 @@ const LOAD_MS = 10_000;
  */
 async function wider(agentDir: string, stays: () => boolean): Promise<Reads> {
   const file = join(agentDir, "extensions/model-fallback.ts");
-  const doubt: Reads = ({ stopReason }) => (stopReason === "error" && stays()) || undefined;
+  const doubt: Reads = ({ stopReason }) => (stopReason === "error" && stays() ? "doubt" : undefined);
   if (!existsSync(file)) return () => undefined;
   const slow = new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), LOAD_MS).unref());
   const loaded = await Promise.race([import(pathToFileURL(file).href) as Promise<{ stopped?: unknown }>, slow]).catch(() => undefined);
@@ -111,7 +111,8 @@ function stopOf(answer: AssistantMessage, text: string, reads: Reads): Kind | un
   const judged = [read, { ...read, stopReason: "stop", stopReasons } as AssistantMessage].map(reads);
   if (judged.includes(true)) return "closed";
   // The words here are wider than those of the other test, so where that one reads no stop there is a doubt, and so there is beside a limit.
-  if (unknown || STOP.test(`${rawStopReason} ${errorMessage}`) || NAMED.test(errorMessage ?? "")) return judged.includes(undefined) && !LIMITED.test(errorMessage ?? "") ? "closed" : "doubt";
+  if (unknown || STOP.test(`${rawStopReason} ${errorMessage}`) || NAMED.test(errorMessage ?? "")) return judged.includes(false) || LIMITED.test(errorMessage ?? "") ? "doubt" : "closed";
+  if (judged.includes("doubt")) return "doubt";
   // A short answer with no heading can be a model that declines in words.
   return answer.stopReason === "stop" && text.length > 0 && text.length < 1_000 && !/^#/m.test(text) ? "doubt" : undefined;
 }

@@ -65,7 +65,8 @@ test("a stop test that does not load or throws leaves each error in doubt, and h
       writeFileSync(join(dir, "extensions/model-fallback.ts"), source);
       assert.equal((await run([GOOD], { stay: true })).text, GOOD, source);
       const { error, models } = await run(() => ({ ...bad, errorMessage: "x fault" }), { stay: true });
-      assert.ok(error instanceof Stopped, source);
+      assert.ok(error instanceof Stopped && error.kind === "doubt", source);
+      assert.equal((await run([stop], { stay: true })).error.kind, source.includes("missing") ? "doubt" : "closed", source);
       assert.equal(models, "m");
       assert.equal((await run(() => bad)).models, "mbc", source);
     }
