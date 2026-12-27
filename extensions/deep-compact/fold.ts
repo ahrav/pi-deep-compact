@@ -168,16 +168,25 @@ export const joinParts = (parts: readonly string[]): string =>
 
 /** The start of the line that names a stretch with no notes. */
 const LOST = "- The time limit ended the notes on the ";
-/** Lines of that kind that one part keeps. The newest stay. */
+/** Lines of that kind that one part keeps, and the one line that counts the older ones. */
 const MOST_LOST = 12;
+const OLDER = /the messages of (\d+) earlier stretches/;
+
+/** The lines of `from` that name a stretch with no notes, in at most half of `limit`. The newest stay, and one line counts the others. */
+function omissions(from: string, limit: number): string {
+  const lines = [...new Set(from.split("\n").filter((line) => line.startsWith(LOST)))];
+  let first = lines.length;
+  for (let size = 0; first > 0 && lines.length - first < MOST_LOST; first--) if ((size += (lines[first - 1]?.length ?? 0) + 1) > limit / 2) break;
+  const older = lines.slice(0, first).reduce((sum, line) => sum + Number(OLDER.exec(line)?.[1] ?? 1), 0);
+  return [...(older ? [`${LOST}messages of ${older} earlier stretches.`] : []), ...lines.slice(first)].join("\n");
+}
 
 /** `text` in at most `limit` characters, with each line of `from` that names a stretch with no notes. */
 function cutTo(text: string, limit: number, from = text): string {
-  const isLost = (line: string) => line.startsWith(LOST);
-  const lost = [...new Set(from.split("\n").filter(isLost))].slice(-MOST_LOST).join("\n");
+  const lost = omissions(from, limit);
   if (text.length <= limit && (from === text || !lost)) return text;
   if (!lost) return tidy(text, limit);
-  return `${tidy(text.split("\n").filter((line) => !isLost(line)).join("\n").trim(), limit - lost.length - 2)}\n\n${lost}`.trim();
+  return `${tidy(text.split("\n").filter((line) => !line.startsWith(LOST)).join("\n").trim(), limit - lost.length - 2)}\n\n${lost}`.trim();
 }
 
 export interface FoldOptions {
@@ -324,7 +333,7 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
     const size = (list: readonly string[]) => list.reduce((sum, text) => sum + text.length, 0);
     const fresh = notes.map(({ text }) => text);
     let kept = [...parts, ...fresh];
-    if (size(kept) > claim) {
+    if (joinParts(kept).length > room) {
       let first = parts.length;
       let left = claim * (1 - OLD_SHARE) - size(fresh);
       while (first > 1 && (left -= parts[first - 1]?.length ?? 0) >= 0) first--;

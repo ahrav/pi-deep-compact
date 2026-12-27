@@ -168,7 +168,8 @@ passed on to every request.
   sends one. `~/.pi/agent/deep-compact-stops.txt` lists these sessions by the id of their first entry. That holds where `PI_STOPS_STAY` is set to anything but an empty value or `0`, and at or below each directory that
   `~/.pi/agent/stops-stay-dirs.txt` names, one a line.
 - **What counts as a stop:** the stop reasons and error texts that this extension knows. Where
-  `~/.pi/agent/extensions/model-fallback.ts` stands and exports `stopped(message)`, that test counts too.
+  `~/.pi/agent/extensions/model-fallback.ts` stands and exports `stopped(message)`, that test counts too. Where stops have to stay and that file does not load,
+  each error counts as a stop, since nobody can say what it was.
 - **The next models** are the words `provider/model` of `FILTER_RECOVERY_ORDER`, else the model ids in the JSON list
   `~/.pi/agent/extensions/model-ladder.json`. Without either, a request stays on its own model.
 - **When no model answers,** the compaction ends as failed, the session goes on with its messages, and pi writes no summary

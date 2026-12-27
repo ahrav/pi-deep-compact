@@ -18,22 +18,26 @@ export class Stopped extends Error {}
 /** The answer reached the model's output limit. */
 export class TooLong extends Error {}
 
-/** Stop reasons for a fault of the model's output, of the request's form or of the provider. None judges the content. */
-const FAULTS =
-  "(?:malformed_\\w+|no_image|unexpected_tool_call|too_many_tool_calls|schema_enforcement_failed|error|failed|cancelled|network_error|" +
-  "missing_thought_signature|max_messages|steered|budget_exceeded)";
-const FAULT = new RegExp(`^${FAULTS}$`, "i");
-/** Those reasons in an error text, and refusals of the transport and of a relay. */
-const NO_STOP = new RegExp(`(?:NGHTTP2_)?REFUSED_STREAM|connection\\W{0,2}refused|refused by the harness|provider[ _-]{0,3}stopped with: ${FAULTS}\\b`, "gi");
-
-/** The words of a provider's stop in an error text or in a raw stop reason. Doubt counts as a stop. */
+/** The words of a provider's stop in an error text or in a raw stop reason. */
 const STOP = new RegExp(
-  `provider[ _-]{0,3}stopped with: (?!${FAULTS}\\b)|stopped by the provider|` +
-    "content.{0,3}filter|usage[^a-z0-9]*polic|safeguard|" +
+  "stopped by the provider|content.{0,3}filter|usage[^a-z0-9]*polic|safeguard|" +
     "safety|classifier|guardrail|blocked|refusal|refused to|sensitive|cyber[ _-]{0,3}polic|high[- ]risk cyber|" +
-    "content management polic|model[ _-]?armor|blocklist|prohibited|recitation|spii|moderation|flagged|inappropriate|content exists risk",
+    "content management polic|model[ _-]?armor|blocklist|prohibited|recitation|spii|moderation|flagged|inappropriate|content exists risk|" +
+    "(?:bio|content|misalignment)_policy|pup_limited|\\bescalation\\b",
   "i",
 );
+/** Stop reasons for a fault of the model's output, of the provider or of the request's form, and for an answer cut at a bound. None judges the content. */
+const FAULT = new RegExp(
+  "^(?:malformed_(?:model_output|tool_use|function_call|response)|no_image|unexpected_tool_call|too_many_tool_calls|schema_enforcement_failed|" +
+    "error|failed|cancelled|network_error|missing_thought_signature|max_messages|steered|budget_exceeded)$",
+  "i",
+);
+/** Refusals of the transport and of a relay. They judge no request. */
+const TRANSPORT = /(?:NGHTTP2_)?REFUSED_STREAM|connection\W{0,2}refused|refused by the harness/gi;
+/** The words that pi writes ahead of a provider's stop reason. */
+const REASON = /\b(?:provider stopped with|provider finish_reason|response incomplete|native_finish_reason|interaction ended with status):? *([\w.-]+)/gi;
+/** A stop reason that stands in an error text. */
+const WRITTEN = /(?:(?:stop|finish)[ _-]?reasons?\W*|incomplete: *)(?=([\w.:=/-]+))/gi;
 /** Sends of one request on one model: the first and three more. */
 const SENDS = 4;
 /** How long a request may take to end behind its abort, so that its partial text can still be read. */
@@ -68,15 +72,22 @@ async function wider(agentDir: string, stay: boolean): Promise<Reads> {
   };
 }
 
-/** The answer as the wider test gets it: without the words that judge no request. */
-function judged(answer: AssistantMessage): AssistantMessage {
-  const { rawStopReason: raw, errorMessage: said, ...rest } = answer;
-  return { ...rest, ...(raw && !FAULT.test(raw) ? { rawStopReason: raw } : {}), ...(said === undefined ? {} : { errorMessage: said.replace(NO_STOP, "cut") }) };
+/** True where a provider stopped the request for its content, or may have: a reason that no list here names counts too. */
+function isStop(answer: AssistantMessage, text: string, reads: Reads): boolean {
+  let unknown = /without a provider reason/i.test(answer.errorMessage ?? "");
+  const rawStopReason = answer.rawStopReason?.split(".").filter((part) => !FAULT.test(part)).join(".");
+  const errorMessage = answer.errorMessage?.replace(TRANSPORT, "cut").replace(REASON, (_, reason: string) => {
+    if (FAULT.test(reason)) return "cut";
+    unknown = true;
+    return `stop_reason: ${reason}`;
+  });
+  const read = { ...answer, rawStopReason, errorMessage } as AssistantMessage;
+  // At another end than an error the wider test reads the words alone: those of the text, and more of them in a stop reason.
+  const stopReasons = [...(errorMessage ?? "").matchAll(WRITTEN)].map(([, reason]) => reason);
+  if (unknown || STOP.test(`${rawStopReason} ${errorMessage}`) || reads(read) || reads({ ...read, stopReason: "stop", stopReasons } as AssistantMessage)) return true;
+  // A short answer with no heading is a model that declines in words.
+  return answer.stopReason === "stop" && text.length > 0 && text.length < 1_000 && !/^#/m.test(text);
 }
-
-/** A short answer with no heading is a model that declines in words, which counts as a stop. */
-const isStop = (answer: AssistantMessage, text: string, reads: Reads) =>
-  STOP.test(`${answer.rawStopReason} ${answer.errorMessage}`) || reads(judged(answer)) || (answer.stopReason === "stop" && text.length > 0 && text.length < 1_000 && !/^#/m.test(text));
 
 const real = (path: string): string => {
   try {

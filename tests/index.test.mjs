@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, test } from "node:test";
 import deepCompact, { readEarlier } from "../extensions/deep-compact/index.ts";
+import { joinParts } from "../extensions/deep-compact/fold.ts";
 import { files, MODEL, preparation, scriptedStream, user } from "./support.mjs";
 
 const SUMMARY = "## Goal\n- one";
@@ -52,7 +53,7 @@ test("a cancelled compaction is cancelled in pi too, warns of nothing, and leave
 test("a status line that throws and a session that cannot be read give pi no summary to write", async () => {
   const s = setup([SUMMARY]);
   let calls = 0;
-  s.ctx.ui.setStatus = (_, text) => { calls++; if (text === undefined) throw new Error("the context is stale"); };
+  s.ctx.ui.setStatus = () => { calls++; throw new Error("the context is stale"); };
   assert.equal((await s.run()).compaction.summary, SUMMARY);
   assert.ok(calls > 0);
   const gone = setup([SUMMARY]);
@@ -186,10 +187,10 @@ test("the settings bound the summary, and the next one keeps it as its first par
 });
 
 test("the parts of the last summary are read one by one", () => {
-  const out = readEarlier({ preparation: preparation([], { previousSummary: `one\n\n---\n\ntwo${lists}` }), branchEntries: [compaction({ parts: ["one", "two"], readFiles: [], modifiedFiles: [] })] });
+  const out = readEarlier({ preparation: preparation([], { previousSummary: `${joinParts(["one", "two"])}${lists}` }), branchEntries: [compaction({ parts: ["one", "two"], readFiles: [], modifiedFiles: [] })] });
   assert.deepEqual(out.earlier, ["one", "two"]);
   // Parts of another writer, which its text does not hold, leave the text whole.
-  for (const parts of [["intro", "body"], ["one", null], ["one", ""], []]) assert.deepEqual(readEarlier({ preparation: preparation([], { previousSummary: "one\n\ntwo" }), branchEntries: [compaction({ parts })] }).earlier, ["one\n\ntwo"]);
+  for (const parts of [["intro", "body"], ["one", "two"], ["one", null], ["one", ""], []]) assert.deepEqual(readEarlier({ preparation: preparation([], { previousSummary: "one\n\ntwo" }), branchEntries: [compaction({ parts })] }).earlier, ["one\n\ntwo"]);
 });
 
 test("a stop beside a cancel is kept where stops stay", async () => {

@@ -182,6 +182,26 @@ test("a line that names a stretch with no notes outlives each later cut", async 
   }
 });
 
+test("omission lines past their number or their room are counted in one line", async () => {
+  const line = (n) => `- The time limit ended the notes on the messages from ${n} here. Those messages stand in /s/${"d".repeat(180)}.jsonl.`;
+  for (const [maxChars, size] of [[4_000, 200], [40_000, 40_000]]) {
+    let earlier = [`## Progress\n${"- x\n".repeat(size / 4)}${Array.from({ length: 13 }, (_, i) => line(i)).join("\n")}`];
+    for (let round = 0; round < 3; round++) {
+      const out = await foldCompaction(preparation([user("next")]), options(scriptedStream((i, prompt) => (isShort(prompt) ? both(i, prompt) : `## Progress\n${"- a line of the notes\n".repeat(maxChars / 40)}`)).stream, { earlier, maxChars }));
+      earlier = out.details.parts;
+      assert.ok(out.summary.length <= maxChars && joinParts(earlier).length <= maxChars);
+      const [, older = 0] = /the messages of (\d+) earlier stretches/.exec(out.summary) ?? [];
+      assert.equal(Number(older) + out.summary.split("Those messages stand in").length - 1, 13, `${maxChars} ${round}`);
+    }
+  }
+});
+
+test("a single note that fits without a preface is not cut", async () => {
+  const note = `## Goal\n${"- ab\n".repeat(3_970)}`.trim();
+  assert.ok(note.length > 19_830 && note.length <= 20_000);
+  assert.equal((await foldCompaction(preparation([user("a")]), options(scriptedStream([note]).stream, { maxChars: 20_000 }))).summary, note);
+});
+
 test("a part with hundreds of headings holds its limit", () => {
   const many = Array.from({ length: 200 }, (_, i) => `## Item ${i}\n- a line of this item`).join("\n");
   assert.ok(tidy(many, 3_822).length <= 3_822 && tidy(many, 3_822).includes("Item 60"));

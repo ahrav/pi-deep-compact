@@ -6,7 +6,7 @@
 import { join } from "node:path";
 import { type CompactionEntry, type ExtensionAPI, type ExtensionContext, getAgentDir, type SessionBeforeCompactEvent, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { type Config, DEFAULT_CONFIG, readConfig } from "./config.ts";
-import { type Compaction, type Details, foldCompaction, type Preparation, splitFileLists } from "./fold.ts";
+import { type Compaction, type Details, foldCompaction, joinParts, type Preparation, splitFileLists } from "./fold.ts";
 import { followers, isListed, list, Stopped, sender, stopsStay } from "./stops.ts";
 
 const STATUS_KEY = "deep-compact";
@@ -30,10 +30,10 @@ export function readEarlier(event: Pick<SessionBeforeCompactEvent, "preparation"
   const held = Array.isArray(details.readFiles) || Array.isArray(details.modifiedFiles);
   const { body } = splitFileLists(text);
   const whole = (held && body.trim() ? body : text).trim();
-  // Another writer can store something else under this name, so the parts count only where the text holds each of them.
-  const parts = strings(details.parts);
-  const known = Array.isArray(details.parts) && parts.length === details.parts.length && parts.every((part) => part.trim() && text.includes(part));
-  return { preparation: { ...preparation, fileOps }, earlier: known && parts.length > 0 ? parts : whole ? [whole] : [] };
+  // Another writer can store something else under this name, so the parts count only where they make up the text.
+  const parts = strings(details.parts).filter((part) => part.trim());
+  const known = parts.length > 0 && joinParts(parts).trim() === body.trim();
+  return { preparation: { ...preparation, fileOps }, earlier: known ? parts : whole ? [whole] : [] };
 }
 
 /** Pi reads `summary` inside its own try, so this error ends the compaction as pi's own failure with this text. */
@@ -63,6 +63,13 @@ export default function deepCompact(pi: ExtensionAPI): void {
     const next = (marks(since).at(-1)?.tokens ?? 0) * 1.1;
     if (event.reason === "threshold" && tokensBefore < next) return failed(`the last summary failed. The next try comes at ${Math.ceil(next)} tokens of context, or by /compact.`);
 
+    // The status line of a session that was reloaded meanwhile throws, and the summary still counts.
+    const status = (text: string | undefined) => {
+      try {
+        ctx.ui.setStatus(STATUS_KEY, text);
+      } catch {}
+    };
+    const registry = ctx.modelRegistry;
     const warn = (message: string) => ctx.ui.notify(`deep-compact: ${message}`, "warning");
     let config: Config = DEFAULT_CONFIG;
     try {
@@ -88,12 +95,12 @@ export default function deepCompact(pi: ExtensionAPI): void {
         earlier,
         sessionFile: ctx.sessionManager.getSessionFile() ?? "",
         stream: sender({
-          stream: (requested, context, options) => ctx.modelRegistry.streamSimple(requested, context, options),
+          stream: (requested, context, options) => registry.streamSimple(requested, context, options),
           next: followers(agentDir, ctx.modelRegistry.getAvailable()),
           stay,
         }),
         signal: event.signal,
-        onProgress: (done, count) => ctx.ui.setStatus(STATUS_KEY, `noted ${done} of ${count} stretches`),
+        onProgress: (done, count) => status(`noted ${done} of ${count} stretches`),
       });
       return { compaction };
     } catch (error) {
@@ -114,11 +121,7 @@ export default function deepCompact(pi: ExtensionAPI): void {
       if (event.signal.aborted) return { cancel: true };
       return failed(error instanceof Error ? error.message : String(error));
     } finally {
-      try {
-        ctx.ui.setStatus(STATUS_KEY, undefined);
-      } catch {
-        // A session that was reloaded meanwhile has no status line, and the result above still counts.
-      }
+      status(undefined);
     }
   };
   // A throw here would let pi write a summary of its own.
