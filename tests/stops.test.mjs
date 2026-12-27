@@ -201,6 +201,12 @@ test("stops stay by each directory of a session, by that of the process, and by 
     assert.equal(within(below, () => stopsStay(session(), () => agent)), true, `the process under ${line}`);
     assert.equal(stopsStay(session(plain, { header: null }), () => agent), false);
   }
+  // `..` behind a link leaves the directory that the link leads to, as in the file system.
+  const far = join(dir(), "far");
+  symlinkSync(below, far);
+  for (const line of [`${far}/..`, `${far}/../in`, `${far}/../in/`, `${far}/../in/.`]) assert.equal(stopsStay(session(below), () => listing(line)), true, line);
+  assert.equal(stopsStay(session(), () => listing(`${far}/../none`)), false);
+  assert.equal(stopsStay(session(), () => listing("/")), true);
   // A link below the listed directory leads out of it, and the way to it goes through a link to that directory.
   const out = join(work, "out"), alias = join(dir(), "alias");
   symlinkSync(plain, out);
@@ -238,7 +244,7 @@ test("a source that stands and does not read says that stops stay", () => {
   chmodSync(join(shut, LIST), 0);
   // Root reads every file.
   if (process.getuid() !== 0) assert.equal(stopsStay(session(), () => shut), true, "a list with no right to read it");
-  for (const line of ["work", "./work", "~other/work", dead, join(dead, "below")]) assert.equal(stopsStay(session(), () => listing(line)), true, `the line ${line}`);
+  for (const line of ["work", "./work", "~other/work", dead, `${dead}/`, join(dead, "below"), `${dead}/../work`]) assert.equal(stopsStay(session(), () => listing(line)), true, `the line ${line}`);
   assert.equal(stopsStay(session(), () => listed), false);
   rmSync(gone, { recursive: true });
   for (const at of [session(gone), session(plain, { header: gone }), session(plain, { manager: gone })]) assert.equal(stopsStay(at, () => listed), true, "a directory that is gone");

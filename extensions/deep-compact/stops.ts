@@ -4,7 +4,7 @@
  */
 import { appendFileSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { type AssistantMessage, isRetryableAssistantError, type Model } from "@earendil-works/pi-ai";
 import { type compact, getAgentDir } from "@earendil-works/pi-coding-agent";
@@ -113,11 +113,12 @@ const textAt = (file: string): string | undefined => {
 
 /** The paths of a line of the list: its own words and its real path. A line may name a directory that this host lacks, and the part of it that stands has to read. */
 const pathsOf = (line: string): string[] => {
-  const path = line.replace(/^~(?=\/|$)/, homedir());
+  const path = line.replace(/^~(?=\/|$)/, homedir()).replace(/(?<=.)\/+$/, "");
   if (!isAbsolute(path)) throw new Error("the line names no whole path");
-  let stands = resolve(path);
+  // The line is walked as it is written: `..` behind a link leaves the directory that the link leads to.
+  let stands = path;
   while (!lstatSync(stands, { throwIfNoEntry: false }) && dirname(stands) !== stands) stands = dirname(stands);
-  return [resolve(path), join(realpathSync(stands), relative(stands, resolve(path)))];
+  return [resolve(path), resolve(realpathSync(stands), `./${path.slice(stands.length)}`)];
 };
 
 /** A directory and each one above it, by its own words and by its real path. */
