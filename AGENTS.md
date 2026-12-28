@@ -34,7 +34,7 @@ Tests fail when one of these breaks.
 - The new notes and the newest parts stay byte for byte while the summary fits. The oldest parts are shortened first.
 - The whole ends inside `timeLimit`. Behind it the summary says which messages have no notes and which file holds them.
 - After one failure or an abort by the user no request starts, no partial answer is taken, and no progress is reported.
-- Only a stop by the content filter or the cyber policy alone may go out again, see `again.ts`. Every other one is sent once, under every setting. One that a model stopped at each of its sends is closed where no other model answered.
+- Only a stop by the content filter or the cyber policy alone may go out again, see `again.ts`. Every other one is sent once, under every setting. The AWS client below pi sends no request again by itself, so each send here is one request there. One that a model stopped at each of its sends is closed where no other model answered.
 - Where stops stay, a stopped request is sent once, and no later compaction of the session, its source or its forks sends one. Doubt counts as a stop.
 - One source that says that stops stay is enough: the setting, the session's directory, the process's directory. Each is asked at the moment of a send, and one that stands and does not read says so too.
 - This extension is the one writer. A failure ends the compaction as pi's own failure does and leaves one entry, `compaction-cap`. The next automatic try comes at a tenth more context.
