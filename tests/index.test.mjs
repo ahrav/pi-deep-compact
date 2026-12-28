@@ -306,15 +306,18 @@ test("behind a stopped turn no summary goes out, under each reason of a compacti
   // With no host file, with one whose test reads every error as a stop, and with one that does not load.
   for (const host of [undefined, "export const stopped = (end) => end.stopReason === 'error' || Boolean(end.stopReasons?.length);", "throw new Error('made');"]) {
     if (host) {
-      mkdirSync(join(agentDir, "extensions"), { recursive: true });
-      writeFileSync(join(agentDir, "extensions/model-fallback.ts"), host);
+      // Node loads one path once in a process, so each file gets a directory of its own.
+      process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), "deep-compact-"));
+      mkdirSync(join(process.env.PI_CODING_AGENT_DIR, "extensions"));
+      writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "extensions/model-fallback.ts"), `globalThis.loadedHost = ${JSON.stringify(host)};\n${host}`);
     }
     for (const overflow of overflows) {
       assert.equal(await run([answer, overflow], "overflow"), SUMMARY);
       assert.equal(await run([refusal, overflow], "overflow"), "none");
     }
-    if (host) rmSync(join(agentDir, "extensions/model-fallback.ts"));
+    assert.equal(globalThis.loadedHost, host);
   }
+  process.env.PI_CODING_AGENT_DIR = agentDir;
   process.env.PI_STOPS_STAY = "1";
   assert.equal(await run([filtered]), "none");
   assert.equal(await run([turn({ content: [{ type: "text", text: "done" }] })]), SUMMARY);
