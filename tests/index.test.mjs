@@ -272,6 +272,32 @@ test("a stop by the content filter at each send closes the summaries of the sess
   assert.equal(s.requests.length, 4);
 });
 
+const turn = (message) => ({ type: "message", message: { role: "assistant", content: [], stopReason: "stop", ...message } });
+
+test("behind a stopped turn no summary goes out, under each reason of a compaction", async () => {
+  const refusal = turn({ stopReason: "error", errorMessage: "Provider stopped with: refusal", rawStopReason: "refusal" });
+  const filtered = turn({ ...stopped });
+  const run = async (branchEntries, reason = "threshold") => {
+    const s = setup([SUMMARY]);
+    const { compaction } = await s.run({ ...at(1_000), branchEntries, reason });
+    if (s.requests.length > 0) return compaction.summary;
+    assert.match(fails({ compaction }), /stopped the newest turn/);
+    assert.deepEqual(s.entries, []);
+    return "none";
+  };
+  for (const reason of ["threshold", "manual", "overflow"]) assert.equal(await run([refusal], reason), "none");
+  assert.equal(await run([turn({}), refusal, turn({ stopReason: "aborted" })]), "none");
+  assert.equal(await run([turn({ rawStopReason: "refusal" })]), "none");
+  assert.equal(await run([refusal, turn({ content: [{ type: "text", text: "done" }] })]), SUMMARY);
+  assert.equal(await run([turn({ content: [{ type: "text", text: "done" }] })]), SUMMARY);
+  assert.equal(await run([turn({ stopReason: "error", errorMessage: "prompt is too long: 210000 tokens > 200000 maximum" })], "overflow"), SUMMARY);
+  assert.equal(await run([filtered]), SUMMARY);
+  process.env.PI_STOPS_STAY = "1";
+  assert.equal(await run([filtered]), "none");
+  assert.equal(await run([turn({ content: [{ type: "text", text: "done" }] })]), SUMMARY);
+  assert.equal(await run([turn({ stopReason: "error", errorMessage: "429 rate limit" })]), SUMMARY);
+});
+
 test("a stop for another reason closes the summaries of the session, its source and its forks, with no setting", async () => {
   const branch = [{ type: "model_change", id: "first", parentId: null }];
   const s = setup([refused, SUMMARY]);

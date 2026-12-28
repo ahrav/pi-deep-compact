@@ -126,6 +126,19 @@ function stopOf(answer: AssistantMessage, text: string, reads: Reads, refused: b
   return answer.stopReason === "stop" && text.length > 0 && text.length < 1_000 && !/^#/m.test(text) ? "doubt" : undefined;
 }
 
+/**
+ * Whether the newest turn of a branch ended on a stop that keeps its text from being sent again. A summary would carry that text.
+ * A stop that may go out again, and one in doubt, count where stops stay. A run that ended on an abort says nothing, so the turn before it counts.
+ */
+export async function turnStopped(entries: readonly { type: string; message?: unknown }[], stays: () => boolean): Promise<boolean> {
+  const turns = entries.flatMap(({ type, message }) => (type === "message" && (message as AssistantMessage).role === "assistant" ? [message as AssistantMessage] : []));
+  const last = turns.findLast(({ stopReason }) => stopReason !== "aborted");
+  if (!last) return false;
+  // A short answer is in doubt as a summary alone, so an empty text stands in for it.
+  const kind = stopOf(last, "", await wider(getAgentDir(), stays), false);
+  return kind === "closed" || (kind !== undefined && stays());
+}
+
 const says = (value: string | undefined) => !["", "0"].includes(value ?? "");
 /** The setting when this file loaded. */
 const saidAtLoad = says(process.env.PI_STOPS_STAY);

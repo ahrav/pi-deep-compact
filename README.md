@@ -170,6 +170,8 @@ passed on to every request.
   the two, a refusal that the provider's stream alone names, or a reason that does not read.
 - **What may be a stop** is sent once too: a short answer with no heading, or words of a stop in which the test of
   `model-fallback.ts` reads none. The same conversation is not sent again, and a later one that has grown is.
+- **Behind a stopped turn of the session itself** no summary starts until another turn has an answer: a summary would send the
+  turn's text again. A stop that may go out again counts here only where stops have to stay.
 - **Behind a stop that closes or has to stay,** no later compaction of the session, its source or its forks sends a request. Go
   on in a new session. `~/.pi/agent/deep-compact-stops.txt` lists these sessions by the id of their first entry.
 - **Where stops have to stay:** one of these is enough, and each is asked again at every send.

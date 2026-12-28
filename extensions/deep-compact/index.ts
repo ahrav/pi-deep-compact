@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { type CompactionEntry, type ExtensionAPI, type ExtensionContext, getAgentDir, type SessionBeforeCompactEvent, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { type Config, DEFAULT_CONFIG, readConfig } from "./config.ts";
 import { type Compaction, type Details, foldCompaction, joinParts, type Preparation, splitFileLists } from "./fold.ts";
-import { Barred, followers, isListed, type Kind, list, Stopped, sender, stopsStay } from "./stops.ts";
+import { Barred, followers, isListed, type Kind, list, Stopped, sender, stopsStay, turnStopped } from "./stops.ts";
 
 const STATUS_KEY = "deep-compact";
 /** The entry that a failure leaves in the session. An older bounded writer of summaries left the same one. */
@@ -70,6 +70,7 @@ export default function deepCompact(pi: ExtensionAPI): void {
     };
     const BARRED = "the provider stopped a summary of this session, and it is not sent again. Go on in a new session.";
     if (barred()) return failed(BARRED);
+    if (await turnStopped(branchEntries, stays)) return failed("the provider stopped the newest turn, and a summary would send its text again. Send another message first, or go on in a new session.");
     const since = branchEntries.slice(branchEntries.findLastIndex((entry) => entry.type === "compaction") + 1);
     const last = marks(since).at(-1);
     // A move in the tree leads back to the same conversation past the mark, and its size tells it there.
