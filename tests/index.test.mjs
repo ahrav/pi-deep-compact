@@ -283,6 +283,7 @@ test("behind a stopped turn no summary goes out, under each reason of a compacti
     if (s.requests.length > 0) return compaction.summary;
     assert.match(fails({ compaction }), /stopped a turn that no answer follows/);
     assert.deepEqual(s.entries, []);
+    assert.deepEqual(s.status, []);
     return "none";
   };
   for (const reason of ["threshold", "manual", "overflow"]) assert.equal(await run([refusal], reason), "none");
@@ -297,6 +298,9 @@ test("behind a stopped turn no summary goes out, under each reason of a compacti
   assert.equal(await run([refusal, filtered]), "none");
   assert.equal(await run([turn({ stopReason: "aborted", rawStopReason: "refusal" })]), "none");
   assert.equal(await run([answer, fault]), SUMMARY);
+  assert.equal(await run([refusal, turn({ stopReason: "length" })]), "none");
+  assert.equal(await run([answer, turn({ stopReason: "length" })]), SUMMARY);
+  assert.equal(await run([refusal, turn({ stopReason: "length", content: [{ type: "text", text: "cut" }] })]), SUMMARY);
   assert.equal(await run([refusal, answer, fault]), SUMMARY);
   assert.equal(await run([filtered]), SUMMARY);
   // With no host file, with one whose test reads every error as a stop, and with one that does not load.
@@ -315,6 +319,13 @@ test("behind a stopped turn no summary goes out, under each reason of a compacti
   assert.equal(await run([filtered]), "none");
   assert.equal(await run([turn({ content: [{ type: "text", text: "done" }] })]), SUMMARY);
   assert.equal(await run([turn({ stopReason: "error", errorMessage: "429 rate limit" })]), SUMMARY);
+});
+
+test("behind a stopped turn the word that stops stay ends the sends of a summary at work", async () => {
+  const s = setup(() => { process.env.PI_STOPS_STAY = "1"; return { stopReason: "error", errorMessage: "terminated" }; });
+  assert.match(fails(await s.run({ ...at(1_000), branchEntries: [turn({ ...stopped })] })), /stopped a turn that no answer follows/);
+  assert.equal(s.requests.length, 1);
+  assert.deepEqual(s.entries, []);
 });
 
 test("a stop for another reason closes the summaries of the session, its source and its forks, with no setting", async () => {

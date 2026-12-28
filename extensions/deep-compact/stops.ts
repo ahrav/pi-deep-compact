@@ -127,21 +127,25 @@ function stopOf(answer: AssistantMessage, text: string, reads: Reads, refused: b
 }
 
 /**
- * Whether a provider stopped a turn of the branch that no answer follows. A summary would carry that turn's text.
+ * The kind of the stop of a turn that no answer follows, `closed` ahead of the others. A summary would carry that turn's text.
  * A fault, an abort or a full context behind the stop is no answer, so the turns before it are read too.
- * A stop that may go out again counts where stops stay. So does a doubt, unless the host's own test reads it as a stop.
+ * A doubt that the host's own test reads as a stop is `closed`, and counts under every setting.
  */
-export async function turnStopped(entries: readonly { type: string; message?: unknown }[], stays: () => boolean): Promise<boolean> {
+export async function turnStopped(entries: readonly { type: string; message?: unknown }[], stays: () => boolean): Promise<Kind | undefined> {
   const turns = entries.flatMap(({ type, message }) => (type === "message" && (message as AssistantMessage).role === "assistant" ? [message as AssistantMessage] : []));
   const reads = await wider(getAgentDir(), stays);
+  let found: Kind | undefined;
   for (const turn of turns.reverse()) {
     if (turn.stopReason === "error" && isContextOverflow(turn)) continue;
     // A short answer is in doubt as a summary alone, so an empty text stands in for it.
     const kind = stopOf(turn, "", reads, false);
-    if (kind === "closed" || (kind !== undefined && stays())) return true;
-    if (turn.stopReason !== "error" && turn.stopReason !== "aborted") return false;
+    if (kind === "closed") return kind;
+    found ??= kind;
+    // An empty answer that ends on its length is a full context too.
+    const none = turn.stopReason === "error" || turn.stopReason === "aborted" || (turn.stopReason === "length" && turn.content.length === 0);
+    if (!none) break;
   }
-  return false;
+  return found;
 }
 
 const says = (value: string | undefined) => !["", "0"].includes(value ?? "");
