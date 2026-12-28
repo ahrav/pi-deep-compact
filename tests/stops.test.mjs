@@ -325,6 +325,12 @@ test("a stop at each send of a model closes the request, whatever the models beh
   for (const ends of [[limit, limit, limit, filtered], [filtered, limit, filtered, filtered], [filtered, cut]]) assert.equal((await run(ends, { next: [] })).error.kind ?? "fault", ends.at(-1) === cut ? "fault" : "again");
 });
 
+test("a list with no right to read it says that stops stay", { skip: process.getuid() === 0 && "root reads every file" }, () => {
+  const shut = listing("/none");
+  chmodSync(join(shut, LIST), 0);
+  assert.equal(stopsStay(session(), () => shut), true);
+});
+
 test("a source that stands and does not read says that stops stay", () => {
   const dead = join(dir(), "dead"), agent = dir(), gone = dir(), listed = listing("~/none");
   symlinkSync("/none/at/all", dead);
@@ -336,10 +342,6 @@ test("a source that stands and does not read says that stops stay", () => {
   rmSync(join(agent, LIST), { recursive: true });
   execFileSync("mkfifo", [join(agent, LIST)]);
   assert.equal(stopsStay(session(), () => agent), true, "a list that is a pipe");
-  const shut = listing("/none");
-  chmodSync(join(shut, LIST), 0);
-  // Root reads every file.
-  if (process.getuid() !== 0) assert.equal(stopsStay(session(), () => shut), true, "a list with no right to read it");
   for (const line of ["work", "./work", "~other/work", dead, `${dead}/`, join(dead, "below"), `${dead}/../work`, `${plain}/../work`, "/.."]) assert.equal(stopsStay(session(), () => listing(line)), true, `the line ${line}`);
   assert.equal(stopsStay(session(), () => listed), false);
   rmSync(gone, { recursive: true });
