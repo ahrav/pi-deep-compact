@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { type CompactionEntry, type ExtensionAPI, type ExtensionContext, getAgentDir, type SessionBeforeCompactEvent, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { type Config, DEFAULT_CONFIG, readConfig } from "./config.ts";
 import { type Compaction, type Details, foldCompaction, joinParts, type Preparation, splitFileLists } from "./fold.ts";
-import { Barred, followers, isListed, type Kind, list, Stopped, sender, stopsStay } from "./stops.ts";
+import { Barred, followers, isListed, type Kind, list, Stopped, sender, stopsStay, turnStopped } from "./stops.ts";
 
 const STATUS_KEY = "deep-compact";
 /** The entry that a failure leaves in the session. An older bounded writer of summaries left the same one. */
@@ -70,6 +70,10 @@ export default function deepCompact(pi: ExtensionAPI): void {
     };
     const BARRED = "the provider stopped a summary of this session, and it is not sent again. Go on in a new session.";
     if (barred()) return failed(BARRED);
+    const turn = await turnStopped(branchEntries, stays);
+    const turnBars = () => turn === "closed" || (turn !== undefined && stays());
+    const TURN = "the provider stopped a turn that no answer follows, and a summary would send its text again. Go back to before that turn with /tree and take no summary there, or go on in a new session.";
+    if (turnBars()) return failed(TURN);
     const since = branchEntries.slice(branchEntries.findLastIndex((entry) => entry.type === "compaction") + 1);
     const last = marks(since).at(-1);
     // A move in the tree leads back to the same conversation past the mark, and its size tells it there.
@@ -116,6 +120,7 @@ export default function deepCompact(pi: ExtensionAPI): void {
           // The word, or the mark of a fork, can come during this compaction.
           bar: () => {
             if (barred()) throw new Barred(BARRED);
+            if (turnBars()) throw new Barred(TURN);
           },
         }),
         signal: event.signal,

@@ -272,6 +272,62 @@ test("a stop by the content filter at each send closes the summaries of the sess
   assert.equal(s.requests.length, 4);
 });
 
+const turn = (message) => ({ type: "message", message: { role: "assistant", content: [], stopReason: "stop", ...message } });
+
+test("behind a stopped turn no summary goes out, under each reason of a compaction", async () => {
+  const refusal = turn({ stopReason: "error", errorMessage: "Provider stopped with: refusal", rawStopReason: "refusal" });
+  const filtered = turn({ ...stopped });
+  const run = async (branchEntries, reason = "threshold") => {
+    const s = setup([SUMMARY]);
+    const { compaction } = await s.run({ ...at(1_000), branchEntries, reason });
+    if (s.requests.length > 0) return compaction.summary;
+    assert.match(fails({ compaction }), /stopped a turn that no answer follows/);
+    assert.deepEqual(s.entries, []);
+    assert.deepEqual(s.status, []);
+    return "none";
+  };
+  for (const reason of ["threshold", "manual", "overflow"]) assert.equal(await run([refusal], reason), "none");
+  assert.equal(await run([turn({}), refusal, turn({ stopReason: "aborted" })]), "none");
+  assert.equal(await run([turn({ rawStopReason: "refusal" })]), "none");
+  assert.equal(await run([refusal, turn({ content: [{ type: "text", text: "done" }] })]), SUMMARY);
+  assert.equal(await run([turn({ content: [{ type: "text", text: "done" }] })]), SUMMARY);
+  const answer = turn({ content: [{ type: "text", text: "done" }] });
+  const fault = turn({ stopReason: "error", errorMessage: "503 Service Unavailable" });
+  const overflows = ["prompt is too long: 210000 tokens > 200000 maximum", "Provider finish_reason: model_context_window_exceeded"].map((errorMessage) => turn({ stopReason: "error", errorMessage }));
+  assert.equal(await run([refusal, fault, fault]), "none");
+  assert.equal(await run([refusal, filtered]), "none");
+  assert.equal(await run([turn({ stopReason: "aborted", rawStopReason: "refusal" })]), "none");
+  assert.equal(await run([answer, fault]), SUMMARY);
+  assert.equal(await run([refusal, turn({ stopReason: "length" })]), "none");
+  assert.equal(await run([answer, turn({ stopReason: "length" })]), SUMMARY);
+  assert.equal(await run([refusal, turn({ stopReason: "length", content: [{ type: "text", text: "cut" }] })]), SUMMARY);
+  assert.equal(await run([refusal, answer, fault]), SUMMARY);
+  assert.equal(await run([filtered]), SUMMARY);
+  // With no host file, with one whose test reads every error as a stop, and with one that does not load.
+  for (const host of [undefined, "export const stopped = (end) => end.stopReason === 'error' || Boolean(end.stopReasons?.length);", "throw new Error('made');"]) {
+    if (host) {
+      mkdirSync(join(agentDir, "extensions"), { recursive: true });
+      writeFileSync(join(agentDir, "extensions/model-fallback.ts"), host);
+    }
+    for (const overflow of overflows) {
+      assert.equal(await run([answer, overflow], "overflow"), SUMMARY);
+      assert.equal(await run([refusal, overflow], "overflow"), "none");
+    }
+    if (host) rmSync(join(agentDir, "extensions/model-fallback.ts"));
+  }
+  process.env.PI_STOPS_STAY = "1";
+  assert.equal(await run([filtered]), "none");
+  assert.equal(await run([turn({ content: [{ type: "text", text: "done" }] })]), SUMMARY);
+  assert.equal(await run([turn({ stopReason: "error", errorMessage: "429 rate limit" })]), SUMMARY);
+});
+
+test("behind a stopped turn the word that stops stay ends the sends of a summary at work", async () => {
+  const s = setup(() => { process.env.PI_STOPS_STAY = "1"; return { stopReason: "error", errorMessage: "terminated" }; });
+  assert.match(fails(await s.run({ ...at(1_000), branchEntries: [turn({ ...stopped })] })), /stopped a turn that no answer follows/);
+  assert.equal(s.requests.length, 1);
+  assert.deepEqual(s.entries, []);
+});
+
 test("a stop for another reason closes the summaries of the session, its source and its forks, with no setting", async () => {
   const branch = [{ type: "model_change", id: "first", parentId: null }];
   const s = setup([refused, SUMMARY]);
