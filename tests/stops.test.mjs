@@ -482,7 +482,7 @@ async function endpoint(status, text) {
 
 test("a stop with a status that the AWS client repeats is one request, where stops stay", async () => {
   const { streamSimple } = await import("@earendil-works/pi-ai/api/bedrock-converse-stream");
-  const keys = { AWS_ACCESS_KEY_ID: "made", AWS_SECRET_ACCESS_KEY: "made", AWS_REGION: "us-east-1", AWS_BEDROCK_FORCE_HTTP1: "1", AWS_EC2_METADATA_DISABLED: "true", AWS_CONFIG_FILE: "/dev/null", AWS_SHARED_CREDENTIALS_FILE: "/dev/null" };
+  const keys = { AWS_ACCESS_KEY_ID: "made", AWS_SECRET_ACCESS_KEY: "made", AWS_REGION: "us-east-1", AWS_BEDROCK_FORCE_HTTP1: "1", NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1", AWS_EC2_METADATA_DISABLED: "true", AWS_CONFIG_FILE: "/dev/null", AWS_SHARED_CREDENTIALS_FILE: "/dev/null" };
   const before = Object.fromEntries([...Object.keys(keys), "AWS_PROFILE", "AWS_MAX_ATTEMPTS", "AWS_BEARER_TOKEN_BEDROCK"].map((name) => [name, process.env[name]]));
   for (const name of Object.keys(before)) delete process.env[name];
   Object.assign(process.env, keys);
@@ -490,13 +490,16 @@ test("a stop with a status that the AWS client repeats is one request, where sto
     for (const [status, text] of [[429, "content_filtered: too many requests"], [500, "Output blocked by content filtering policy"], [503, "cyber_policy: This request has been flagged"], [503, "guardrail_intervened"], [429, "Provider stopped with: refusal"]]) {
       const { seen, url, close } = await endpoint(status, text);
       const model = named("anthropic.made-v1:0", { api: "bedrock-converse-stream", provider: "amazon-bedrock", baseUrl: url, reasoning: false });
-      const direct = await streamSimple(model, context, {}).result();
-      assert.equal(direct.stopReason, "error");
-      const alone = seen.count;
-      const send = sender({ stream: (requested, words, options) => streamSimple(requested, words, options), stay: true, baseDelayMs: 1 });
-      await assert.rejects(send(model, context, {}), Stopped, `${status} ${text}`);
-      assert.deepEqual([alone, seen.count - alone], [3, 1], `${status} ${text}`);
-      await close();
+      try {
+        const direct = await streamSimple(model, context, {}).result();
+        assert.equal(direct.stopReason, "error");
+        const alone = seen.count;
+        const send = sender({ stream: (requested, words, options) => streamSimple(requested, words, options), stay: true, baseDelayMs: 1 });
+        await assert.rejects(send(model, context, {}), Stopped, `${status} ${text}`);
+        assert.deepEqual([alone, seen.count - alone], [3, 1], `${status} ${text}`);
+      } finally {
+        await close();
+      }
     }
   } finally {
     for (const [name, value] of Object.entries(before)) value === undefined ? delete process.env[name] : (process.env[name] = value);
@@ -533,5 +536,35 @@ test("the AWS client's own tries are off while a request is open, and the former
     assert.deepEqual(seen, ["1", "1", "1", "1"]);
   } finally {
     before === undefined ? delete process.env.AWS_MAX_ATTEMPTS : (process.env.AWS_MAX_ATTEMPTS = before);
+  }
+});
+
+test("the count of open requests is the one that model-fallback.ts keeps", async () => {
+  const shared = globalThis[Symbol.for("model-fallback.attempts")];
+  const before = process.env.AWS_MAX_ATTEMPTS, was = { ...shared };
+  try {
+    Object.assign(shared, { open: 1, former: "5" });
+    process.env.AWS_MAX_ATTEMPTS = "1";
+    assert.equal((await run([GOOD])).text, GOOD);
+    assert.deepEqual([shared.open, shared.former, process.env.AWS_MAX_ATTEMPTS], [1, "5", "1"]);
+  } finally {
+    Object.assign(shared, { former: undefined }, was);
+    before === undefined ? delete process.env.AWS_MAX_ATTEMPTS : (process.env.AWS_MAX_ATTEMPTS = before);
+  }
+});
+
+test("a stream function that throws at once ends the request alone, also where an abort follows", async () => {
+  const loose = [];
+  const note = (error) => loose.push(error);
+  process.on("unhandledRejection", note);
+  try {
+    const user = new AbortController();
+    const send = sender({ stream: () => { throw new Error("made"); }, baseDelayMs: 1 });
+    await assert.rejects(send(MODEL, context, { signal: user.signal }), /made/);
+    user.abort();
+    await new Promise((done) => setTimeout(done, 1_300));
+    assert.deepEqual(loose, []);
+  } finally {
+    process.off("unhandledRejection", note);
   }
 });

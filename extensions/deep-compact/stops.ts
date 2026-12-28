@@ -249,6 +249,7 @@ const attempts = ((globalThis as Record<symbol, unknown>)[Symbol.for("model-fall
 /**
  * Runs one request with AWS_MAX_ATTEMPTS at 1. The AWS client sends a call that ends in a 429 or a 5xx up to three times by itself, a
  * provider's stop in such words too, and it reads this variable as it sends. The last open request puts the former value back.
+ * Until then a program that another session of this process starts gets the 1 as well.
  */
 async function oneTry<T>(request: () => Promise<T>): Promise<T> {
   if (attempts.open++ === 0) attempts.former = process.env.AWS_MAX_ATTEMPTS;
@@ -337,6 +338,8 @@ export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_0
         refused = false;
         let running!: ReturnType<Stream>;
         const late = new Promise<never>((_, reject) => signal.addEventListener("abort", () => setTimeout(() => reject(new Error("the request did not end")), GRACE_MS).unref(), { once: true }));
+        // A stream function that throws at once leaves nobody who waits for this one.
+        late.catch(() => {});
         const answer = await oneTry(() => {
           running = stream(model, context, guarded);
           return Promise.race([Promise.resolve(running).then((stream) => stream.result()), late]);
