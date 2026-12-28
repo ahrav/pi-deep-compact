@@ -70,8 +70,12 @@ test("a stop test that does not load or throws leaves each error in doubt, and h
       assert.equal(models, "m");
       assert.equal((await run(() => bad)).models, "mbc", source);
     }
-    writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "extensions/model-fallback.ts"), "export const other = 1;");
+    // Node loads one path once in a process, so this file gets a directory of its own.
+    const without = (process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), "deep-compact-")));
+    mkdirSync(join(without, "extensions"));
+    writeFileSync(join(without, "extensions/model-fallback.ts"), "globalThis.loadedWithout = true; export const other = 1;");
     assert.ok(!((await run(() => bad, { stay: true })).error instanceof Stopped));
+    assert.equal(globalThis.loadedWithout, true);
     const dir = (process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), "deep-compact-")));
     mkdirSync(join(dir, "extensions"));
     writeFileSync(join(dir, "extensions/model-fallback.ts"), "await new Promise((done) => setTimeout(done, 3_000)); export const stopped = (): boolean => false;");
