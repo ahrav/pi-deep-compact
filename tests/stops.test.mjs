@@ -303,7 +303,11 @@ test("a refusal that the events of the stream alone name is sent once", async ()
     assert.equal(requests.length, 1);
     assert.deepEqual(seen, [event]);
   }
-  // An event with no refusal, and the events of the try before, count for nothing.
+  // A refusal whose request does not end within a second of its abort counts too.
+  const abort = new AbortController();
+  const slow = sender({ stream: async (model, _, options) => { options.onProviderStreamEvent(events[0], model); setTimeout(() => abort.abort(), 5); return { result: () => new Promise(() => {}) }; }, baseDelayMs: 1 });
+  await assert.rejects(slow(MODEL, context, { signal: abort.signal }), (error) => error instanceof Stopped && error.kind === "closed");
+  // An event with no refusal counts for nothing.
   const { stream, requests } = scriptedStream([{ stopReason: "error", errorMessage: "terminated" }, GOOD]);
   const send = sender({ stream: (model, context, options) => { options.onProviderStreamEvent({ type: "response.output_text.delta", choices: [{ delta: { refusal: null } }], item: { content: [{ type: "output_text" }] } }, model); return stream(model, context, options); }, baseDelayMs: 1 });
   assert.equal((await (await send(MODEL, context, {})).result()).stopReason, "stop");
@@ -316,6 +320,9 @@ test("a stop at each send of a model closes the request, whatever the models beh
   assert.equal((await run((n) => (n < 4 ? filtered : cut), more)).error.kind, "closed");
   assert.equal((await run((n) => (n === 0 ? cut : filtered), more)).error.kind, "closed");
   assert.equal((await run((n) => (n < 4 ? filtered : GOOD), more)).error, undefined);
+  // Faults among the sends leave the request open, since the model stopped it fewer times.
+  const limit = { stopReason: "error", errorMessage: "Throttling error: Too many requests" };
+  for (const ends of [[limit, limit, limit, filtered], [filtered, limit, filtered, filtered], [filtered, cut]]) assert.equal((await run(ends, { next: [] })).error.kind ?? "fault", ends.at(-1) === cut ? "fault" : "again");
 });
 
 test("a source that stands and does not read says that stops stay", () => {

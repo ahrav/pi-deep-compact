@@ -15,7 +15,7 @@ type AnyModel = Model<any>;
 
 /**
  * What a stop does where stops do not have to stay. `again`: the request may go out again. `closed`: a provider stopped it for
- * another reason, and the session sends no summary any more. `doubt`: it may be a stop, so this conversation is not sent again.
+ * another reason, or a model stopped it at each of its sends, and the session sends no summary any more. `doubt`: it may be a stop, so this conversation is not sent again.
  */
 export type Kind = "again" | "closed" | "doubt";
 
@@ -259,6 +259,7 @@ export interface SenderOptions {
  *
  * - A stop: with `stay` it ends all sending, and so does each stop of another kind than `again`. Else the request goes out
  *   up to three more times on the same model, then to the next model that has room for it.
+ *   Where a model stopped it at each send and no other model answered, it is closed.
  * - An ordinary fault, such as a limit or a cut connection: up to three more times with a growing wait, then the next model.
  * - An answer that ends on its length: `TooLong`, so that the caller asks for less.
  * - Any other failure: the next model.
@@ -307,6 +308,7 @@ export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_0
       return rest;
     } };
     for (const place of [first, ...roomy]) {
+      let stops = 0;
       for (let sent = 1; sent <= SENDS; sent++) {
         hold(reads);
         signal.throwIfAborted();
@@ -317,6 +319,7 @@ export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_0
         const late = new Promise<never>((_, reject) => signal.addEventListener("abort", () => setTimeout(() => reject(new Error("the request did not end")), GRACE_MS).unref(), { once: true }));
         const answer = await Promise.race([ended, late]).catch((error) => {
           if (denied) throw denied;
+          if (refused) throw new Stopped("the provider stopped the summary (a refusal in its stream)", "closed");
           hold(reads);
           throw error;
         });
@@ -330,7 +333,7 @@ export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_0
         if (signal.aborted) return running;
         if (stop) {
           failure = stoppedBy(answer, stop);
-          if (sent === SENDS) spent = answer;
+          if (++stops === SENDS) spent = answer;
           continue;
         }
         if (answer.stopReason === "length") throw new TooLong("the answer ended on length");
