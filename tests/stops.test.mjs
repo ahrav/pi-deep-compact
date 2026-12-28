@@ -462,3 +462,76 @@ test("the models that follow come from the variable, else from the file, else th
   assert.deepEqual(ids({ FILTER_RECOVERY_ORDER: "" }), []);
   for (const broken of ["{", '{"a":1}', "5"]) { writeFileSync(join(agent, "extensions/model-ladder.json"), broken); assert.deepEqual(ids(), []); }
 });
+
+/** A made endpoint in the form of Bedrock's stream call. It ends each request with STATUS and TEXT and counts it. */
+async function endpoint(status, text) {
+  const { createServer } = await import("node:http");
+  const seen = { count: 0 };
+  const kind = { 429: "ThrottlingException", 500: "InternalServerException", 503: "ServiceUnavailableException" }[status];
+  const server = createServer((request, response) => {
+    request.resume();
+    request.on("end", () => {
+      seen.count++;
+      response.writeHead(status, { "content-type": "application/json", "x-amzn-errortype": kind });
+      response.end(JSON.stringify({ message: text }));
+    });
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  return { seen, url: `http://127.0.0.1:${server.address().port}`, close: () => new Promise((done) => server.close(done)) };
+}
+
+test("a stop with a status that the AWS client repeats is one request, where stops stay", async () => {
+  const { streamSimple } = await import("@earendil-works/pi-ai/api/bedrock-converse-stream");
+  const keys = { AWS_ACCESS_KEY_ID: "made", AWS_SECRET_ACCESS_KEY: "made", AWS_REGION: "us-east-1", AWS_BEDROCK_FORCE_HTTP1: "1", AWS_EC2_METADATA_DISABLED: "true", AWS_CONFIG_FILE: "/dev/null", AWS_SHARED_CREDENTIALS_FILE: "/dev/null" };
+  const before = Object.fromEntries([...Object.keys(keys), "AWS_PROFILE", "AWS_MAX_ATTEMPTS", "AWS_BEARER_TOKEN_BEDROCK"].map((name) => [name, process.env[name]]));
+  for (const name of Object.keys(before)) delete process.env[name];
+  Object.assign(process.env, keys);
+  try {
+    for (const [status, text] of [[429, "content_filtered: too many requests"], [500, "Output blocked by content filtering policy"], [503, "cyber_policy: This request has been flagged"], [503, "guardrail_intervened"], [429, "Provider stopped with: refusal"]]) {
+      const { seen, url, close } = await endpoint(status, text);
+      const model = named("anthropic.made-v1:0", { api: "bedrock-converse-stream", provider: "amazon-bedrock", baseUrl: url, reasoning: false });
+      const direct = await streamSimple(model, context, {}).result();
+      assert.equal(direct.stopReason, "error");
+      const alone = seen.count;
+      const send = sender({ stream: (requested, words, options) => streamSimple(requested, words, options), stay: true, baseDelayMs: 1 });
+      await assert.rejects(send(model, context, {}), Stopped, `${status} ${text}`);
+      assert.deepEqual([alone, seen.count - alone], [3, 1], `${status} ${text}`);
+      await close();
+    }
+  } finally {
+    for (const [name, value] of Object.entries(before)) value === undefined ? delete process.env[name] : (process.env[name] = value);
+  }
+});
+
+test("the AWS client's own tries are off while a request is open, and the former value comes back behind the last one", async () => {
+  const before = process.env.AWS_MAX_ATTEMPTS;
+  const seen = [];
+  const gates = [];
+  const held = async () => { seen.push(process.env.AWS_MAX_ATTEMPTS); await new Promise((open) => gates.push(open)); return GOOD; };
+  try {
+    for (const former of [undefined, "5"]) {
+      former === undefined ? delete process.env.AWS_MAX_ATTEMPTS : (process.env.AWS_MAX_ATTEMPTS = former);
+      const first = run(held), second = run(held);
+      while (gates.length < 2) await new Promise((next) => setImmediate(next));
+      gates.shift()();
+      await first;
+      assert.equal(process.env.AWS_MAX_ATTEMPTS, "1", "a second request is still open");
+      gates.shift()();
+      await second;
+      assert.equal(process.env.AWS_MAX_ATTEMPTS, former);
+      await run([fault, stop, GOOD]);
+      assert.equal(process.env.AWS_MAX_ATTEMPTS, former, "behind a fault and a stop");
+      const thrown = await run(() => { throw new Error("made"); });
+      assert.match(thrown.error.message, /made/);
+      assert.equal(process.env.AWS_MAX_ATTEMPTS, former, "behind a throw");
+      const user = new AbortController();
+      const awake = setInterval(() => {}, 1_000);
+      await run(() => { user.abort(); return new Promise(() => {}); }, {}, user.signal);
+      clearInterval(awake);
+      assert.equal(process.env.AWS_MAX_ATTEMPTS, former, "behind an abort of a request that never ends");
+    }
+    assert.deepEqual(seen, ["1", "1", "1", "1"]);
+  } finally {
+    before === undefined ? delete process.env.AWS_MAX_ATTEMPTS : (process.env.AWS_MAX_ATTEMPTS = before);
+  }
+});

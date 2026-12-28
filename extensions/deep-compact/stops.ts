@@ -243,6 +243,27 @@ const pause = (ms: number, signal: AbortSignal) =>
     if (signal.aborted) end();
   });
 
+/** The open requests of this process and the variable's value from before the first. model-fallback.ts keeps the same count under this name. */
+const attempts = ((globalThis as Record<symbol, unknown>)[Symbol.for("model-fallback.attempts")] ??= { open: 0 }) as { open: number; former?: string | undefined };
+
+/**
+ * Runs one request with AWS_MAX_ATTEMPTS at 1. The AWS client sends a call that ends in a 429 or a 5xx up to three times by itself, a
+ * provider's stop in such words too, and it reads this variable as it sends. The last open request puts the former value back.
+ */
+async function oneTry<T>(request: () => Promise<T>): Promise<T> {
+  if (attempts.open++ === 0) attempts.former = process.env.AWS_MAX_ATTEMPTS;
+  process.env.AWS_MAX_ATTEMPTS = "1";
+  try {
+    return await request();
+  } finally {
+    attempts.open -= 1;
+    if (attempts.open === 0) {
+      if (attempts.former === undefined) delete process.env.AWS_MAX_ATTEMPTS;
+      else process.env.AWS_MAX_ATTEMPTS = attempts.former;
+    }
+  }
+}
+
 export interface SenderOptions {
   stream: Stream;
   /** Models behind the one that a request names. */
@@ -314,10 +335,12 @@ export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_0
         signal.throwIfAborted();
         const model = stays() && place.compat ? { ...place, compat: { ...place.compat, allowedFallbackModels: [] } } : place;
         refused = false;
-        const running = stream(model, context, guarded);
-        const ended = Promise.resolve(running).then((answer) => answer.result());
+        let running!: ReturnType<Stream>;
         const late = new Promise<never>((_, reject) => signal.addEventListener("abort", () => setTimeout(() => reject(new Error("the request did not end")), GRACE_MS).unref(), { once: true }));
-        const answer = await Promise.race([ended, late]).catch((error) => {
+        const answer = await oneTry(() => {
+          running = stream(model, context, guarded);
+          return Promise.race([Promise.resolve(running).then((stream) => stream.result()), late]);
+        }).catch((error) => {
           if (denied) throw denied;
           if (refused) throw new Stopped("the provider stopped the summary (a refusal in its stream)", "closed");
           hold(reads);
