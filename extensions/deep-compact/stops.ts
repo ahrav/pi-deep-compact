@@ -6,7 +6,7 @@ import { appendFileSync, closeSync, constants, existsSync, fstatSync, lstatSync,
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { type AssistantMessage, isRetryableAssistantError, type Model } from "@earendil-works/pi-ai";
+import { type AssistantMessage, isContextOverflow, isRetryableAssistantError, type Model } from "@earendil-works/pi-ai";
 import { type compact, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { errorText, goesAgain, NAMED } from "./again.ts";
 
@@ -127,16 +127,21 @@ function stopOf(answer: AssistantMessage, text: string, reads: Reads, refused: b
 }
 
 /**
- * Whether the newest turn of a branch ended on a stop that keeps its text from being sent again. A summary would carry that text.
- * A stop that may go out again, and one in doubt, count where stops stay. A run that ended on an abort says nothing, so the turn before it counts.
+ * Whether a provider stopped a turn of the branch that no answer follows. A summary would carry that turn's text.
+ * A fault, an abort or a full context behind the stop is no answer, so the turns before it are read too.
+ * A stop that may go out again counts where stops stay. So does a doubt, unless the host's own test reads it as a stop.
  */
 export async function turnStopped(entries: readonly { type: string; message?: unknown }[], stays: () => boolean): Promise<boolean> {
   const turns = entries.flatMap(({ type, message }) => (type === "message" && (message as AssistantMessage).role === "assistant" ? [message as AssistantMessage] : []));
-  const last = turns.findLast(({ stopReason }) => stopReason !== "aborted");
-  if (!last) return false;
-  // A short answer is in doubt as a summary alone, so an empty text stands in for it.
-  const kind = stopOf(last, "", await wider(getAgentDir(), stays), false);
-  return kind === "closed" || (kind !== undefined && stays());
+  const reads = await wider(getAgentDir(), stays);
+  for (const turn of turns.reverse()) {
+    if (turn.stopReason === "error" && isContextOverflow(turn)) continue;
+    // A short answer is in doubt as a summary alone, so an empty text stands in for it.
+    const kind = stopOf(turn, "", reads, false);
+    if (kind === "closed" || (kind !== undefined && stays())) return true;
+    if (turn.stopReason !== "error" && turn.stopReason !== "aborted") return false;
+  }
+  return false;
 }
 
 const says = (value: string | undefined) => !["", "0"].includes(value ?? "");

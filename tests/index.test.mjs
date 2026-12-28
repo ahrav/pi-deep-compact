@@ -281,7 +281,7 @@ test("behind a stopped turn no summary goes out, under each reason of a compacti
     const s = setup([SUMMARY]);
     const { compaction } = await s.run({ ...at(1_000), branchEntries, reason });
     if (s.requests.length > 0) return compaction.summary;
-    assert.match(fails({ compaction }), /stopped the newest turn/);
+    assert.match(fails({ compaction }), /stopped a turn that no answer follows/);
     assert.deepEqual(s.entries, []);
     return "none";
   };
@@ -290,8 +290,27 @@ test("behind a stopped turn no summary goes out, under each reason of a compacti
   assert.equal(await run([turn({ rawStopReason: "refusal" })]), "none");
   assert.equal(await run([refusal, turn({ content: [{ type: "text", text: "done" }] })]), SUMMARY);
   assert.equal(await run([turn({ content: [{ type: "text", text: "done" }] })]), SUMMARY);
-  assert.equal(await run([turn({ stopReason: "error", errorMessage: "prompt is too long: 210000 tokens > 200000 maximum" })], "overflow"), SUMMARY);
+  const answer = turn({ content: [{ type: "text", text: "done" }] });
+  const fault = turn({ stopReason: "error", errorMessage: "503 Service Unavailable" });
+  const overflows = ["prompt is too long: 210000 tokens > 200000 maximum", "Provider finish_reason: model_context_window_exceeded"].map((errorMessage) => turn({ stopReason: "error", errorMessage }));
+  assert.equal(await run([refusal, fault, fault]), "none");
+  assert.equal(await run([refusal, filtered]), "none");
+  assert.equal(await run([turn({ stopReason: "aborted", rawStopReason: "refusal" })]), "none");
+  assert.equal(await run([answer, fault]), SUMMARY);
+  assert.equal(await run([refusal, answer, fault]), SUMMARY);
   assert.equal(await run([filtered]), SUMMARY);
+  // With no host file, with one whose test reads every error as a stop, and with one that does not load.
+  for (const host of [undefined, "export const stopped = (end) => end.stopReason === 'error' || Boolean(end.stopReasons?.length);", "throw new Error('made');"]) {
+    if (host) {
+      mkdirSync(join(agentDir, "extensions"), { recursive: true });
+      writeFileSync(join(agentDir, "extensions/model-fallback.ts"), host);
+    }
+    for (const overflow of overflows) {
+      assert.equal(await run([answer, overflow], "overflow"), SUMMARY);
+      assert.equal(await run([refusal, overflow], "overflow"), "none");
+    }
+    if (host) rmSync(join(agentDir, "extensions/model-fallback.ts"));
+  }
   process.env.PI_STOPS_STAY = "1";
   assert.equal(await run([filtered]), "none");
   assert.equal(await run([turn({ content: [{ type: "text", text: "done" }] })]), SUMMARY);

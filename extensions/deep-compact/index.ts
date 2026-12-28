@@ -70,7 +70,7 @@ export default function deepCompact(pi: ExtensionAPI): void {
     };
     const BARRED = "the provider stopped a summary of this session, and it is not sent again. Go on in a new session.";
     if (barred()) return failed(BARRED);
-    if (await turnStopped(branchEntries, stays)) return failed("the provider stopped the newest turn, and a summary would send its text again. Send another message first, or go on in a new session.");
+    if (await turnStopped(branchEntries, stays)) return failed("the provider stopped a turn that no answer follows, and a summary would send its text again. Go back to before that turn with /tree, or go on in a new session.");
     const since = branchEntries.slice(branchEntries.findLastIndex((entry) => entry.type === "compaction") + 1);
     const last = marks(since).at(-1);
     // A move in the tree leads back to the same conversation past the mark, and its size tells it there.
