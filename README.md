@@ -164,9 +164,10 @@ passed on to every request.
 - **An ordinary fault**, such as a rate limit or a cut connection: the request goes out up to three more times, then to the
   next model.
 - **A provider's content filter or its cyber policy alone stops the request:** the same words go out up to three more times,
-  then to the next model. Where stops have to stay, the request is sent once.
+  then to the next model. Where stops have to stay, the request is sent once. A request that a model stopped at each of its
+  sends, and that no other model answered, is closed.
 - **Any other stop** closes the request at its first send, under every setting: a refusal, a guardrail, a second reason beside
-  the two, or a reason that does not read.
+  the two, a refusal that the provider's stream alone names, or a reason that does not read.
 - **What may be a stop** is sent once too: a short answer with no heading, or words of a stop in which the test of
   `model-fallback.ts` reads none. The same conversation is not sent again, and a later one that has grown is.
 - **Behind a stop that closes or has to stay,** no later compaction of the session, its source or its forks sends a request. Go
@@ -177,7 +178,7 @@ passed on to every request.
     line, the directory of the session, that of the pi process, or one above either. The two differ where pi resumes a
     session from another directory.
   - A list, a line of it or one of these directories stands and does not read, such as a dead link or a line that is no
-    whole path or holds `..`. A line of a directory that the machine lacks holds that directory alone.
+    whole path, holds `..`, or has a comment, a comma or a star behind the path. A line of a directory that the machine lacks holds that directory alone.
 - **What counts as a stop:** the stop reasons and error texts that this extension knows. Where
   `~/.pi/agent/extensions/model-fallback.ts` stands and exports `stopped(message)`, that test counts too. Where stops have to stay and that file does not load,
   each error counts as a stop, since nobody can say what it was.

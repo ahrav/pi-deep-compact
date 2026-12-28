@@ -13,15 +13,20 @@ test("a stop by the content filter or the cyber policy alone may go out again", 
     "This request violates our cyber use policy", "blocked by the content filter and the cyber policy".replace(/^/, "The request was "), "Cyber safeguards flagged this message.",
     "cyber_policy: This request was flagged for possible cybersecurity risk.", "This content was flagged for potentially high-risk cyber activity [code cyber_policy]",
     "cyber_policy: This request has been flagged for potentially high-risk cyber activity. Learn more here: https://platform.example/docs/cyber-safety",
+    "Validation error: The model returned the following errors: cyber_policy: This request has been flagged for potentially high-risk cyber activity. Learn more here: https://platform.example/docs/cyber-safety",
+    `Validation error: The model returned the following errors: Mantle streaming error for requestId 0a1b2c3d-made: ${FILTER}`,
     "HTTP 400: Output blocked by content filtering policy", "Provider stopped with: content_filtered", "Response incomplete: content_filter", "Provider finish_reason: content_filter", "cyber_policy", "content_filter",
   ]) assert.equal(goesAgain(end(text)), true, text);
   assert.equal(goesAgain(end(FILTER, { rawStopReason: "content_filtered" })), true);
+  assert.equal(goesAgain(end("Response incomplete: content_filter", { rawStopReason: "incomplete.content_filter" })), true);
   assert.equal(goesAgain(end(FILTER, code("ValidationException"))), true);
   assert.equal(goesAgain(end(FILTER, { diagnostics: [{ type: "x", timestamp: 1, error: { name: "Error", message: FILTER, code: 400 } }] })), true);
 });
 
 test("any other stop, a second reason and a reason that does not read may not", () => {
   for (const text of [
+    "Validation error: The model returned the following errors: bio_policy: This request has been flagged for potentially high-risk cyber activity.",
+    `Validation error: The model returned the following errors: cyber_policy: bio_policy: ${FILTER}`, `Mantle streaming error for requestId made for a weapon: ${FILTER}`, "Mantle streaming error for requestId 0a1b2c3d-made: bio_policy",
     "bio_policy: made", "Provider stopped with: guardrail_intervened", "Provider stopped with: refusal", "Provider stopped with: a_new_reason", "", "terminated",
     `${FILTER} [code biosecurity]`, `${FILTER}. The input was flagged for biological weapons.`, `Provider stopped with: a_new_reason. ${FILTER}`, "cyber_policy: biosecurity", "cyber_policy: made", "This request was flagged for possible cybersecurity risk.", "This request was flagged for possible\n cybersecurity\nrisk.",
     "This request was flagged for possible cybersecurity risk. Learn more here: https://platform.example/docs/cyber_policy",
@@ -34,7 +39,7 @@ test("any other stop, a second reason and a reason that does not read may not", 
   assert.equal(goesAgain(end(FILTER, { rawStopReason: "misuse" })), false);
   assert.equal(goesAgain(end(FILTER, code("AccessDeniedException"))), false);
   for (const error of [{ message: "guardrail_intervened", code: "guardrail_intervened" }, { message: FILTER, code: "guardrail_intervened" }, { message: `${FILTER} and biosecurity` }, { name: "GuardrailIntervenedException", message: FILTER }]) assert.equal(goesAgain(end(FILTER, { diagnostics: [{ type: "x", timestamp: 1, error }] })), false);
-  for (const diagnostics of [{ type: "x" }, "x", null, [null], ["x"]]) assert.equal(goesAgain(end(FILTER, { diagnostics })), false);
+  for (const diagnostics of [{ type: "x" }, "x", null, [null], ["x"], [["guardrail_intervened"]]]) assert.equal(goesAgain(end(FILTER, { diagnostics })), false);
   assert.equal(goesAgain({ ...end(FILTER), errorMessage: { message: FILTER } }), false);
   assert.equal(goesAgain({ ...end(undefined), stopReason: "stop" }), false);
 });

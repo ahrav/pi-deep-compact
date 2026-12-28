@@ -15,7 +15,7 @@ type AnyModel = Model<any>;
 
 /**
  * What a stop does where stops do not have to stay. `again`: the request may go out again. `closed`: a provider stopped it for
- * another reason, and the session sends no summary any more. `doubt`: it may be a stop, so this conversation is not sent again.
+ * another reason, or a model stopped it at each of its sends, and the session sends no summary any more. `doubt`: it may be a stop, so this conversation is not sent again.
  */
 export type Kind = "again" | "closed" | "doubt";
 
@@ -93,8 +93,15 @@ async function wider(agentDir: string, stays: () => boolean): Promise<Reads> {
   };
 }
 
+/** An event of a provider's stream that gives a refusal, in the two forms of OpenAI. pi hands the words of one on as an answer. */
+const refuses = (event: any): boolean =>
+  String(event?.type).startsWith("response.refusal") ||
+  [event?.part, ...[event?.item?.content ?? []].flat()].some((part) => part?.type === "refusal") ||
+  [event?.choices ?? []].flat().some((choice) => Boolean(choice?.delta?.refusal));
+
 /** The kind of the stop where a provider stopped the request for its content, or may have. A reason that no list here names counts too. */
-function stopOf(answer: AssistantMessage, text: string, reads: Reads): Kind | undefined {
+function stopOf(answer: AssistantMessage, text: string, reads: Reads, refused: boolean): Kind | undefined {
+  if (refused) return "closed";
   if (goesAgain(answer)) return "again";
   const said = errorText(answer);
   let unknown = /without a provider reason/i.test(said ?? "");
@@ -148,6 +155,8 @@ const whole = (path: string): string => {
 
 /** The paths of a line of the list: its own words and its real path. A line may name a directory that this host lacks, and the part of it that stands has to read. */
 const pathsOf = (line: string): string[] => {
+  // A comment, a comma or a star behind a path makes a line that names no one directory.
+  if (/\s#|[,*]/.test(line)) throw new Error("the line is no whole path");
   const path = whole(line.replace(/^~(?=\/|$)/, homedir()));
   let stands = path;
   while (!lstatSync(stands, { throwIfNoEntry: false }) && dirname(stands) !== stands) stands = dirname(stands);
@@ -250,6 +259,7 @@ export interface SenderOptions {
  *
  * - A stop: with `stay` it ends all sending, and so does each stop of another kind than `again`. Else the request goes out
  *   up to three more times on the same model, then to the next model that has room for it.
+ *   Where a model stopped it at each send and no other model answered, it is closed.
  * - An ordinary fault, such as a limit or a cut connection: up to three more times with a growing wait, then the next model.
  * - An answer that ends on its length: `TooLong`, so that the caller asks for less.
  * - Any other failure: the next model.
@@ -261,9 +271,9 @@ export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_0
   const stays = () => (typeof stay === "function" ? stay() : stay);
   const stoppedBy = (answer: AssistantMessage, kind: Kind) => new Stopped(`the provider stopped the summary (${errorText(answer) ?? answer.rawStopReason ?? "the model declined"})`, kind);
   /** Each request that brought no summary. The word that stops stay can come later, in a wait or beside an abort, and a stop from before it counts then. */
-  const ends: { answer: AssistantMessage; text: string; stop: Kind | undefined }[] = [];
+  const ends: { answer: AssistantMessage; text: string; refused: boolean; stop: Kind | undefined }[] = [];
   const hold = (reads: Reads) => {
-    const end = ends.find(({ stop }) => stop === "closed") ?? ends.find(({ stop }) => stop === "doubt") ?? (stays() ? ends.find((each) => (each.stop ??= stopOf(each.answer, each.text, reads))) : undefined);
+    const end = ends.find(({ stop }) => stop === "closed") ?? ends.find(({ stop }) => stop === "doubt") ?? (stays() ? ends.find((each) => (each.stop ??= stopOf(each.answer, each.text, reads, each.refused))) : undefined);
     if (end?.stop) throw stoppedBy(end.answer, end.stop);
     bar?.();
   };
@@ -272,6 +282,9 @@ export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_0
     const size = context.messages.reduce((sum, { content }) => sum + (typeof content === "string" ? content.length : content.reduce((n, part) => n + ("text" in part ? part.text.length : 0), 0)), 0);
     const roomy = next.filter((model) => (model.id !== first.id || model.provider !== first.provider) && (!model.contextWindow || size <= model.contextWindow * 1.2));
     let failure = new Error("no request was sent");
+    /** The stop of a model that had all its sends. */
+    let spent: AssistantMessage | undefined;
+    let refused = false;
     test ??= wider(getAgentDir(), stays);
     const gone = new Promise<never>((_, reject) => (signal.aborted ? reject(signal.reason) : signal.addEventListener("abort", () => reject(signal.reason), { once: true })));
     const reads = await Promise.race([test, gone]);
@@ -279,7 +292,10 @@ export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_0
     // here nor behind a virtual model, whose own model pi puts in later.
     // The payload is the last thing ahead of the send, so the rules are read there again. A provider can turn a throw into an answer.
     let denied: unknown;
-    const guarded = { ...options, onPayload: async (payload: unknown, model: AnyModel) => {
+    const guarded = { ...options, onProviderStreamEvent: (event: unknown, model: AnyModel) => {
+      refused ||= refuses(event);
+      return options?.onProviderStreamEvent?.(event as never, model as never);
+    }, onPayload: async (payload: unknown, model: AnyModel) => {
       const sent = (await options?.onPayload?.(payload, model)) ?? payload;
       try {
         hold(reads);
@@ -292,28 +308,32 @@ export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_0
       return rest;
     } };
     for (const place of [first, ...roomy]) {
+      let stops = 0;
       for (let sent = 1; sent <= SENDS; sent++) {
         hold(reads);
         signal.throwIfAborted();
         const model = stays() && place.compat ? { ...place, compat: { ...place.compat, allowedFallbackModels: [] } } : place;
+        refused = false;
         const running = stream(model, context, guarded);
         const ended = Promise.resolve(running).then((answer) => answer.result());
         const late = new Promise<never>((_, reject) => signal.addEventListener("abort", () => setTimeout(() => reject(new Error("the request did not end")), GRACE_MS).unref(), { once: true }));
         const answer = await Promise.race([ended, late]).catch((error) => {
           if (denied) throw denied;
+          if (refused) throw new Stopped("the provider stopped the summary (a refusal in its stream)", "closed");
           hold(reads);
           throw error;
         });
         if (denied) throw denied;
         const text = textOf(answer);
-        const stop = stopOf(answer, text, reads);
+        const stop = stopOf(answer, text, reads, refused);
         if (!stop && !signal.aborted && answer.stopReason === "stop" && text) return running;
         // A stop can come beside an abort, and it counts there too.
-        ends.push({ answer, text, stop });
+        ends.push({ answer, text, refused, stop });
         hold(reads);
         if (signal.aborted) return running;
         if (stop) {
           failure = stoppedBy(answer, stop);
+          if (++stops === SENDS) spent = answer;
           continue;
         }
         if (answer.stopReason === "length") throw new TooLong("the answer ended on length");
@@ -322,6 +342,7 @@ export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_0
         if (sent < SENDS) await pause(baseDelayMs * 2 ** (sent - 1), signal);
       }
     }
-    throw failure;
+    // No later compaction sends the words again that a model stopped at each of its sends and no other model answered.
+    throw spent ? stoppedBy(spent, "closed") : failure;
   };
 }

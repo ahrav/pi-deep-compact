@@ -10,8 +10,8 @@ const CYBER = String.raw`cyber(?:[ _-]?security)?(?:[ _-]us(?:e|age))?[ _-]polic
 const CODE = "content[_-]?filter(?:ed)?|cyber_policy";
 /** What pi, Bedrock and other clients put ahead of a provider's text. */
 const HEAD =
-  `(?:(?:(?:validation|throttling|model stream|internal server) error|ModelErrorException|service unavailable|429 rate limit|HTTP \\d{3}|(?:error code )?(?:${CODE})): )?` +
-  String.raw`(?:The model returned the following errors: |Too many requests\. )?`;
+  `(?:(?:(?:validation|throttling|model stream|internal server) error|ModelErrorException|service unavailable|429 rate limit|HTTP \\d{3}|error code (?:${CODE})): )?` +
+  String.raw`(?:The model returned the following errors: |Too many requests\. )?(?:Mantle streaming error for requestId [\w-]+: )?(?:(?:${CODE}): )?`;
 /** One sentence that names the filter or the policy as what stopped the request. */
 const SENTENCE =
   String.raw`(?:(?:the|this|your) )?(?:generated )?(?:output|request|response|prompt|input|text|content|image|message) ` +
@@ -26,7 +26,7 @@ const WHOLE = new RegExp(
   "i",
 );
 /** A raw stop reason beside the text that names one of the two, or none that judges content. */
-const RAW = new RegExp(`^(?:${CODE}|error|failed)$`, "i");
+const RAW = new RegExp(`^(?:(?:incomplete\\.)?(?:${CODE})|error|failed)$`, "i");
 /** The exceptions of Bedrock that carry a provider's text. Each says nothing about the reason of a stop. */
 const CARRIER = /^(?:Validation|Throttling|ModelStreamError|ModelError|InternalServer|ServiceUnavailable)Exception$/;
 
@@ -55,5 +55,5 @@ export function goesAgain({ errorMessage, rawStopReason, diagnostics, stopReason
   // A provider's own fields can hold anything, and what has another form than pi's names nothing that reads.
   if (!Array.isArray(diagnostics)) return false;
   return diagnostics.every((one: { details?: { errorCode?: unknown } | null; error?: { name?: unknown; code?: unknown; message?: unknown } | null } | null) =>
-    one !== null && typeof one === "object" && neutral(one.details?.errorCode) && (!one.error || (neutral(one.error.code) && (neutral(one.error.name) || PLAIN.test(String(one.error.name))) && whole(one.error.message))));
+    one !== null && typeof one === "object" && !Array.isArray(one) && neutral(one.details?.errorCode) && (!one.error || (neutral(one.error.code) && (neutral(one.error.name) || PLAIN.test(String(one.error.name))) && whole(one.error.message))));
 }

@@ -261,11 +261,15 @@ test("a stop beside a cancel is kept where stops stay", async () => {
   assert.deepEqual(s.entries.map((e) => e.data), [{ stop: true, kind: "again", tokens: 1_000 }]);
 });
 
-test("elsewhere a stop by the content filter on every model is a failure like any other: /compact tries again", async () => {
+test("a stop by the content filter at each send closes the summaries of the session, with no setting", async () => {
+  const branch = [{ type: "model_change", id: "spent", parentId: null }];
   const s = setup((n) => (n < 4 ? stopped : SUMMARY));
-  assert.match(fails(await s.run(at(1_000))), /provider stopped/);
-  assert.match(fails(await s.run({ ...at(1_050), branchEntries: s.entries })), /comes at 1100 tokens/);
-  assert.equal((await s.run({ ...at(1_050), branchEntries: s.entries, reason: "manual" })).compaction.summary, SUMMARY);
+  assert.match(fails(await s.run({ ...at(1_000), branchEntries: branch })), /provider stopped/);
+  assert.equal(s.requests.length, 4);
+  assert.deepEqual(s.entries.map((e) => e.data), [{ stop: true, kind: "closed", tokens: 1_000 }]);
+  for (const reason of ["threshold", "manual"]) assert.match(fails(await s.run({ ...at(9_000), branchEntries: s.entries, reason })), /is not sent again/);
+  assert.match(fails(await setup([SUMMARY]).run({ ...at(9_000), branchEntries: branch })), /is not sent again/);
+  assert.equal(s.requests.length, 4);
 });
 
 test("a stop for another reason closes the summaries of the session, its source and its forks, with no setting", async () => {
