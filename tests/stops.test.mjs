@@ -276,6 +276,7 @@ test("stops stay by each directory of a session, by that of the process, and by 
   symlinkSync(plain, join(below, "out"));
   assert.equal(stopsStay(session(join(entry, "out")), () => listing(work)), true);
   mkdirSync(`${work}-other`);
+  for (const line of [`${work}-other # the run`, `${work}-other,${work}-third`, `${work}-other/*`]) assert.equal(within(work, () => stopsStay(session(work), () => listing(line))), true, line);
   for (const agent of [listing(`${work}-other`), listing(join(work, "none"), "~/none", `# ${work}`), listing("# no directory", ""), dir()]) assert.equal(within(work, () => stopsStay(session(work), () => agent)), false);
 });
 
@@ -290,6 +291,31 @@ test("the list of the home directory counts beside that of another agent directo
   } finally {
     rmSync(join(home, ".pi/agent", LIST));
   }
+});
+
+test("a refusal that the events of the stream alone name is sent once", async () => {
+  const events = [{ type: "response.refusal.delta" }, { item: { content: [{ type: "refusal" }] } }, { part: { type: "refusal" } }, { choices: [{ delta: { refusal: "I can't" } }] }];
+  for (const event of events) for (const end of [GOOD, { stopReason: "error", errorMessage: "terminated" }, filtered]) {
+    const { stream, requests } = scriptedStream([end, GOOD]);
+    const seen = [];
+    const send = sender({ stream: (model, context, options) => { if (requests.length === 0) options.onProviderStreamEvent(event, model); return stream(model, context, options); }, next: [{ provider: "p", id: "n" }], baseDelayMs: 1 });
+    await assert.rejects(send(MODEL, context, { onProviderStreamEvent: (one) => seen.push(one) }), (error) => error instanceof Stopped && error.kind === "closed");
+    assert.equal(requests.length, 1);
+    assert.deepEqual(seen, [event]);
+  }
+  // An event with no refusal, and the events of the try before, count for nothing.
+  const { stream, requests } = scriptedStream([{ stopReason: "error", errorMessage: "terminated" }, GOOD]);
+  const send = sender({ stream: (model, context, options) => { options.onProviderStreamEvent({ type: "response.output_text.delta", choices: [{ delta: { refusal: null } }], item: { content: [{ type: "output_text" }] } }, model); return stream(model, context, options); }, baseDelayMs: 1 });
+  assert.equal((await (await send(MODEL, context, {})).result()).stopReason, "stop");
+  assert.equal(requests.length, 2);
+});
+
+test("a stop at each send of a model closes the request, whatever the models behind it ended on", async () => {
+  const cut = { stopReason: "error", errorMessage: "400 bad request" };
+  const more = { next: [{ provider: "p", id: "n" }] };
+  assert.equal((await run((n) => (n < 4 ? filtered : cut), more)).error.kind, "closed");
+  assert.equal((await run((n) => (n === 0 ? cut : filtered), more)).error.kind, "closed");
+  assert.equal((await run((n) => (n < 4 ? filtered : GOOD), more)).error, undefined);
 });
 
 test("a source that stands and does not read says that stops stay", () => {
