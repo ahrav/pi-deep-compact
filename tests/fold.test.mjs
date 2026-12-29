@@ -657,6 +657,25 @@ test("file lists hold their limit and name how many are left out", () => {
   assert.match(text, /<read-files>\n\[2 more\]\n<\/read-files>/);
 });
 
+test("a file list that is too long keeps the files that were touched last", async () => {
+  const call = (name, path) => ({ ...assistant(""), content: [{ type: "toolCall", id: "c", name, arguments: { path } }] });
+  const names = Array.from({ length: 60 }, (_, i) => `/src/${"abcdef"[i % 6]}-module-${i}.ts`);
+  // The first compaction reads each file once, and the first of them again at the end.
+  const touch = (paths) => paths.flatMap((path) => [call("read", path), result("ok")]);
+  const span = [user("go"), ...touch(names), ...touch(names.slice(0, 1))];
+  const first = await foldCompaction(preparation(span, { fileOps: files(names) }), options(scriptedStream(both).stream, { maxChars: 8_000 }));
+  assert.deepEqual(first.details.readFiles, [names[0], ...names.slice(1).reverse()]);
+  const listed = (summary) => /<read-files>\n([^<]*)\n\[(\d+) more\]\n<\/read-files>/.exec(summary).slice(1);
+  const [kept, left] = listed(first.summary);
+  assert.deepEqual(kept.split("\n"), first.details.readFiles.slice(0, 60 - Number(left)));
+  // Files of the next span stand ahead of them, also those of a script. A file that was changed is no read file any more.
+  const script = { ...result("done"), nestedCalls: { calls: [{ name: "read", arguments: { path: "/new.ts" } }] } };
+  const next = [user("go"), call("edit", names[5]), result("ok"), call("codemode", undefined), script];
+  const second = await foldCompaction(preparation(next, { fileOps: files(["/new.ts", ...first.details.readFiles], [names[5]]) }), options(scriptedStream(both).stream, { maxChars: 8_000 }));
+  assert.deepEqual(second.details.readFiles, ["/new.ts", ...first.details.readFiles.filter((name) => name !== names[5])]);
+  assert.deepEqual(second.details.modifiedFiles, [names[5]]);
+});
+
 test("a small reserve of pi does not bound the notes", async () => {
   const { stream, requests } = scriptedStream(both);
   await foldCompaction(preparation([user("a")], { settings: { enabled: true, reserveTokens: 1, keepRecentTokens: 1 } }), options(stream));

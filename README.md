@@ -166,7 +166,9 @@ passed on to every request.
    notes say again and what is done or replaced. The newest parts and the new notes stay as they are. The text that the five
    share is one system prompt in the provider's cache: the first request writes it there, and the other four start when its
    answer begins. Where that takes longer than 15 seconds, they go as plain input.
-6. The whole ends inside `timeLimit`. When it ends, the notes written by then count, and the summary names the messages that
+6. The summary ends with the files that were read and changed, the latest first. A list that takes more than its tenth of the
+   summary drops the files that were touched longest ago and counts them.
+7. The whole ends inside `timeLimit`. When it ends, the notes written by then count, and the summary names the messages that
    have none and the session's file that holds them. A shortening that is not finished keeps the newest lines of each section.
 
 ## When a request fails

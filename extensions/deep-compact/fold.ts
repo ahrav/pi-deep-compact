@@ -72,7 +72,7 @@ export function splitFileLists(summary: string): { body: string; lists: string }
   return { body: summary.slice(0, start), lists: summary.slice(start) };
 }
 
-/** Pi's file lists in at most `limit` characters. Modified files come first in the claim on the room. */
+/** Pi's file lists in at most `limit` characters. The first names stay, and modified files come first in the claim on the room. */
 export function fileLists({ readFiles, modifiedFiles }: Omit<Details, "parts">, limit: number): string {
   let room = limit;
   const list = (tag: string, files: readonly string[]) => {
@@ -86,7 +86,7 @@ export function fileLists({ readFiles, modifiedFiles }: Omit<Details, "parts">, 
   return [list("read-files", readFiles), modified].filter(Boolean).join("\n\n");
 }
 
-/** What a compaction of this extension stores: pi's file lists, whole. */
+/** What a compaction of this extension stores: pi's file lists, whole, with the file that was touched last at the head of each. */
 export interface Details {
   readFiles: string[];
   modifiedFiles: string[];
@@ -277,7 +277,7 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
   };
 
   try {
-    const { readFiles, modifiedFiles } = filesOf(preparation.fileOps);
+    const { readFiles, modifiedFiles } = filesOf(preparation.fileOps, messages);
     const lists = fileLists({ readFiles, modifiedFiles }, maxChars * LISTS_SHARE);
     const room = maxChars - (lists ? lists.length + 2 : 0);
     const until = earlier ? Date.now() + (end - Date.now()) * NOTES_TIME : end;
@@ -342,8 +342,25 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
   }
 }
 
-/** Pi's split of the touched files: a file that was changed counts as modified alone. */
-function filesOf({ read, written, edited }: FileOps): Omit<Details, "parts"> {
+/**
+ * Pi's split of the touched files, the latest first: a file that was changed counts as modified alone. A file that this span
+ * does not touch keeps its place behind the others, in the order of the last compaction.
+ */
+function filesOf({ read, written, edited }: FileOps, messages: readonly Message[]): Pick<Details, "readFiles" | "modifiedFiles"> {
+  const touched = new Set<string>();
+  for (const message of [...messages].reverse()) {
+    for (const { name, arguments: given } of callsOf(message).reverse()) {
+      if (/^(?:read|write|edit)$/.test(name) && typeof given?.path === "string") touched.add(given.path);
+    }
+  }
   const modified = new Set([...written, ...edited]);
-  return { readFiles: [...read].filter((file) => !modified.has(file)).sort(), modifiedFiles: [...modified].sort() };
+  const latest = (files: ReadonlySet<string>) => [...new Set([...[...touched].filter((file) => files.has(file)), ...files])];
+  return { readFiles: latest(read).filter((file) => !modified.has(file)), modifiedFiles: latest(modified) };
+}
+
+type Call = { name: string; arguments?: Record<string, unknown> };
+/** The tool calls of a message, and those that a script made, which pi keeps on the script's result. */
+function callsOf(message: Message): Call[] {
+  if (message.role === "assistant") return message.content.filter((block) => block.type === "toolCall");
+  return message.role === "toolResult" ? [...((message as { nestedCalls?: { calls?: Call[] } }).nestedCalls?.calls ?? [])] : [];
 }
