@@ -51,14 +51,30 @@ const failed = (text: string) => ({
   } as Compaction,
 });
 
+/** What goes over pi's event bus. A listener sets `yes` before it returns. */
+type Ask = { yes?: boolean; reason?: SessionBeforeCompactEvent["reason"]; ctx?: ExtensionContext };
+
 export default function deepCompact(pi: ExtensionAPI): void {
-  // Another writer of summaries asks here whether this one is loaded, and then writes none.
-  pi.events.on("deep-compact:writes", (ask) => {
-    (ask as { yes?: boolean }).yes = true;
+  /**
+   * True where eidnara answers this compaction itself, with a summary of its own or a cancel. Of the two, eidnara goes
+   * first: it folds turns ahead of a compaction, and a second summary would stand beside its text. With no `ctx` the
+   * question is about the process.
+   */
+  const eidnaraFolds = ({ reason, ctx }: Ask): boolean => {
+    const ask: Ask = { ...(reason && { reason }), ...(ctx && { ctx }) };
+    pi.events.emit("eidnara:folds", ask);
+    return ask.yes === true;
+  };
+  // Another writer of summaries asks here whether this one writes, and then writes none.
+  pi.events.on("deep-compact:writes", (asked) => {
+    const ask = asked as Ask;
+    if (!eidnaraFolds(ask)) ask.yes = true;
   });
 
   const write = async (event: SessionBeforeCompactEvent, ctx: ExtensionContext) => {
     const { branchEntries, preparation: { tokensBefore } } = event;
+    // No answer from here leaves the one of eidnara standing, whichever of the two pi asks first.
+    if (eidnaraFolds({ reason: event.reason, ctx })) return;
     const agentDir = getAgentDir();
     // Asked again at each send, and the first yes holds for the whole compaction. A reload meanwhile takes `ctx` away, and the session stays the same.
     const session = { cwd: ctx.cwd, sessionManager: ctx.sessionManager };
@@ -86,11 +102,12 @@ export default function deepCompact(pi: ExtensionAPI): void {
     const next = (last?.tokens ?? 0) * 1.1;
     if (event.reason === "threshold" && tokensBefore < next) return failed(`the last summary failed. The next try comes at ${Math.ceil(next)} tokens of context, or by /compact.`);
 
-    // The status line of a session that was reloaded meanwhile throws, and the summary still counts.
     const status = (text: string | undefined) => {
       try {
         ctx.ui.setStatus(STATUS_KEY, text);
-      } catch {}
+      } catch {
+        // The status line of a session that was reloaded meanwhile throws, and the summary still counts.
+      }
     };
     const registry = ctx.modelRegistry;
     const warn = (message: string) => ctx.ui.notify(`deep-compact: ${message}`, "warning");

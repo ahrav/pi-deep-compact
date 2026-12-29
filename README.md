@@ -203,7 +203,17 @@ When two extensions supply a summary for the same compaction, pi takes the one t
 its own summary while it is active, as `pi-autoresearch` does, has to stand behind this one in the `packages` list of
 `~/.pi/agent/settings.json` to keep its summary.
 
-An extension that writes summaries of its own can ask whether this one is loaded, and then write none:
+Beside eidnara, one of the two writes. At each compaction this extension asks over pi's event bus whether eidnara folds, and
+then it sends no request and leaves the answer to eidnara. The versions of eidnara up to commit `5a9e4c6b5` do not answer the
+question yet. With those, set `compaction.enabled` to `false` in eidnara where this extension has to write.
+
+```ts
+const ask: { yes?: boolean; reason?: "manual" | "threshold" | "overflow"; ctx?: ExtensionContext } = { reason, ctx };
+pi.events.emit("eidnara:folds", ask);
+```
+
+An extension that writes summaries of its own can ask whether this one writes, and then write none. Where eidnara folds, the
+answer stays empty:
 
 ```ts
 const ask: { yes?: boolean } = {};

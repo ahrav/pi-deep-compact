@@ -14,7 +14,7 @@ beforeEach(() => { agentDir = mkdtempSync(join(tmpdir(), "deep-compact-")); proc
 
 function setup(answers, { model = MODEL, models = {}, cwd = agentDir } = {}) {
   const handlers = {}, asks = {}, entries = [];
-  deepCompact({ on: (name, handler) => { handlers[name] = handler; }, events: { on: (name, handler) => { asks[name] = handler; } }, appendEntry: (type, data) => entries.push({ type: "custom", customType: type, data }) });
+  deepCompact({ on: (name, handler) => { handlers[name] = handler; }, events: { on: (name, handler) => { asks[name] = handler; }, emit: (name, ask) => { asks[name]?.(ask); } }, appendEntry: (type, data) => entries.push({ type: "custom", customType: type, data }) });
   const { stream, requests } = scriptedStream(answers);
   const notes = [], status = [];
   const ctx = { model, cwd, sessionManager: { getSessionFile: () => "/s/session.jsonl", getEntries: () => entries, getCwd: () => cwd, getHeader: () => ({ cwd }) }, ui: { notify: (text, type) => notes.push([type, text]), setStatus: (key, text) => status.push(text) }, modelRegistry: { find: (provider, id) => models[`${provider}/${id}`], getAvailable: () => Object.values(models), streamSimple: stream } };
@@ -135,6 +135,24 @@ const at = (tokens) => ({ preparation: preparation([user("a")], { tokensBefore: 
 test("another writer of summaries learns that this one is loaded", () => {
   const ask = {};
   setup([]).asks["deep-compact:writes"](ask);
+  assert.deepEqual(ask, { yes: true });
+});
+
+test("where eidnara folds, this one sends nothing, answers nothing and says that it does not write", async () => {
+  const s = setup(() => SUMMARY), asked = [];
+  let folds = true;
+  s.asks["eidnara:folds"] = (ask) => { asked.push(ask); if (folds) ask.yes = true; };
+  for (const reason of ["threshold", "manual", "overflow"]) assert.equal(await s.run({ reason }), undefined);
+  assert.equal(s.requests.length, 0);
+  assert.deepEqual([s.entries, s.status, s.notes], [[], [], []]);
+  assert.deepEqual(asked.map((ask) => [ask.reason, ask.ctx === s.ctx]), [["threshold", true], ["manual", true], ["overflow", true]]);
+  const ask = {};
+  s.asks["deep-compact:writes"](ask);
+  assert.deepEqual(ask, {});
+  // eidnara is loaded, and its folding is off or it leaves this compaction to pi.
+  folds = false;
+  assert.equal((await s.run()).compaction.summary, SUMMARY);
+  s.asks["deep-compact:writes"](ask);
   assert.deepEqual(ask, { yes: true });
 });
 
