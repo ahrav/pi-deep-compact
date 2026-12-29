@@ -1,5 +1,12 @@
 // Shared builders for messages and a scripted model that records each request it gets.
+import { after, before } from "node:test";
 import { serializeConversation, convertToLlm } from "@earendil-works/pi-coding-agent";
+
+// The time limit of a compaction and AbortSignal.timeout leave their timers unreferenced. In pi a terminal or a socket holds
+// the process open. Here one timer does, else Node 22 ends the process and cancels each test that waits for such a limit.
+let awake;
+before(() => { awake = setInterval(() => {}, 1_000); });
+after(() => clearInterval(awake));
 
 // The extension reads this setting when it loads, so a test file imports this module ahead of it.
 delete process.env.PI_STOPS_STAY;

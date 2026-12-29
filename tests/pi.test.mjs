@@ -95,6 +95,22 @@ test("a second compaction keeps the file lists and the text of the first", async
   assert.equal(last.summary.match(/<read-files>/g).length, 1);
 });
 
+test("past the limit five requests shorten the oldest part in a real pi, and each section comes from its own request", async () => {
+  const headings = ["## Goal", "## Next Steps", "## Constraints & Preferences", "## Progress", "## Key Decisions", "## Critical Context"];
+  const old = headings.map((heading) => `${heading}\n${"- an old line of the first compaction\n".repeat(900)}`).join("\n");
+  const compaction = { type: "compaction", summary: old, firstKeptEntryId: "e0000008", tokensBefore: 9, details: { readFiles: [], modifiedFiles: [], parts: [old] }, fromHook: true };
+  const { requests, compactions, responses } = await compactWithPi([...turns(3), compaction, ...turns(12)]);
+  assert.equal(responses[0].success, true, JSON.stringify(responses[0]));
+  const short = requests.filter((r) => r.prompt.includes("Other writers write"));
+  assert.equal(short.length, 5);
+  assert.equal(new Set(short.map((r) => r.prompt)).size, 5);
+  const [first, ...notes] = compactions.at(-1).details.parts;
+  assert.equal(notes.length, requests.length - 5);
+  assert.deepEqual(first.split("\n").filter((line) => line.startsWith("## ")), headings);
+  assert.equal(first.match(/^- SUMMARY/gm).length, headings.length, "each section is the model's, none is a cut of the old one");
+  assert.ok(compactions.at(-1).summary.length < old.length);
+});
+
 test("one source that says so keeps a stopped summary at one send, and one that does not read does too", async () => {
   const other = mkdtempSync(join(tmpdir(), "deep-compact-other-"));
   const list = (agent, text) => writeFileSync(join(agent, "stops-stay-dirs.txt"), text);

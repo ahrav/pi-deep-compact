@@ -5,10 +5,10 @@ import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 
 const usage = { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.5 } };
 
-/** The headings that a join request asks for, or those of a whole summary. */
+/** The headings that a request to shorten asks for, or those of a whole summary. */
 function sections(prompt) {
-  if (!prompt.startsWith("<notes ")) return ["## Goal", "## Progress"];
-  return prompt.split("Other writers write")[0].split("in this order:\n").at(-1).trim().split("\n");
+  const asked = /with exactly these headings, in this order:\n((?:## .+\n)+)\nOther writers write/.exec(prompt);
+  return asked ? asked[1].trim().split("\n") : ["## Goal", "## Progress"];
 }
 
 export default function (pi) {
