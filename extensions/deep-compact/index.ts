@@ -5,7 +5,7 @@
  */
 import { join } from "node:path";
 import { type CompactionEntry, type ExtensionAPI, type ExtensionContext, getAgentDir, type SessionBeforeCompactEvent, type SessionEntry } from "@earendil-works/pi-coding-agent";
-import { type Config, DEFAULT_CONFIG, readConfig } from "./config.ts";
+import { type Config, DEFAULT_CONFIG, readConfig, resends } from "./config.ts";
 import { type Compaction, type Details, foldCompaction, joinParts, type Preparation, splitFileLists } from "./fold.ts";
 import type { Note } from "./spans.ts";
 import { Barred, followers, isListed, type Kind, list, Stopped, sender, stopsStay, turnStopped } from "./stops.ts";
@@ -81,10 +81,11 @@ export default function deepCompact(pi: ExtensionAPI): void {
     // No answer from here leaves the one of eidnara standing, whichever of the two pi asks first.
     if (eidnaraFolds({ reason: event.reason, ctx })) return;
     const agentDir = getAgentDir();
+    const settings = join(agentDir, "deep-compact.json");
     // Asked again at each send, and the first yes holds for the whole compaction. A reload meanwhile takes `ctx` away, and the session stays the same.
     const session = { cwd: ctx.cwd, sessionManager: ctx.sessionManager };
     let held = false;
-    const stays = () => (held ||= stopsStay(session));
+    const stays = () => (held ||= !resends(settings) || stopsStay(session));
     const marks = (entries: readonly SessionEntry[]) => entries.flatMap((entry) => (entry.type === "custom" && entry.customType === ENTRY ? [(entry.data ?? {}) as Partial<Failure>] : []));
     // A stop holds for every branch and every fork, so a move to another one does not send the request again.
     const origin = branchEntries[0]?.id;
@@ -118,7 +119,7 @@ export default function deepCompact(pi: ExtensionAPI): void {
     const warn = (message: string) => ctx.ui.notify(`deep-compact: ${message}`, "warning");
     let config: Config = DEFAULT_CONFIG;
     try {
-      config = readConfig(join(agentDir, "deep-compact.json"));
+      config = readConfig(settings);
     } catch (error) {
       warn(`deep-compact.json is not usable (${error instanceof Error ? error.message : error}). Using the defaults.`);
     }

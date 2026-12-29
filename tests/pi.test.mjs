@@ -129,7 +129,9 @@ test("beside an eidnara that folds, no summary is paid for in either load order"
 test("one source that says so keeps a stopped summary at one send, and one that does not read does too", async () => {
   const other = mkdtempSync(join(tmpdir(), "deep-compact-other-"));
   const list = (agent, text) => writeFileSync(join(agent, "stops-stay-dirs.txt"), text);
+  const resend = (agent) => writeFileSync(join(agent, "deep-compact.json"), '{"resendStopped":true}');
   const sources = {
+    "no source at all": () => ({ cwd: other }),
     "the setting": () => ({ cwd: other, env: { PI_STOPS_STAY: "1" } }),
     "the session's directory, from a client elsewhere": ({ dir, agent }) => { list(agent, dir); return { cwd: other }; },
     "the process's directory, with a session from elsewhere": ({ agent }) => { list(agent, other); return { cwd: other }; },
@@ -137,13 +139,13 @@ test("one source that says so keeps a stopped summary at one send, and one that 
     "a line that is no whole path": ({ agent }) => list(agent, "work"),
   };
   for (const [source, prepare] of Object.entries(sources)) {
-    const { responses, requests, entries } = await compactWithPi(turns(8), { fail: "Keep the rules of the work complete.", error: "Provider stopped with: content_filtered", prepare, commands: [{ type: "compact" }, { type: "compact" }] });
+    const { responses, requests, entries } = await compactWithPi(turns(8), { fail: "Keep the rules of the work complete.", error: "Provider stopped with: content_filtered", prepare: (dirs) => { if (source !== "no source at all") resend(dirs.agent); return prepare(dirs); }, commands: [{ type: "compact" }, { type: "compact" }] });
     assert.deepEqual(responses.map((r) => r.success), [false, false], source);
     assert.match(responses[1].error, /not sent again/, source);
     assert.equal(requests.length, 1, source);
     assert.deepEqual(entries.filter((e) => e.customType === "compaction-cap").map((e) => e.data.stop), [true], source);
   }
-  const { requests } = await compactWithPi(turns(8), { fail: "Keep the rules of the work complete.", error: "Provider stopped with: content_filtered", prepare: ({ dir, agent }) => { list(agent, join(dir, "none")); return { cwd: other }; } });
+  const { requests } = await compactWithPi(turns(8), { fail: "Keep the rules of the work complete.", error: "Provider stopped with: content_filtered", prepare: ({ dir, agent }) => { resend(agent); list(agent, join(dir, "none")); return { cwd: other }; } });
   assert.equal(requests.length, 4);
   const refused = await compactWithPi(turns(8), { fail: "Keep the rules of the work complete.", error: "Provider stopped with: refusal", commands: [{ type: "compact" }, { type: "compact" }] });
   assert.equal(refused.requests.length, 1);

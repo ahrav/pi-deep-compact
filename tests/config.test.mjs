@@ -3,11 +3,11 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { DEFAULT_CONFIG, parseConfig, readConfig } from "../extensions/deep-compact/config.ts";
+import { DEFAULT_CONFIG, parseConfig, readConfig, resends } from "../extensions/deep-compact/config.ts";
 
 test("an absent file and an empty object give the defaults", () => {
   assert.deepEqual(readConfig(join(tmpdir(), "no-such-deep-compact.json")), DEFAULT_CONFIG);
-  assert.deepEqual(parseConfig("{}"), { effort: "high", maxChars: 150_000, timeLimit: 240 });
+  assert.deepEqual(parseConfig("{}"), { effort: "high", maxChars: 150_000, timeLimit: 240, resendStopped: false });
 });
 
 test("a model id keeps the slashes after its provider", () => {
@@ -22,6 +22,21 @@ test("every effort level of pi is accepted", () => {
 test("the bound and the time limit are whole numbers with a floor", () => {
   assert.deepEqual(parseConfig('{"maxChars":4000,"timeLimit":20}'), { ...DEFAULT_CONFIG, maxChars: 4_000, timeLimit: 20 });
   for (const [text, reason] of [['{"maxChars":3999}', /"maxChars"/], ['{"maxChars":"9000"}', /"maxChars"/], ['{"maxChars":9000.5}', /"maxChars"/], ['{"timeLimit":19}', /"timeLimit"/], ['{"timeLimit":null}', /"timeLimit"/]]) assert.throws(() => parseConfig(text), reason);
+});
+
+test("a switch is off unless the file says true, and takes no other value", () => {
+  assert.equal(parseConfig('{"resendStopped":true}').resendStopped, true);
+  assert.equal(parseConfig('{"resendStopped":false}').resendStopped, false);
+  for (const value of ["null", "1", '"true"', "[]"]) assert.throws(() => parseConfig(`{"resendStopped":${value}}`), /"resendStopped" must be true or false/);
+});
+
+test("a stopped request goes out again only where a file that reads says so", () => {
+  const file = join(mkdtempSync(join(tmpdir(), "deep-compact-")), "c.json");
+  assert.equal(resends(file), false);
+  for (const [text, want] of [['{"resendStopped":true}', true], ["{}", false], ["{", false], ['{"resendStopped":true,"efort":"high"}', false]]) {
+    writeFileSync(file, text);
+    assert.equal(resends(file), want, text);
+  }
 });
 
 test("a file that cannot be read is an error", () => {

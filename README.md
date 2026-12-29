@@ -125,7 +125,8 @@ Put these in `~/.pi/agent/deep-compact.json`. Every field is optional.
   "model": "provider/model-id",
   "effort": "high",
   "maxChars": 150000,
-  "timeLimit": 240
+  "timeLimit": 240,
+  "resendStopped": false
 }
 ```
 
@@ -135,6 +136,7 @@ Put these in `~/.pi/agent/deep-compact.json`. Every field is optional.
 | `effort` | `high` | `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` |
 | `maxChars` | `150000` | Characters of the whole summary, file lists included. At least 4000. A small window lowers it, see below |
 | `timeLimit` | `240` | Seconds that one compaction may take. At least 20 |
+| `resendStopped` | `false` | Send a request again that a content filter or a cyber policy alone stopped, see below |
 
 The summary takes at most 0.4 characters for each token of the session model's window, about a tenth of the window: 51,200
 characters at 128k tokens and 25,600 at 64k. From 375k tokens on, `maxChars` alone counts. A model that states no window counts
@@ -171,15 +173,17 @@ passed on to every request.
 
 - **An ordinary fault**, such as a rate limit or a cut connection: the request goes out up to three more times, then to the
   next model.
-- **A segment exceeds the context window of the model,** such as many long tool results of one answer: it goes to the next model with
-  room for it. Where there is none, it goes out once more at half its size, with both ends of each long text.
-- **A provider's content filter or its cyber policy alone stops the request:** the same words go out up to three more times,
-  then to the next model. Where stops have to stay, the request is sent once. A request that a model stopped at each of its
-  sends, and that no other model answered, is closed.
+- **A segment exceeds the context window of the model,** such as many long tool results of one answer: it goes to the next
+  model with room for it. Where there is none, it goes out once more at half its size, with both ends of each long text.
+- **A provider's content filter or its cyber policy alone stops the request:** the request is sent once, and stops stay for
+  the session, see below. With `resendStopped` set to `true`, the same words go out up to three more times, then to the next
+  model. Repeated sends of flagged text can count against your account, so read the terms of your provider first. A request
+  that a model stopped at each of its sends, and that no other model answered, is closed.
 - **Any other stop** closes the request at its first send, under every setting: a refusal, a guardrail, a second reason beside
   the two, a refusal that the provider's stream alone names, or a reason that does not read.
 - **What may be a stop** is sent once too: a short answer with no heading, or words of a stop in which the test of
-  `model-fallback.ts` reads none. The same conversation is not sent again, and a later one that has grown is.
+  `model-fallback.ts` reads none. It counts as a stop where stops have to stay. Elsewhere the same conversation is not sent
+  again, and a later one that has grown is.
 - **Behind a stopped turn of the session itself** no compaction sends a request until a later turn has an answer: a summary
   would send the turn's text again. A fault, an abort or a full context is no answer. `/tree` back to before that turn, with
   no summary of the branch left behind, or a new session leads on. The stop is read from the session's record. One that may go out again counts here only where stops
@@ -187,6 +191,8 @@ passed on to every request.
 - **Behind a stop that closes or has to stay,** no later compaction of the session, its source or its forks sends a request. Go
   on in a new session. `~/.pi/agent/deep-compact-stops.txt` lists these sessions by the id of their first entry.
 - **Where stops have to stay:** one of these is enough, and each is asked again at every send.
+  - `resendStopped` is not `true` in `deep-compact.json`, or that file does not read. This is the default. Setting it to `true`
+    also lets a session go on that such a stop ended, unless the stop closed it.
   - `PI_STOPS_STAY` is set to anything but an empty value or `0`, now or when the extension loaded.
   - `~/.pi/agent/stops-stay-dirs.txt`, or the file of that name in the directory of `PI_CODING_AGENT_DIR`, names, one a
     line, the directory of the session, that of the pi process, or one above either. The two differ where pi resumes a

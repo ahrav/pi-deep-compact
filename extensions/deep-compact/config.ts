@@ -11,16 +11,21 @@ export interface Config {
   maxChars: number;
   /** Seconds that one compaction may take. */
   timeLimit: number;
+  /** A request that a content filter or a cyber policy alone stopped may go out again. */
+  resendStopped: boolean;
 }
 
-export const DEFAULT_CONFIG: Config = { effort: "high", maxChars: 150_000, timeLimit: 240 };
+/** The switches of the config. Each is off unless the file says `true`. */
+const SWITCHES = ["resendStopped"] as const;
+
+export const DEFAULT_CONFIG: Config = { effort: "high", maxChars: 150_000, timeLimit: 240, resendStopped: false };
 
 /** Parses the text of deep-compact.json. Throws an error that names the wrong field. */
 export function parseConfig(text: string): Config {
   const value: unknown = JSON.parse(text);
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("expected a JSON object");
   const { model, effort, maxChars, timeLimit, ...rest } = value as Record<string, unknown>;
-  const unknown = Object.keys(rest)[0];
+  const unknown = Object.keys(rest).find((name) => !SWITCHES.some((known) => known === name));
   if (unknown !== undefined) throw new Error(`unknown field "${unknown}"`);
   const config: Config = { ...DEFAULT_CONFIG };
   if (effort !== undefined) {
@@ -35,6 +40,11 @@ export function parseConfig(text: string): Config {
   };
   number("maxChars", maxChars, 4_000);
   number("timeLimit", timeLimit, 20);
+  for (const name of SWITCHES) {
+    const given = rest[name] ?? false;
+    if (typeof given !== "boolean" || rest[name] === null) throw new Error(`"${name}" must be true or false`);
+    config[name] = given;
+  }
   if (model !== undefined) {
     // A model id can hold slashes, so the provider ends at the first one.
     const match = typeof model === "string" ? /^([^/]+)\/(.+)$/.exec(model) : null;
@@ -53,4 +63,13 @@ export function readConfig(path: string): Config {
     throw error;
   }
   return parseConfig(text);
+}
+
+/** True where the file lets a stopped request go out again. A file that does not read says no. */
+export function resends(path: string): boolean {
+  try {
+    return readConfig(path).resendStopped;
+  } catch {
+    return false;
+  }
 }

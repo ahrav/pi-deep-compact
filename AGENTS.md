@@ -40,7 +40,7 @@ Tests fail when one of these breaks.
 - Only a stop by the content filter or the cyber policy alone may go out again, see `again.ts`. Every other one is sent once, under every setting. The AWS client below pi sends no request again by itself, so each send here is one request there. One that a model stopped at each of its sends is closed where no other model answered.
 - Where stops stay, a stopped request is sent once, and no later compaction of the session, its source or its forks sends one. Doubt counts as a stop.
 - Behind a turn that a provider stopped, no compaction sends a request until a later turn has an answer, since a summary carries the turn's text. A fault, an abort or a full context is no answer. A stop that may go out again counts only where stops stay.
-- One source that says that stops stay is enough: the setting, the session's directory, the process's directory. Each is asked at the moment of a send, and one that stands and does not read says so too.
+- Stops stay unless `resendStopped` is `true` in a `deep-compact.json` that reads. Even then one source that says so is enough: the setting, the session's directory, the process's directory. Each is asked at the moment of a send, and one that stands and does not read says so too.
 - This extension is the one writer. A failure ends the compaction as pi's own failure does and leaves one entry, `compaction-cap`. The next automatic try comes at a tenth more context.
 - A cancelled compaction returns `{ cancel: true }`.
 - An empty answer is a failure.
