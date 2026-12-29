@@ -94,6 +94,23 @@ test("fourteen compactions of one session keep the summary inside its limit and 
   assert.ok(!last.summary.includes("full note of round 1\n"));
 });
 
+test("the agent opens a note that the summary leaves out, the ledger with its closed rules, and an old message", async () => {
+  const rounds = Array.from({ length: 24 }, (_, i) => [say(i + 1, i === 1 ? "The secret of round two is 4711." : (WORDS[i + 1] ?? "go on"), 120_000), { type: "compact" }]).flat();
+  const call = (args) => ({ type: "prompt", message: `CALL compaction_lookup ${JSON.stringify(args)}` });
+  const { failed, compactions, entries } = await session([...rounds, call({}), call({ id: "2.1" }), call({ id: "ledger" }), call({ search: "SECRET 4711" }), call({ id: "77.7" })], { config: { ledger: true, aging: true, lookup: true, maxChars: 4_000 }, settings: { compaction: { enabled: false, keepRecentTokens: 1 } } });
+  assert.deepEqual(failed, []);
+  const { summary } = compactions.at(-1);
+  assert.ok(summary.length <= 4_000 && !summary.includes("full note of round 2\n"));
+  assert.match(summary, /left out here for length: 1\.1 to .* Call compaction_lookup with such an id to read one\./);
+  const results = entries.filter((entry) => entry.type === "message" && entry.message.role === "toolResult").map(({ message }) => { assert.equal(message.isError, false, message.content[0].text); return message.content[0].text; });
+  assert.equal(results.length, 5);
+  assert.ok(results[0].includes("- ledger: ") && results[0].includes("- 2.1: notes on the messages from") && results[0].includes("- 24.1: "));
+  assert.ok(results[1].includes("full note of round 2"));
+  assert.ok(results[2].includes(`- rule [port] ${TEXTS.port2}`) && results[2].includes(`- rule [no-push] ${TEXTS.push}\n  closed by: "LIFT no-push"`));
+  assert.match(results[3], /\[\w{8}: user at .*\]\nThe secret of round two is 4711\./);
+  assert.match(results[4], /Nothing stands under the id "77\.7"/);
+});
+
 test("with the defaults fourteen compactions stay inside the limit too", async () => {
   const commands = Array.from({ length: 14 }, (_, i) => [say(i + 1, "go on", 120_000), { type: "compact" }]).flat();
   const { failed, compactions, requests } = await session(commands, { config: {}, settings: { compaction: { enabled: false, keepRecentTokens: 1 } } });

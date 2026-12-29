@@ -160,6 +160,8 @@ export interface FoldOptions {
   aged?: readonly Item[] | undefined;
   /** The number of this compaction in its branch. With it the notes get ids, and the details keep them. */
   ordinal?: number | undefined;
+  /** The name of the tool that opens the notes and the ledger, where the agent has one. */
+  tool?: string | undefined;
   /** Notes on stretches of this span that an earlier try finished. */
   held?: readonly Note[];
   /** Gets each note as it is finished, also where the compaction fails later. */
@@ -325,7 +327,7 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
     const { readFiles, modifiedFiles } = filesOf(preparation.fileOps, messages);
     const lists = fileLists({ readFiles, modifiedFiles }, maxChars * LISTS_SHARE);
     const whole = maxChars - (lists ? lists.length + 2 : 0);
-    const where = `They stand in ${options.sessionFile || "the session's file"}, in the last entry of type "compaction" under details.ledger.`;
+    const where = `They stand in ${options.sessionFile || "the session's file"}, in the last entry of type "compaction" under details.ledger.${options.tool ? ` Call ${options.tool} with the id "ledger" to read them.` : ""}`;
     const printed = () => (ledger ? printLedger(ledger.lines(), Math.floor(whole * LEDGER_SHARE), where) : "");
     // The ledger stands ahead of the parts and takes its room first.
     let room = whole - behindLedger(printed(), "").length;
@@ -377,7 +379,7 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
     room = whole - behindLedger(head, "").length;
     const leftOut = (gone: readonly Kept[]) => {
       const lost = omissions(gone.map(({ levels }) => levels.at(-1)).join("\n"), room / 4);
-      return [`- The notes on ${gone.length} older ${gone.length === 1 ? "stretch are" : "stretches are"} left out here for length: ${gone[0]?.id} to ${gone.at(-1)?.id}, messages from ${gone[0]?.from} to ${gone.at(-1)?.to} UTC. They stand in ${file}, in the entries of type "compaction" under details.notes.`, lost].filter(Boolean).join("\n\n");
+      return [`- The notes on ${gone.length} older ${gone.length === 1 ? "stretch are" : "stretches are"} left out here for length: ${gone[0]?.id} to ${gone.at(-1)?.id}, messages from ${gone[0]?.from} to ${gone.at(-1)?.to} UTC. They stand in ${file}, in the entries of type "compaction" under details.notes.${options.tool ? ` Call ${options.tool} with such an id to read one.` : ""}`, lost].filter(Boolean).join("\n\n");
     };
     const fits = (items: readonly Item[]) => joinParts(partsOf(items, leftOut).parts).length <= room;
     // The new notes stand whole. Of the earlier parts the newest stay whole too, and the oldest ones share what is left.

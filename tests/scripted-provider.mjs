@@ -55,7 +55,10 @@ export default function (pi) {
       const all = context.messages.filter((m) => m.role !== "system").slice(0, -1).map(textOf).join("\n");
       const text = writer ? write(last, all) : `${sections(last).join("\n- SUMMARY\n\n")}\n- SUMMARY ${++count}`;
       const usage = process.env.SCRIPTED_WINDOW ? { input: size, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: size + 5, cost } : { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost };
-      const message = { role: "assistant", content: [{ type: "text", text }], api: "scripted", provider: "scripted", model: model.id, usage, stopReason: fail ? "error" : "stop", timestamp: Date.now(), ...(fail ? { errorMessage: process.env.SCRIPTED_ERROR || "ValidationException: scripted refusal" } : {}) };
+      // The user can have the agent call a tool, with a line of its name and its arguments.
+      const call = kind === "agent" && context.messages.at(-1).role === "user" ? /^CALL (\w+) (.+)$/m.exec(last) : null;
+      const content = call ? [{ type: "toolCall", id: `call-${++count}`, name: call[1], arguments: JSON.parse(call[2]) }] : [{ type: "text", text }];
+      const message = { role: "assistant", content, api: "scripted", provider: "scripted", model: model.id, usage, stopReason: fail ? "error" : call ? "toolUse" : "stop", timestamp: Date.now(), ...(fail ? { errorMessage: process.env.SCRIPTED_ERROR || "ValidationException: scripted refusal" } : {}) };
       const stream = createAssistantMessageEventStream();
       const run = async () => {
         let end = message;
@@ -66,7 +69,7 @@ export default function (pi) {
           end = { ...message, content: [], stopReason: "error", errorMessage: error.message };
         }
         stream.push({ type: "start", partial: end });
-        stream.push(end.stopReason === "error" ? { type: "error", reason: "error", error: end } : { type: "done", reason: "stop", message: end });
+        stream.push(end.stopReason === "error" ? { type: "error", reason: "error", error: end } : { type: "done", reason: end.stopReason, message: end });
         stream.end();
       };
       // With a pace the agent takes longer for a turn than the writer for a note.

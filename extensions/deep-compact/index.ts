@@ -11,6 +11,7 @@ import { type Config, DEFAULT_CONFIG, readConfig } from "./config.ts";
 import { type Compaction, type Details, type FoldOptions, foldCompaction, formOf, joinParts, type Preparation, splitFileLists } from "./fold.ts";
 import { type Gate, heldOn, openGate } from "./gate.ts";
 import { type Line, ledgerAsPart, linesOf, withoutLedger } from "./ledger.ts";
+import { LOOKUP, registerLookup } from "./lookup.ts";
 import { followers, sender } from "./stops.ts";
 
 const STATUS_KEY = "deep-compact";
@@ -116,7 +117,9 @@ export default function deepCompact(pi: ExtensionAPI): void {
       maxChars,
       timeLimitMs: config.timeLimit * 1_000,
       earlier: [...former, ...earlier],
-      ...(config.aging && { aged: [...former.map((text) => ({ text, level: 0 })), ...aged], ordinal }),
+      ...(config.aging && { aged: [...former.map((text) => ({ text, level: 0 })), ...aged] }),
+      ...((config.aging || config.lookup) && { ordinal }),
+      ...(config.lookup && { tool: LOOKUP }),
       ledger: config.ledger ? ledger : undefined,
       sessionFile: ctx.sessionManager.getSessionFile() ?? "",
       stream: sender({ stream: (requested, context, options) => registry.streamSimple(requested, context, options), next: followers(getAgentDir(), registry.getAvailable()), stay: gate.stay, bar: gate.bar, beside }),
@@ -126,10 +129,12 @@ export default function deepCompact(pi: ExtensionAPI): void {
     return compaction;
   };
 
-  // The handlers that this needs run at every turn, so they are there only where the settings ask for them at the load.
+  // These handlers run at every turn, and the tool takes room in each request, so both are there only where the settings ask for them at the load.
   let ahead: ReturnType<typeof workAhead> | undefined;
   try {
-    if (readConfig(settingsFile()).ahead) {
+    const atLoad = readConfig(settingsFile());
+    if (atLoad.lookup) registerLookup(pi);
+    if (atLoad.ahead) {
       ahead = workAhead(pi, {
         elsewhere: (ctx) => eidnaraFolds({ ctx }),
         writer: (ctx) => {

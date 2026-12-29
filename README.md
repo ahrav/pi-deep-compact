@@ -129,7 +129,8 @@ Put these in `~/.pi/agent/deep-compact.json`. Every field is optional.
   "resendStopped": false,
   "ledger": false,
   "aging": false,
-  "ahead": false
+  "ahead": false,
+  "lookup": false
 }
 ```
 
@@ -143,6 +144,7 @@ Put these in `~/.pi/agent/deep-compact.json`. Every field is optional.
 | `ledger` | `false` | Keep rules, decisions and open items in a list whose lines no later summary rewrites, see "Switches that wait for the evaluation" |
 | `aging` | `false` | Shorten old notes with versions that were written along with them, see the same section |
 | `ahead` | `false` | Write notes while the agent works, and put the summary in place at the end of a turn, see the same section. Read when the extension loads |
+| `lookup` | `false` | Give the agent a tool that opens what the summary leaves out, see the same section. Read when the extension loads |
 
 The summary takes at most 0.4 characters for each token of the session model's window, about a tenth of the window: 51,200
 characters at 128k tokens and 25,600 at 64k. From 375k tokens on, `maxChars` alone counts. A model that states no window counts
@@ -249,6 +251,19 @@ Check once that your provider serves these requests from its cache. This makes t
 ```bash
 npm run cache-probe -- --model amazon-bedrock/global.anthropic.claude-opus-5-6
 ```
+
+### `lookup`
+
+The agent gets the tool `compaction_lookup`. It reads the session's file and changes nothing:
+
+- With an id such as `3.2` it opens the full notes on a stretch, with `ledger` the ledger and its closed lines, and with the id of
+  a message that message.
+- With words it finds the lines that hold all of them, in the ledger, the notes and the messages from before the last compaction.
+- With neither it lists the ids.
+
+One answer has up to 16,000 characters, and a longer text comes in pages. Notes have ids from the first compaction with `aging`
+or `lookup` on. With this tool a smaller `maxChars`, such as 40000 to 60000, is worth a test. Turn `ledger` on with it, so that
+the rules stay in the summary.
 
 ## When a request fails
 

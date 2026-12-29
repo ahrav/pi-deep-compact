@@ -8,6 +8,7 @@ messages stay.
 | `extensions/deep-compact/index.ts` | The `session_before_compact` handler: config, model, status |
 | `extensions/deep-compact/gate.ts` | What keeps a session from sending, the mark of a failure, the notes that stand in the session's file |
 | `extensions/deep-compact/ahead.ts` | Notes and summaries beside the agent, and requests that read its cache |
+| `extensions/deep-compact/lookup.ts` | The tool that opens notes, closed ledger lines and old messages |
 | `extensions/deep-compact/fold.ts` | Notes, time limit, the parts of the summary |
 | `extensions/deep-compact/spans.ts` | What of a message reaches the model, the segments, the notes that are held for a later try |
 | `extensions/deep-compact/ledger.ts` | The lines of the ledger, the changes to them, and their place in the summary |
