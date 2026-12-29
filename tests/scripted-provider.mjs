@@ -84,7 +84,9 @@ export default function (pi) {
       const kind = last.includes("Other writers write") ? "shorten" : !last.includes("Keep the rules of the work complete.") ? "agent" : last.includes("<first-words>") ? "live" : "notes";
       const size = Math.ceil(context.messages.reduce((sum, m) => sum + textOf(m).length, 0) / 4);
       const writer = process.env.SCRIPTED_WRITER && kind !== "agent";
-      const fail = process.env.SCRIPTED_FAIL && prompt.includes(process.env.SCRIPTED_FAIL);
+      // Bedrock takes a conversation with tool calls only beside the definition of a tool.
+      const bare = getCurrentTools(context.messages).length === 0 && context.messages.some((m) => m.role === "toolResult" || (Array.isArray(m.content) && m.content.some(({ type }) => type === "toolCall")));
+      const fail = bare || (process.env.SCRIPTED_FAIL && prompt.includes(process.env.SCRIPTED_FAIL));
       const all = context.messages.filter((m) => m.role !== "system").slice(0, -1).map(textOf).join("\n");
       // What the user said last, and the answers of tools behind it.
       const back = context.messages.toReversed().findIndex(({ role }) => role === "user");
@@ -95,7 +97,7 @@ export default function (pi) {
       const line = kind === "agent" && context.messages.at(-1).role === "user" ? /^CALL (\w+) (.+)$/m.exec(last) : null;
       const call = typeof played === "object" ? played : line && !process.env.SCRIPTED_EVAL ? { name: line[1], arguments: JSON.parse(line[2]) } : null;
       const content = call ? [{ type: "toolCall", id: `call-${++count}`, ...call }] : [{ type: "text", text }];
-      const message = { role: "assistant", content, api: "scripted", provider: "scripted", model: model.id, usage, stopReason: fail ? "error" : call ? "toolUse" : "stop", timestamp: Date.now(), ...(fail ? { errorMessage: process.env.SCRIPTED_ERROR || "ValidationException: scripted refusal" } : {}) };
+      const message = { role: "assistant", content, api: "scripted", provider: "scripted", model: model.id, usage, stopReason: fail ? "error" : call ? "toolUse" : "stop", timestamp: Date.now(), ...(fail ? { errorMessage: bare ? "Validation error: The toolConfig field must be defined when using toolUse and toolResult content blocks." : process.env.SCRIPTED_ERROR || "ValidationException: scripted refusal" } : {}) };
       const stream = createAssistantMessageEventStream();
       const run = async () => {
         let end = message;

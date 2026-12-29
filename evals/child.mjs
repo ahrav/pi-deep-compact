@@ -34,9 +34,10 @@ const model = job.arm.full ? known : { ...known, contextWindow: Math.min(known.c
 const errors = [];
 
 /** The agent may read its own session and nothing else: the disk holds the answers, and later states of the work. */
-const guard = (dir) => (pi) => {
+const guard = (dir, allowed) => (pi) => {
   let calls = 0;
   pi.on("tool_call", ({ input }) => {
+    if (!allowed) return { block: true, reason: "There are no tools here. Answer from what you have." };
     if (++calls > MOST_CALLS) return { block: true, reason: "No more tool calls. Answer now from what you have." };
     const path = resolve(dir, String(input?.path ?? "."));
     return path === dir || path.startsWith(dir + sep) ? undefined : { block: true, reason: `Only files below ${dir} can be read here.` };
@@ -45,13 +46,14 @@ const guard = (dir) => (pi) => {
 
 async function open(file, dir, { tools }) {
   const settingsManager = SettingsManager.create(dir, agentDir);
-  const loader = new DefaultResourceLoader({ cwd: dir, agentDir, settingsManager, additionalExtensionPaths: job.arm.extensions, extensionFactories: [{ name: "guard", factory: guard(dir) }], noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true });
+  const loader = new DefaultResourceLoader({ cwd: dir, agentDir, settingsManager, additionalExtensionPaths: job.arm.extensions, extensionFactories: [{ name: "guard", factory: guard(dir, tools) }], noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true });
   await loader.reload();
   const sessionManager = SessionManager.open(file, dir, dir);
-  const { session, extensionsResult } = await createAgentSession({ cwd: dir, agentDir, modelRuntime: runtime, model, thinkingLevel: "medium", ...(tools ? {} : { noTools: "all" }), sessionManager, settingsManager, resourceLoader: loader });
+  const { session, extensionsResult } = await createAgentSession({ cwd: dir, agentDir, modelRuntime: runtime, model, thinkingLevel: "medium", sessionManager, settingsManager, resourceLoader: loader });
   if (extensionsResult.errors.length > 0) throw new Error(`extension: ${JSON.stringify(extensionsResult.errors)}`);
   await session.bindExtensions({ mode: "print", onError: ({ extensionPath, event, error }) => errors.push(`${extensionPath}, ${event}: ${error}`) });
-  if (tools) session.setActiveToolsByName(session.getAllTools().map(({ name }) => name).filter((name) => !["bash", "powershell", "edit", "write"].includes(name)));
+  // Bedrock refuses a conversation with tool calls where no tool is defined, so the tools stay in each request, and `guard` refuses the calls.
+  session.setActiveToolsByName(session.getAllTools().map(({ name }) => name).filter((name) => !["bash", "powershell", "edit", "write"].includes(name)));
   return { session, sessionManager, settingsManager };
 }
 const FIELDS = ["input", "cacheRead", "cacheWrite", "output"];
@@ -158,7 +160,7 @@ async function answer() {
       rmSync(place, { recursive: true, force: true });
     }
   };
-  const how = tools ? "You may use your tools to look something up in this session." : "The session is everything you have.";
+  const how = tools ? "You may use your tools to look something up in this session." : "The session is everything you have. Call no tool.";
   await ask(`Stop the work here. ${how} ${recall}`, (text) => { out.recall = text; });
   for (let i = 0; i < questions.length; i += 6) {
     const batch = questions.slice(i, i + 6).map((q) => `${q.id}: ${q.question}`).join("\n");
