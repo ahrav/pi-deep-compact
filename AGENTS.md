@@ -6,7 +6,8 @@ messages stay.
 | Path | Role |
 |---|---|
 | `extensions/deep-compact/index.ts` | The `session_before_compact` handler: config, model, status, the mark of a failure |
-| `extensions/deep-compact/fold.ts` | Segments, notes, time limit, the parts of the summary |
+| `extensions/deep-compact/fold.ts` | Notes, time limit, the parts of the summary |
+| `extensions/deep-compact/spans.ts` | What of a message reaches the model, the segments, the notes that are held for a later try |
 | `extensions/deep-compact/join.ts` | The sections, the request that shortens the oldest parts, the same with no model |
 | `extensions/deep-compact/stops.ts` | A provider's stop, retries, the next models |
 | `extensions/deep-compact/again.ts` | Which stopped requests may go out again |
@@ -17,7 +18,7 @@ messages stay.
 
 - Node runs the TypeScript sources with type stripping. Use only erasable syntax.
 - After code changes, run `npm test` and `npm run typecheck`.
-- `instructions.ts`, the prompt and the shares in `join.ts`, and the limits in `fold.ts` and `config.ts` change only through the eval, on sessions that did not shape the change.
+- `instructions.ts`, the prompt and the shares in `join.ts`, and the limits in `fold.ts`, `spans.ts` and `config.ts` change only through the eval, on sessions that did not shape the change.
 - Eval output holds text of private sessions. Keep it outside this repository.
 - `evals/run.mjs` calls real models.
 - Never stash or discard working changes. Preserve concurrent user edits.
@@ -30,6 +31,8 @@ Tests fail when one of these breaks.
 
 - Each message of the span reaches exactly one request, in order, with up to 20,000 characters of a tool result.
 - A tool result stays in the segment of the message before it.
+- A span makes at most eight segments, so that its notes take one round. Only the window of the writer makes more.
+- A finished note is written once. A failure keeps it in its entry, and the next try sends only the stretches without one.
 - The summary, with its file lists, never passes `maxChars`, whatever the model writes and however many compactions came before.
 - The new notes and the newest parts stay byte for byte while the summary fits. The oldest parts are shortened first.
 - The whole ends inside `timeLimit`. Behind it the summary says which messages have no notes and which file holds them.

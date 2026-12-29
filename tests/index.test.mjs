@@ -163,6 +163,42 @@ test("a failure ends the compaction as pi's own, clears the status, and leaves o
   assert.deepEqual(s.entries, [{ type: "custom", customType: "compaction-cap", data: { stop: false, tokens: 1_000 } }]);
 });
 
+test("the next try behind a failure sends no stretch again that has its notes", async () => {
+  const big = (label) => user(`${label} ${"x".repeat(150_000)}`);
+  const labels = (requests) => requests.map(({ prompt }) => /\[User\]: ([A-Z]+) /.exec(prompt)[1]).sort();
+  const bad = { stopReason: "error", errorMessage: "ValidationException: bad request" };
+  const span = ["ONE", "TWO", "THREE", "FOUR", "FIVE", "SIX", "SEVEN", "EIGHT"].map(big);
+  const answer = (fails) => async (_, prompt) => {
+    const [label] = labels([{ prompt }]);
+    if (fails !== label) return `## Goal\n- ${label}`;
+    await new Promise((done) => setTimeout(done, 20));
+    return bad;
+  };
+  const first = setup(answer("SIX"));
+  assert.match(fails(await first.run({ preparation: preparation(span, { tokensBefore: 1_000 }) })), /bad request/);
+  assert.deepEqual(first.entries.map(({ data }) => [data.stop, data.tokens, data.notes.length]), [[false, 1_000, 7]]);
+  // The session has grown by a tenth, and the second try fails on the new stretch.
+  const grown = preparation([...span, big("NINE")], { tokensBefore: 1_200 });
+  const second = setup(answer("NINE"));
+  assert.match(fails(await second.run({ preparation: grown, branchEntries: first.entries })), /bad request/);
+  assert.deepEqual(labels(second.requests), ["NINE", "SIX"]);
+  const third = setup(answer());
+  const { summary } = (await third.run({ preparation: grown, branchEntries: [...first.entries, ...second.entries] })).compaction;
+  assert.deepEqual(labels(third.requests), ["NINE"]);
+  assert.deepEqual([...summary.matchAll(/^- ([A-Z]+)$/gm)].map(([, label]) => label), ["ONE", "TWO", "THREE", "FOUR", "FIVE", "SIX", "SEVEN", "EIGHT", "NINE"]);
+  // Other words behind /compact ask for other notes, and a compaction in between ends the claim of the old ones.
+  const focused = setup(answer());
+  await focused.run({ preparation: grown, branchEntries: second.entries, customInstructions: "ports" });
+  assert.equal(focused.requests.length, 8);
+  const later = setup(answer());
+  await later.run({ preparation: grown, branchEntries: [...second.entries, compaction({})] });
+  assert.equal(later.requests.length, 8);
+  // What a file holds under the name in another shape counts for nothing.
+  const odd = setup(answer());
+  await odd.run({ preparation: grown, branchEntries: [{ type: "custom", customType: "compaction-cap", data: { stop: false, tokens: 1, notes: [null, 5, { at: -1 }, { at: 0, count: 1, key: "k", text: 7 }, { at: 0, count: 1, key: "k", text: "x" }] } }] });
+  assert.equal(odd.requests.length, 8);
+});
+
 test("behind a failure the next try of its own comes at a tenth more, and /compact or an overflow tries at once", async () => {
   const mark = [{ type: "custom", customType: "compaction-cap", data: { stop: false, tokens: 1_000 } }];
   const s = setup(() => SUMMARY);

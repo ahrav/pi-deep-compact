@@ -6,26 +6,22 @@
  */
 import { randomUUID } from "node:crypto";
 import { normalizeContext, type Usage } from "@earendil-works/pi-ai";
-import { compact, convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
+import { compact } from "@earendil-works/pi-coding-agent";
 import { JOIN_RULES, NOTES } from "./instructions.ts";
 import { clip, GROUPS, joinPlainly, pick, shares, shortenPrompt, shortenTexts, tidy, wordsFor } from "./join.ts";
+import { keyOf, type Message, type Note, plan, sizer, widenToolResults } from "./spans.ts";
 import { Barred, Stopped, type Stream, TooLong } from "./stops.ts";
 
 type CompactArgs = Parameters<typeof compact>;
 export type Preparation = CompactArgs[0];
 export type Compaction = Awaited<ReturnType<typeof compact>>;
-type Message = Preparation["messagesToSummarize"][number];
 type FileOps = Preparation["fileOps"];
 
-/** Characters that pi's serializer keeps of one tool result message. */
-const PI_TOOL_RESULT_CHARS = 2_000;
-/** Characters of one tool result that reach the summarizer. */
-export const TOOL_RESULT_CHARS = 20_000;
-/** Serialized characters of one segment: about 85k tokens of agent transcript. */
-export const SEGMENT_CHARS = 200_000;
 const PARALLEL_REQUESTS = 8;
 /** Characters of the notes on one segment. One request writes them in about 90 seconds at 150 tokens a second. */
 const NOTE_CHARS = 50_000;
+/** Characters of notes that the shortest segment may have, where all notes together have room for it. */
+const LEAST_NOTE = 2_000;
 /** With an earlier checkpoint, the share of the summary's length that all new notes may take. */
 export const NEW_SHARE = 0.6;
 /** With an earlier checkpoint, the share of the time limit that the notes may use. Its shortening has the rest. */
@@ -41,94 +37,6 @@ const SETTLE_MS = 1_500;
 const rank = (stop: Stopped) => (stop instanceof Barred ? 0 : ["again", "doubt", "closed"].indexOf(stop.kind) + 1);
 /** The share of the summary that pi's file lists may take. */
 const LISTS_SHARE = 0.1;
-
-/**
- * The end of a slice of at most `size` characters from `start`: behind the last line end in its second half, else behind the
- * last space there. A slice with neither takes its full size and keeps a surrogate pair whole.
- */
-function sliceEnd(text: string, start: number, size: number): number {
-  const end = start + size;
-  if (end >= text.length) return text.length;
-  for (const mark of ["\n", " "]) {
-    const at = text.lastIndexOf(mark, end - 1);
-    if (at >= start + size / 2) return at + 1;
-  }
-  const unit = text.charCodeAt(end - 1);
-  return unit >= 0xd800 && unit <= 0xdbff ? end - 1 : end;
-}
-
-/** Both ends of a text of more than `most` characters, with a line between them that says how much is left out. An error stands at the end as a rule. */
-function bothEnds(text: string, most: number): string {
-  if (text.length <= most) return text;
-  const half = Math.floor(most / 2);
-  const head = text.slice(0, sliceEnd(text, 0, half));
-  let from = text.length - half;
-  const starts = ["\n", " "].map((mark) => text.indexOf(mark, from - 1) + 1);
-  const start = starts.find((at) => at > 0 && at <= from + half / 2);
-  const unit = text.charCodeAt(from);
-  from = start ?? (unit >= 0xdc00 && unit <= 0xdfff ? from + 1 : from);
-  return `${head}${head.endsWith("\n") ? "" : "\n"}[... ${from - head.length} characters left out here ...]\n${text.slice(from)}`;
-}
-
-/** The message with a line of text in the place of each image, since pi's serializer passes images over. */
-function markImages(message: Message): Message {
-  if (!("content" in message) || !Array.isArray(message.content)) return message;
-  const content: readonly { type: string; mimeType?: string }[] = message.content;
-  if (!content.some(({ type }) => type === "image")) return message;
-  return { ...message, content: content.map((block) => (block.type === "image" ? { type: "text", text: `\n[An image stands here (${block.mimeType ?? "unknown type"}). Its content is not in this text.]\n` } : block)) } as Message;
-}
-
-/**
- * Splits each long tool result into messages short enough for pi's serializer to keep whole. Of a result longer than
- * TOOL_RESULT_CHARS both ends stay. An image, of a tool or of the user, leaves a line that names it.
- */
-export function widenToolResults(messages: readonly Message[]): Message[] {
-  return messages.flatMap((message): Message[] => {
-    const marked = markImages(message);
-    if (marked.role !== "toolResult") return [marked];
-    const text = marked.content.map((block) => (block.type === "text" ? block.text : "")).join("");
-    if (text.length <= PI_TOOL_RESULT_CHARS) return [marked];
-    const kept = bothEnds(text, TOOL_RESULT_CHARS);
-    const pieces: Message[] = [];
-    for (let start = 0, end = 0; start < kept.length; start = end) {
-      end = sliceEnd(kept, start, PI_TOOL_RESULT_CHARS);
-      pieces.push({ ...marked, content: [{ type: "text", text: kept.slice(start, end) }] });
-    }
-    return pieces;
-  });
-}
-
-/**
- * Cuts messages into chronological segments of at most `limit` serialized characters. A message and the tool
- * results behind it stay together, so a group longer than the limit forms a segment of its own.
- */
-export function segment(messages: readonly Message[], limit: number): Message[][] {
-  const segments: Message[][] = [];
-  let current: Message[] = [];
-  let size = 0;
-  let start = 0;
-  while (start < messages.length) {
-    let end = start + 1;
-    while (messages[end]?.role === "toolResult") end++;
-    const group = messages.slice(start, end);
-    const groupSize = serializeConversation(convertToLlm(group)).length;
-    if (current.length > 0 && size + groupSize > limit) {
-      segments.push(current);
-      current = [];
-      size = 0;
-    }
-    current.push(...group);
-    size += groupSize;
-    start = end;
-  }
-  if (current.length > 0) segments.push(current);
-  return segments;
-}
-
-/** Keeps a segment and its answer inside the summarizer's window. A virtual model can state a window of 0. */
-export function segmentLimit(contextWindow: number): number {
-  return !contextWindow ? SEGMENT_CHARS : Math.min(SEGMENT_CHARS, Math.floor(contextWindow * 1.2));
-}
 
 const noFiles = (): FileOps => ({ read: new Set(), written: new Set(), edited: new Set() });
 
@@ -236,6 +144,10 @@ export interface FoldOptions {
   earlier?: readonly string[];
   /** The session's file, named where a stretch has no notes. */
   sessionFile?: string;
+  /** Notes on stretches of this span that an earlier try finished. */
+  held?: readonly Note[];
+  /** Gets each note as it is finished, also where the compaction fails later. */
+  onNote?: (note: Note) => void;
   onProgress?: (done: number, count: number) => void;
 }
 
@@ -251,9 +163,11 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
   const parts = options.earlier ?? [];
   const earlier = parts.length > 0;
   const end = Date.now() + options.timeLimitMs - MARGIN_MS;
-  const messages = widenToolResults([...preparation.messagesToSummarize, ...preparation.turnPrefixMessages]);
-  const segments = segment(messages, segmentLimit(model.contextWindow));
-  if (segments.length === 0) throw new Error("there is nothing to summarize");
+  const messages = [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages];
+  if (messages.length === 0) throw new Error("there is nothing to summarize");
+  // The words of the user shape each note, so notes under other words do not count.
+  const form = focus ?? "";
+  const stretches = plan(messages, options.held ?? [], { form, contextWindow: model.contextWindow, most: PARALLEL_REQUESTS, sizeOf: sizer() });
 
   // One failed request makes the compaction fail, so it also stops the others.
   const failure = new AbortController();
@@ -290,17 +204,17 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
   };
 
   const lines = focus ? `\nThe user also asks: ${focus}` : "";
-  const summarizeAt = (level: CompactArgs[6], part: Message[], until: number, limit: number) =>
+  const summarizeAt = (level: CompactArgs[6], part: readonly Message[], until: number, limit: number) =>
     ask(until, async (signal) => {
       const instructions = `${NOTES(wordsFor(limit))}${lines}`;
       const result = await compact(
-        { ...preparation, settings: { ...preparation.settings, reserveTokens: Math.max(preparation.settings.reserveTokens, RESERVE_TOKENS) }, messagesToSummarize: part, turnPrefixMessages: [], isSplitTurn: false, previousSummary: undefined, fileOps: noFiles() },
+        { ...preparation, settings: { ...preparation.settings, reserveTokens: Math.max(preparation.settings.reserveTokens, RESERVE_TOKENS) }, messagesToSummarize: widenToolResults(part), turnPrefixMessages: [], isSplitTurn: false, previousSummary: undefined, fileOps: noFiles() },
         model, undefined, undefined, instructions, signal, level, options.stream, undefined, { enabled: false, maxRetries: 0, baseDelayMs: 0 },
       );
       return { text: result.summary, usage: result.usage };
     });
   /** An answer that reached the output limit gets one more try at half the length and low effort. */
-  const summarize = async (part: Message[], until: number, limit: number) => {
+  const summarize = async (part: readonly Message[], until: number, limit: number) => {
     try {
       return await summarizeAt(effort, part, until, limit);
     } catch (error) {
@@ -356,23 +270,30 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
     const { readFiles, modifiedFiles } = filesOf(preparation.fileOps);
     const lists = fileLists({ readFiles, modifiedFiles }, maxChars * LISTS_SHARE);
     const room = maxChars - (lists ? lists.length + 2 : 0);
-    const results: { text: string; cut: boolean }[] = [];
     const until = earlier ? Date.now() + (end - Date.now()) * NOTES_TIME : end;
-    const length = Math.min(NOTE_CHARS, Math.floor((room * (earlier ? NEW_SHARE : 1)) / segments.length));
-    let next = 0;
-    let done = 0;
-    onProgress?.(0, segments.length);
+    // The length of the notes follows the length of their stretch.
+    const budget = Math.floor(room * (earlier ? NEW_SHARE : 1));
+    const least = Math.min(LEAST_NOTE, budget / (2 * stretches.length));
+    const total = stretches.reduce((sum, { size }) => sum + size, 0) || 1;
+    const lengthOf = (size: number) => Math.min(NOTE_CHARS, Math.floor(least + ((budget - least * stretches.length) * size) / total));
+    const results = stretches.map(({ held }) => ({ text: held ?? "", cut: false }));
+    const waiting = stretches.map((stretch, index) => ({ ...stretch, index })).filter(({ held }) => held === undefined);
+    let done = stretches.length - waiting.length;
+    onProgress?.(done, stretches.length);
     const worker = async (): Promise<void> => {
-      for (let index = next++; index < segments.length; index = next++) {
-        results[index] = await summarize(segments[index] ?? [], until, length);
-        onProgress?.(++done, segments.length);
+      for (let stretch = waiting.shift(); stretch; stretch = waiting.shift()) {
+        const { at, messages: part, size, index } = stretch;
+        const result = await summarize(part, until, lengthOf(size));
+        results[index] = result;
+        if (!result.cut) options.onNote?.({ at, count: part.length, key: keyOf(part, form), text: result.text });
+        onProgress?.(++done, stretches.length);
       }
     };
-    await Promise.all(Array.from({ length: Math.min(PARALLEL_REQUESTS, segments.length) }, worker));
+    await Promise.all(Array.from({ length: Math.min(PARALLEL_REQUESTS, waiting.length) }, worker));
     if (results.every(({ text }) => !text)) throw new Error("no summary came inside the time limit");
 
     const notes = results.map(({ text, cut }, index) => {
-      const part = segments[index] ?? [];
+      const part = stretches[index]?.messages ?? [];
       const span = `messages from ${time(part[0])} to ${time(part.at(-1))} UTC`;
       const lost = `${LOST}${span} here. ${options.sessionFile ? `Those messages stand in ${options.sessionFile}.` : ""}`.trim();
       return { label: `${index + 1} of ${results.length}, ${span}`, text: [text, cut ? lost : ""].filter(Boolean).join("\n\n") };

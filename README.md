@@ -149,10 +149,11 @@ passed on to every request.
 
 ## How it works
 
-1. The messages to summarize are cut into segments of at most 200,000 characters, about 85k tokens. A tool result stays
-   with its call.
-2. Each segment goes to the model in a request of its own, up to eight at a time, with pi's summary prompt and added
-   instructions. They ask for every standing rule with its exact words and source, every decision and abandoned approach
+1. The messages to summarize are cut into at most eight segments of even length, about 200,000 characters or 85k tokens each,
+   and longer ones where the span needs it. A tool result stays with its call. Only a writer whose window is too small for
+   such a segment gets more than eight.
+2. Each segment goes to the model in a request of its own, all at the same time, with pi's summary prompt and added
+   instructions. The length that a request may write follows the length of its segment. They ask for every standing rule with its exact words and source, every decision and abandoned approach
    with its reason, and every open item.
 3. Up to 20,000 characters of each tool result reach the model. Pi's own compaction sends 2,000, so a rule further down a
    brief or a skill file is lost there. Of a longer result both ends stay, cut at line ends, since a log has its error at the
@@ -196,7 +197,8 @@ passed on to every request.
 - **The next models** are the words `provider/model` of `FILTER_RECOVERY_ORDER`, else the model ids in the JSON list
   `~/.pi/agent/extensions/model-ladder.json`. Without either, a request stays on its own model.
 - **When no model answers,** the compaction ends as failed, the session goes on with its messages, and pi writes no summary
-  of its own. The next automatic try comes when the context has grown by a tenth. `/compact` tries at once.
+  of its own. The next automatic try comes when the context has grown by a tenth. `/compact` tries at once. Notes that were
+  finished by then stay in the session's file, and the next try sends only the stretches that have none.
 - **When you cancel,** no summary is written. A stop that arrives with the cancel is still noted where stops have to stay.
 
 ## With other extensions

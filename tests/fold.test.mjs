@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import fc from "fast-check";
-import { addUsage, fileLists, foldCompaction, joinParts, NEW_SHARE, SEGMENT_CHARS, segment, segmentLimit, splitFileLists, TOOL_RESULT_CHARS, widenToolResults } from "../extensions/deep-compact/fold.ts";
+import { addUsage, fileLists, foldCompaction, joinParts, NEW_SHARE, splitFileLists } from "../extensions/deep-compact/fold.ts";
 import { GROUPS, joinPlainly, pick, tidy } from "../extensions/deep-compact/join.ts";
+import { keyOf, plan, SEGMENT_CHARS, segment, segmentLimit, sizer, TOOL_RESULT_CHARS, widenToolResults } from "../extensions/deep-compact/spans.ts";
 import { Stopped, sender } from "../extensions/deep-compact/stops.ts";
 import { assistant, bedrockPayload, files, MODEL, preparation, promptOf, result, scriptedStream, serialize, usage, user } from "./support.mjs";
 
@@ -145,6 +146,8 @@ test("file lists split from the end of a summary and nowhere else", () => {
 
 const options = (stream, more = {}) => ({ model: MODEL, effort: "high", maxChars: 40_000, timeLimitMs: 60_000, stream, ...more });
 const big = (label) => user(`${label} ${"x".repeat(150_000)}`);
+/** A window in which each `big` message needs a segment of its own, so that a span can make more than eight. */
+const NARROW = { ...MODEL, contextWindow: 130_000 };
 const labelOf = (prompt) => /\[User\]: ([A-Z]+) /.exec(prompt)?.[1];
 const isShort = (prompt) => prompt.startsWith("<checkpoint>");
 const HEADINGS = GROUPS.flatMap((group) => group.headings);
@@ -402,7 +405,7 @@ test("a stop at the time limit ends the compaction, and nothing is shortened beh
 
 test("no request for notes starts behind their time", async () => {
   const { stream, requests } = scriptedStream((i, prompt, signal) => (isShort(prompt) ? both(i, prompt) : slow("## Goal\n- x")(i, prompt, signal)));
-  await foldCompaction(preparation(Array.from({ length: 20 }, () => big("A"))), options(stream, { timeLimitMs: 6_000 }));
+  await foldCompaction(preparation(Array.from({ length: 20 }, () => big("A"))), options(stream, { timeLimitMs: 6_000, model: NARROW }));
   assert.equal(requests.filter((r) => !isShort(r.prompt)).length, 8);
 });
 
@@ -511,9 +514,54 @@ test("every stretch with no notes is named", async () => {
 test("at most eight requests run at once", async () => {
   let running = 0, peak = 0;
   const { stream, requests } = scriptedStream(async (i, prompt) => { peak = Math.max(peak, ++running); await new Promise((done) => setTimeout(done, 5)); running--; return both(i, prompt); });
-  await foldCompaction(preparation(Array.from({ length: 20 }, () => big("A"))), options(stream));
+  await foldCompaction(preparation(Array.from({ length: 20 }, () => big("A"))), options(stream, { model: NARROW }));
   assert.equal(requests.length, 20);
   assert.equal(peak, 8);
+});
+
+test("a long span makes at most eight even segments, so its notes take one round", async () => {
+  // About 750,000 tokens of transcript: nine segments of 200,000 characters.
+  const span = Array.from({ length: 170 }, (_, i) => user(`${i} ${"x".repeat(10_000)}`));
+  const { stream, requests } = scriptedStream(both);
+  await foldCompaction(preparation(span), options(stream, { maxChars: 150_000 }));
+  assert.equal(segment(span, SEGMENT_CHARS).length, 9);
+  assert.equal(requests.length, 8);
+  const sizes = requests.map((r) => r.prompt.length);
+  assert.ok(Math.max(...sizes) - Math.min(...sizes.slice(0, -1)) <= 10_100, sizes.join(" "));
+  assert.ok(Math.max(...sizes) < 1.1 * (170 * 10_000) / 8 + 10_000);
+});
+
+test("a plan holds each message once and in order, takes a held note only for its own text, and keeps to its number of segments", () => {
+  const short = fc.array(message, { minLength: 1, maxLength: 25 });
+  fc.assert(fc.property(short, short, fc.integer({ min: 1, max: 6_000 }), fc.array(fc.boolean(), { maxLength: 25 }), (span, later, limit, keep) => {
+    const form = "f", given = { form, contextWindow: 0, most: 3, sizeOf: sizer() };
+    let at = 0;
+    const held = segment(span, limit).map((messages) => ({ at: (at += messages.length) - messages.length, count: messages.length, key: keyOf(messages, form), text: `note ${at}` })).filter((_, i) => keep[i]);
+    // The session has grown since, and the new messages begin with no tool result.
+    const grown = [...span, user("next"), ...later];
+    const parts = plan(grown, held, given);
+    assert.deepEqual(parts.flatMap(({ messages }) => messages), grown);
+    assert.deepEqual(parts.map((part) => part.at), parts.map((_, i) => parts.slice(0, i).reduce((sum, { messages }) => sum + messages.length, 0)));
+    assert.deepEqual(parts.filter((part) => part.held).map((part) => part.held), held.map(({ text }) => text));
+    const bare = parts.filter((part) => part.held === undefined);
+    const runs = bare.filter((part) => { const i = parts.indexOf(part); return i === 0 || parts[i - 1].held !== undefined; });
+    assert.ok(bare.length <= Math.max(3, runs.length), `${bare.length} segments`);
+    // Under another form, or behind a change of the text, no note is taken.
+    assert.ok(plan(grown, held, { ...given, form: "g" }).every((part) => part.held === undefined));
+    const other = grown.map((m) => (m.role === "user" ? user(`${m.content}!`) : m));
+    for (const part of plan(other, held, given)) if (part.held) assert.ok(part.messages.every((m) => m.role !== "user"));
+  }), { numRuns: 200 });
+});
+
+test("the length of the notes follows the length of their stretch", async () => {
+  const { stream, requests } = scriptedStream(both);
+  const held = [user(`HELD ${"x".repeat(100_000)}`)];
+  const note = { at: 0, count: 1, key: keyOf(held, ""), text: NOTE("HELD") };
+  // A long stretch, and behind a held note a short one.
+  await foldCompaction(preparation([...held, user("tail")]), options(stream, { held: [note], maxChars: 40_000 }));
+  const words = (prompt) => Number(/Write no more than (\d+) words/.exec(prompt)[1]);
+  assert.equal(requests.length, 1);
+  assert.ok(words(requests[0].prompt) >= 2_000 / 6 - 1 && words(requests[0].prompt) < 400, String(words(requests[0].prompt)));
 });
 
 test("every message of the span reaches exactly one request, whole up to the cap", async () => {
@@ -551,7 +599,7 @@ test("an empty span rejects", async () => {
 
 test("one failure aborts the requests that still run and starts no other", async () => {
   const { stream, requests } = scriptedStream((_, prompt) => (labelOf(prompt) === "BAD" ? { stopReason: "error", errorMessage: "ValidationException: bad request" } : new Promise(() => {})));
-  await assert.rejects(foldCompaction(preparation([big("BAD"), ...Array.from({ length: 12 }, () => big("OK"))]), options(stream)));
+  await assert.rejects(foldCompaction(preparation([big("BAD"), ...Array.from({ length: 12 }, () => big("OK"))]), options(stream, { model: NARROW })));
   await new Promise((done) => setTimeout(done, 10));
   assert.equal(requests.length, 8);
   assert.ok(requests.every((r) => r.options.signal.aborted));

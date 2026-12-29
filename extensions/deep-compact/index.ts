@@ -7,12 +7,13 @@ import { join } from "node:path";
 import { type CompactionEntry, type ExtensionAPI, type ExtensionContext, getAgentDir, type SessionBeforeCompactEvent, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { type Config, DEFAULT_CONFIG, readConfig } from "./config.ts";
 import { type Compaction, type Details, foldCompaction, joinParts, type Preparation, splitFileLists } from "./fold.ts";
+import type { Note } from "./spans.ts";
 import { Barred, followers, isListed, type Kind, list, Stopped, sender, stopsStay, turnStopped } from "./stops.ts";
 
 const STATUS_KEY = "deep-compact";
 /** The entry that a failure leaves in the session. An older bounded writer of summaries left the same one. */
 const ENTRY = "compaction-cap";
-type Failure = { stop: boolean; kind?: Kind; tokens: number };
+type Failure = { stop: boolean; kind?: Kind; tokens: number; notes?: Note[] };
 /** Characters of summary for each token of the session's window, so that a full summary takes about a tenth of the window. */
 const WINDOW_CHARS = 0.4;
 /** The window of a model that states none, such as a virtual one. */
@@ -41,6 +42,10 @@ export function readEarlier(event: Pick<SessionBeforeCompactEvent, "preparation"
   const known = parts.length > 0 && (joined === body.trim() || (text.startsWith(joined) && /^\s*<(?:read|modified)-files>\n/.test(text.slice(joined.length))));
   return { preparation: { ...preparation, fileOps }, earlier: known ? parts : whole ? [whole] : [] };
 }
+
+/** The finished notes that a failure left. An entry of the session's file can hold anything, so each field is looked at. */
+const notesOf = (value: unknown): Note[] =>
+  (Array.isArray(value) ? value : []).filter((note): note is Note => typeof note === "object" && note !== null && Number.isInteger(note.at) && note.at >= 0 && Number.isInteger(note.count) && typeof note.key === "string" && typeof note.text === "string" && note.text !== "");
 
 /** Pi reads `summary` inside its own try, so this error ends the compaction as pi's own failure with this text. */
 const failed = (text: string) => ({
@@ -124,6 +129,8 @@ export default function deepCompact(pi: ExtensionAPI): void {
       else warn(`model ${config.model.provider}/${config.model.id} is not available. Using the session's model.`);
     }
     if (!model) return;
+    // The next try takes the notes that this one finishes, and those that it took itself.
+    const notes = notesOf(last?.notes);
     try {
       const { preparation, earlier } = readEarlier(event);
       const compaction = await foldCompaction(preparation, {
@@ -135,6 +142,8 @@ export default function deepCompact(pi: ExtensionAPI): void {
         ...(event.customInstructions ? { focus: event.customInstructions } : {}),
         earlier,
         sessionFile: ctx.sessionManager.getSessionFile() ?? "",
+        held: [...notes],
+        onNote: (note) => notes.push(note),
         stream: sender({
           stream: (requested, context, options) => registry.streamSimple(requested, context, options),
           next: followers(agentDir, ctx.modelRegistry.getAvailable()),
@@ -159,7 +168,7 @@ export default function deepCompact(pi: ExtensionAPI): void {
           // The entry below holds the stop for this session.
         }
         try {
-          pi.appendEntry(ENTRY, { stop, ...(stop && { kind: error.kind }), tokens: tokensBefore } satisfies Failure);
+          pi.appendEntry(ENTRY, { stop, ...(stop && { kind: error.kind }), tokens: tokensBefore, ...(notes.length > 0 && { notes }) } satisfies Failure);
         } catch {
           // The end below stands where the session takes no entry.
         }
