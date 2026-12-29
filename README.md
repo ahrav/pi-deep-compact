@@ -171,6 +171,8 @@ passed on to every request.
 
 - **An ordinary fault**, such as a rate limit or a cut connection: the request goes out up to three more times, then to the
   next model.
+- **A segment exceeds the context window of the model,** such as many long tool results of one answer: it goes to the next model with
+  room for it. Where there is none, it goes out once more at half its size, with both ends of each long text.
 - **A provider's content filter or its cyber policy alone stops the request:** the same words go out up to three more times,
   then to the next model. Where stops have to stay, the request is sent once. A request that a model stopped at each of its
   sends, and that no other model answered, is closed.

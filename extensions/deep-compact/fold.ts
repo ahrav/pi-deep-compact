@@ -9,8 +9,8 @@ import { normalizeContext, type Usage } from "@earendil-works/pi-ai";
 import { compact } from "@earendil-works/pi-coding-agent";
 import { JOIN_RULES, NOTES } from "./instructions.ts";
 import { clip, GROUPS, joinPlainly, pick, shares, shortenPrompt, shortenTexts, tidy, wordsFor } from "./join.ts";
-import { keyOf, type Message, type Note, plan, sizer, widenToolResults } from "./spans.ts";
-import { Barred, Stopped, type Stream, TooLong } from "./stops.ts";
+import { keyOf, type Message, type Note, plan, shrink, sizer, type Stretch, widenToolResults, windowLimit } from "./spans.ts";
+import { Barred, Stopped, type Stream, TooLarge, TooLong } from "./stops.ts";
 
 type CompactArgs = Parameters<typeof compact>;
 export type Preparation = CompactArgs[0];
@@ -208,18 +208,30 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
     ask(until, async (signal) => {
       const instructions = `${NOTES(wordsFor(limit))}${lines}`;
       const result = await compact(
-        { ...preparation, settings: { ...preparation.settings, reserveTokens: Math.max(preparation.settings.reserveTokens, RESERVE_TOKENS) }, messagesToSummarize: widenToolResults(part), turnPrefixMessages: [], isSplitTurn: false, previousSummary: undefined, fileOps: noFiles() },
+        { ...preparation, settings: { ...preparation.settings, reserveTokens: Math.max(preparation.settings.reserveTokens, RESERVE_TOKENS) }, messagesToSummarize: [...part], turnPrefixMessages: [], isSplitTurn: false, previousSummary: undefined, fileOps: noFiles() },
         model, undefined, undefined, instructions, signal, level, options.stream, undefined, { enabled: false, maxRetries: 0, baseDelayMs: 0 },
       );
       return { text: result.summary, usage: result.usage };
     });
-  /** An answer that reached the output limit gets one more try at half the length and low effort. */
-  const summarize = async (part: readonly Message[], until: number, limit: number) => {
-    try {
-      return await summarizeAt(effort, part, until, limit);
-    } catch (error) {
-      if (!(error instanceof TooLong)) throw error;
-      return await summarizeAt("low", part, until, Math.floor(limit / 2));
+  /**
+   * The notes on one stretch. An answer that reached the output limit gets one more try at half the length and low effort. A
+   * text that exceeds the context window gets one more try at half its size.
+   */
+  const summarize = async ({ messages: stretch, size }: Stretch, until: number, limit: number) => {
+    let part = widenToolResults(stretch);
+    let level = effort;
+    let length = limit;
+    const seen = new Set<unknown>();
+    for (;;) {
+      try {
+        return await summarizeAt(level, part, until, length);
+      } catch (error) {
+        const kind = error instanceof TooLong ? TooLong : error instanceof TooLarge ? TooLarge : undefined;
+        if (!kind || seen.has(kind)) throw error;
+        seen.add(kind);
+        if (kind === TooLong) [level, length] = ["low", Math.floor(limit / 2)];
+        else part = shrink(stretch, Math.min(size, windowLimit(model.contextWindow)) / 2);
+      }
     }
   };
 
@@ -283,7 +295,7 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
     const worker = async (): Promise<void> => {
       for (let stretch = waiting.shift(); stretch; stretch = waiting.shift()) {
         const { at, messages: part, size, index } = stretch;
-        const result = await summarize(part, until, lengthOf(size));
+        const result = await summarize(stretch, until, lengthOf(size));
         results[index] = result;
         if (!result.cut) options.onNote?.({ at, count: part.length, key: keyOf(part, form), text: result.text });
         onProgress?.(++done, stretches.length);

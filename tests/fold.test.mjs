@@ -415,6 +415,28 @@ test("notes that reach the output limit are asked for once more, at half the len
   assert.deepEqual(requests.map((r) => [Number(/Write no more than (\d+) words/.exec(r.prompt)[1]), r.options.reasoning]), [[1_000, "high"], [500, "low"]]);
 });
 
+test("a stretch that exceeds the context window goes out once more at half its size, with both ends of its long texts", async () => {
+  const full = { stopReason: "error", errorMessage: "prompt is too long: 260000 tokens > 200000 maximum" };
+  const window = { ...MODEL, contextWindow: 200_000 };
+  // One answer with fifteen calls is one group, and no cut parts it.
+  const calls = Array.from({ length: 15 }, (_, i) => `c${i}`);
+  const results = [assistant("", calls), ...calls.map((id) => result(`FIRST${id} ${"tool line\n".repeat(1_900)}LAST${id}`, id))];
+  const typed = [user(`GO ${"typed line\n".repeat(30_000)}THE END`)];
+  for (const [span, ends] of [[results, calls.flatMap((id) => [`FIRST${id}`, `LAST${id}`])], [typed, ["THE END"]]]) {
+    const { stream, requests } = scriptedStream((i, prompt) => (i === 0 ? full : both(i, prompt)));
+    const notes = [];
+    const out = await foldCompaction(preparation(span), options(sender({ stream }), { model: window, onNote: (note) => notes.push(note) }));
+    assert.equal(requests.length, 2);
+    assert.ok(requests[1].prompt.length < requests[0].prompt.length / 2 + 6_000, `${requests[0].prompt.length} ${requests[1].prompt.length}`);
+    for (const end of ends) assert.ok(requests[1].prompt.includes(end), end);
+    assert.equal(out.summary, NOTE(span === typed ? "GO" : "short"));
+    assert.equal(notes[0].key, keyOf(span, ""));
+  }
+  const { stream, requests } = scriptedStream(() => full);
+  await assert.rejects(foldCompaction(preparation(results), options(sender({ stream }), { model: window })), /too long/);
+  assert.equal(requests.length, 2);
+});
+
 test("a request to shorten gives its own sections alone, and one that leaves a section out is made from the parts", async () => {
   const all = HEADINGS.map((heading) => `${heading}\n- all`).join("\n\n"), earlier = [old("A", 60_000)];
   const everything = scriptedStream((i, prompt) => (isShort(prompt) ? all : both(i, prompt)));

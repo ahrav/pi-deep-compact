@@ -34,6 +34,9 @@ export class Barred extends Stopped {}
 /** The answer reached the model's output limit. */
 export class TooLong extends Error {}
 
+/** The request exceeds the context window of the model, so the same text goes to no model of that size again. */
+export class TooLarge extends Error {}
+
 /** The words of a provider's stop in an error text or in a raw stop reason. */
 const STOP = new RegExp(
   "stopped by the provider|content.{0,3}filter|usage[^a-z0-9]*polic|safeguard|" +
@@ -306,6 +309,7 @@ export interface SenderOptions {
  *   Where a model stopped it at each send and no other model answered, it is closed.
  * - An ordinary fault, such as a limit or a cut connection: up to three more times with a growing wait, then the next model.
  * - An answer that ends on its length: `TooLong`, so that the caller asks for less.
+ * - A request that exceeds the context window: the next model with room for it, then `TooLarge`, so that the caller sends less.
  * - Any other failure: the next model.
  *
  * Behind an abort the answer is what the model had written by then.
@@ -326,6 +330,7 @@ export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_0
     const size = context.messages.reduce((sum, { content }) => sum + (typeof content === "string" ? content.length : content.reduce((n, part) => n + ("text" in part ? part.text.length : 0), 0)), 0);
     const roomy = next.filter((model) => (model.id !== first.id || model.provider !== first.provider) && (!model.contextWindow || size <= model.contextWindow * 1.2));
     let failure = new Error("no request was sent");
+    let large: TooLarge | undefined;
     /** The stop of a model that had all its sends. */
     let spent: AssistantMessage | undefined;
     let refused = false;
@@ -386,11 +391,12 @@ export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_0
         }
         if (answer.stopReason === "length") throw new TooLong("the answer ended on length");
         failure = new Error(answer.errorMessage ?? (answer.stopReason === "stop" ? "the model returned an empty summary" : `the answer ended on ${answer.stopReason}`));
+        if (answer.stopReason === "error" && isContextOverflow(answer)) large ??= new TooLarge(failure.message);
         if (!isRetryableAssistantError(answer)) break;
         if (sent < SENDS) await pause(baseDelayMs * 2 ** (sent - 1), signal);
       }
     }
     // No later compaction sends the words again that a model stopped at each of its sends and no other model answered.
-    throw spent ? stoppedBy(spent, "closed") : failure;
+    throw spent ? stoppedBy(spent, "closed") : (large ?? failure);
   };
 }

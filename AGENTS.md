@@ -29,7 +29,7 @@ messages stay.
 
 Tests fail when one of these breaks.
 
-- Each message of the span reaches exactly one request, in order, with up to 20,000 characters of a tool result.
+- Each message of the span reaches exactly one request, in order, with up to 20,000 characters of a tool result. Only a segment that exceeds the context window of each model goes out once more, at half its size.
 - A tool result stays in the segment of the message before it.
 - A span makes at most eight segments, so that its notes take one round. Only the window of the writer makes more.
 - A finished note is written once. A failure keeps it in its entry, and the next try sends only the stretches without one.

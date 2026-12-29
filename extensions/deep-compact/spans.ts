@@ -52,15 +52,15 @@ function markImages(message: Message): Message {
 
 /**
  * Splits each long tool result into messages short enough for pi's serializer to keep whole. Of a result longer than
- * TOOL_RESULT_CHARS both ends stay. An image, of a tool or of the user, leaves a line that names it.
+ * `most` both ends stay. An image, of a tool or of the user, leaves a line that names it.
  */
-export function widenToolResults(messages: readonly Message[]): Message[] {
+export function widenToolResults(messages: readonly Message[], most = TOOL_RESULT_CHARS): Message[] {
   return messages.flatMap((message): Message[] => {
     const marked = markImages(message);
     if (marked.role !== "toolResult") return [marked];
     const text = marked.content.map((block) => (block.type === "text" ? block.text : "")).join("");
     if (text.length <= PI_TOOL_RESULT_CHARS) return [marked];
-    const kept = bothEnds(text, TOOL_RESULT_CHARS);
+    const kept = bothEnds(text, most);
     const pieces: Message[] = [];
     for (let start = 0, end = 0; start < kept.length; start = end) {
       end = sliceEnd(kept, start, PI_TOOL_RESULT_CHARS);
@@ -82,6 +82,28 @@ export function sizer(): SizeOf {
     known.set(group[0], size);
     return size;
   };
+}
+
+/** A copy of a message in which each text of more than `most` characters keeps its two ends. */
+const cutTexts = <T>(value: T, most: number): T => {
+  if (typeof value === "string") return bothEnds(value, most) as T;
+  if (Array.isArray(value)) return value.map((item) => cutTexts(item, most)) as T;
+  return typeof value === "object" && value !== null ? (Object.fromEntries(Object.entries(value).map(([key, item]) => [key, cutTexts(item, most)])) as T) : value;
+};
+
+/**
+ * The messages, as `widenToolResults` gives them, in at most `limit` characters where that is possible: the tool results lose
+ * their middle first, and each long text does where that is not enough.
+ */
+export function shrink(messages: readonly Message[], limit: number): Message[] {
+  let cut: Message[] = [];
+  for (const every of [false, true]) {
+    for (let most = TOOL_RESULT_CHARS / 2; most >= 100; most /= 2) {
+      cut = widenToolResults(every ? cutTexts(messages, most) : messages, most);
+      if (textOf(cut).length <= limit) return cut;
+    }
+  }
+  return cut;
 }
 
 /** The messages in groups: each one with the tool results behind it. */
@@ -119,7 +141,7 @@ export function segment(messages: readonly Message[], limit: number, sizeOf: Siz
 }
 
 /** The characters that leave a segment and its answer inside the summarizer's window. A virtual model can state a window of 0. */
-const windowLimit = (contextWindow: number): number => (contextWindow ? Math.floor(contextWindow * 1.2) : Number.POSITIVE_INFINITY);
+export const windowLimit = (contextWindow: number): number => (contextWindow ? Math.floor(contextWindow * 1.2) : Number.POSITIVE_INFINITY);
 export const segmentLimit = (contextWindow: number): number => Math.min(SEGMENT_CHARS, windowLimit(contextWindow));
 
 /** A finished note on `count` messages of a span, from the message `at` on. */
@@ -144,7 +166,7 @@ export interface Stretch {
 
 /**
  * Cuts a span into stretches. One that a held note covers stays as it was. The rest makes at most `most` segments, as even
- * as its groups allow, so that all notes are written at the same time. Only where such a segment would pass the window of
+ * as its groups allow, so that all notes are written at the same time. Only where such a segment would exceed the context window of
  * the summarizer are there more.
  */
 export function plan(messages: readonly Message[], held: readonly Note[], { form, contextWindow, most, sizeOf }: { form: string; contextWindow: number; most: number; sizeOf: SizeOf }): Stretch[] {

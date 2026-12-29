@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { MODEL, scriptedStream } from "./support.mjs";
-import { Barred, followers, isListed, list, Stopped, sender, stopsStay, TooLong } from "../extensions/deep-compact/stops.ts";
+import { Barred, followers, isListed, list, Stopped, sender, stopsStay, TooLarge, TooLong } from "../extensions/deep-compact/stops.ts";
 
 const GOOD = "## Goal\n- one";
 // The agent directory of the machine can hold a stop test of its own.
@@ -179,6 +179,18 @@ test("an answer that ends on its length goes back to the caller", async () => {
   const { error, models } = await run([{ stopReason: "length" }, GOOD]);
   assert.ok(error instanceof TooLong);
   assert.equal(models, "m");
+});
+
+test("a request that exceeds the context window goes to the next model, and back to the caller where none has room", async () => {
+  const full = { stopReason: "error", errorMessage: "ValidationException: Input is too long for requested model." };
+  assert.equal((await run([full, GOOD])).models, "mb");
+  for (const ends of [[full, full, full], [full, other, other]]) {
+    const { error, models } = await run(ends);
+    assert.ok(error instanceof TooLarge && /too long/.test(error.message));
+    assert.equal(models, "mbc");
+  }
+  assert.ok(!((await run([other, other, other])).error instanceof TooLarge));
+  assert.ok((await run([full, stop])).error instanceof Stopped);
 });
 
 test("where stops stay, a provider gets no other model to hand the request to", async () => {
