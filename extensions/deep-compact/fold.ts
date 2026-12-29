@@ -26,8 +26,6 @@ const LEAST_NOTE = 2_000;
 export const NEW_SHARE = 0.6;
 /** With an earlier checkpoint, the share of the time limit that the notes may use. Its shortening has the rest. */
 const NOTES_TIME = 0.6;
-/** Pi gives one answer 0.8 of the reserve. This is room for the longest notes and the thinking ahead of them. */
-const RESERVE_TOKENS = 50_000;
 /** How long the other requests to shorten wait for the first one to begin its answer. From then on the provider's cache holds the text that they share. */
 const LEAD_MS = 15_000;
 /** The time inside the limit that a request behind its abort and the plain join may use. */
@@ -208,7 +206,7 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
     ask(until, async (signal) => {
       const instructions = `${NOTES(wordsFor(limit))}${lines}`;
       const result = await compact(
-        { ...preparation, settings: { ...preparation.settings, reserveTokens: Math.max(preparation.settings.reserveTokens, RESERVE_TOKENS) }, messagesToSummarize: [...part], turnPrefixMessages: [], isSplitTurn: false, previousSummary: undefined, fileOps: noFiles() },
+        { ...preparation, messagesToSummarize: [...part], turnPrefixMessages: [], isSplitTurn: false, previousSummary: undefined, fileOps: noFiles() },
         model, undefined, undefined, instructions, signal, level, options.stream, undefined, { enabled: false, maxRetries: 0, baseDelayMs: 0 },
       );
       return { text: result.summary, usage: result.usage };

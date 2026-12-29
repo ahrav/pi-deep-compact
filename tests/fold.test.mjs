@@ -657,6 +657,12 @@ test("file lists hold their limit and name how many are left out", () => {
   assert.match(text, /<read-files>\n\[2 more\]\n<\/read-files>/);
 });
 
+test("a small reserve of pi does not bound the notes", async () => {
+  const { stream, requests } = scriptedStream(both);
+  await foldCompaction(preparation([user("a")], { settings: { enabled: true, reserveTokens: 1, keepRecentTokens: 1 } }), options(stream));
+  assert.equal(requests[0].options.maxTokens, undefined);
+});
+
 test("usage adds field by field and keeps the optional splits", () => {
   const u = (k) => ({ input: k, output: 2 * k, cacheRead: 3 * k, cacheWrite: 4 * k, cacheWrite1h: 5 * k, reasoning: 6 * k, imageOutput: 7 * k, totalTokens: 8 * k, cost: { input: k, output: 2 * k, cacheRead: 3 * k, cacheWrite: 4 * k, total: 5 * k } });
   assert.equal(addUsage(undefined, undefined), undefined);
