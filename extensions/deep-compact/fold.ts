@@ -165,7 +165,13 @@ export interface FoldOptions {
   /** Gets each note as it is finished, also where the compaction fails later. */
   onNote?: (note: Note) => void;
   onProgress?: (done: number, count: number) => void;
+  /** Asks for the notes on a stretch behind the agent's own conversation, which the provider's cache holds. Undefined where that brings none. */
+  live?: Live | undefined;
+  /** Characters of one note at most, where the caller knows how many there will be. */
+  noteChars?: number | undefined;
 }
+
+export type Live = (stretch: readonly Message[], instructions: string, signal: AbortSignal) => Promise<{ text: string; usage?: Usage } | undefined>;
 
 /** All that shapes a note beside its messages. A note of another form does not count. */
 export const formOf = ({ focus, ledger, aged }: Pick<FoldOptions, "focus" | "ledger" | "aged">): string => JSON.stringify([focus ?? "", ledger !== undefined, aged !== undefined]);
@@ -224,9 +230,10 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
   };
 
   const lines = focus ? `\nThe user also asks: ${focus}` : "";
+  const instructionsFor = (limit: number) => `${NOTES(wordsFor(limit), listed)}${aged ? SHORTER(wordsFor(limit)) : ""}${lines}`;
   const summarizeAt = (level: CompactArgs[6], part: readonly Message[], until: number, limit: number) =>
     ask(until, async (signal) => {
-      const instructions = `${NOTES(wordsFor(limit), listed)}${aged ? SHORTER(wordsFor(limit)) : ""}${lines}`;
+      const instructions = instructionsFor(limit);
       const result = await compact(
         { ...preparation, messagesToSummarize: [...part], turnPrefixMessages: [], isSplitTurn: false, previousSummary: undefined, fileOps: noFiles() },
         model, undefined, undefined, instructions, signal, level, options.stream, undefined, { enabled: false, maxRetries: 0, baseDelayMs: 0 },
@@ -237,7 +244,23 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
    * The notes on one stretch. An answer that reached the output limit gets one more try at half the length and low effort. A
    * text that exceeds the context window gets one more try at half its size.
    */
-  const summarize = async ({ messages: stretch, size }: Stretch, until: number, limit: number) => {
+  const summarize = async ({ messages: stretch, size, coming }: Stretch, until: number, limit: number): Promise<{ text: string; cut: boolean; known?: boolean }> => {
+    if (coming) {
+      const { text } = await ask(until, async (signal) => {
+        const gone = new Promise<undefined>((resolve) => signal.addEventListener("abort", () => resolve(undefined), { once: true }));
+        return { text: (await Promise.race([coming, gone])) ?? "" };
+      });
+      if (text) return { text, cut: false, known: true };
+    }
+    if (options.live) {
+      const { live } = options;
+      // A stop ends the compaction inside `ask`. After any other failure the stretch goes out by itself.
+      const answer = await ask(until, async (signal) => (await live(stretch, instructionsFor(limit), signal)) ?? { text: "" }).catch((error: unknown) => {
+        if (error instanceof Stopped || hard.aborted) throw error;
+        return { text: "", cut: false };
+      });
+      if (answer.text || answer.cut) return answer;
+    }
     let part = widenToolResults(stretch);
     let level = effort;
     let length = limit;
@@ -311,9 +334,11 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
     const budget = Math.floor(room * (earlier ? NEW_SHARE : 1));
     const least = Math.min(LEAST_NOTE, budget / (2 * stretches.length));
     const total = stretches.reduce((sum, { size }) => sum + size, 0) || 1;
-    const lengthOf = (size: number) => Math.min(NOTE_CHARS, Math.floor(least + ((budget - least * stretches.length) * size) / total));
+    const lengthOf = (size: number) => Math.min(options.noteChars ?? NOTE_CHARS, NOTE_CHARS, Math.floor(least + ((budget - least * stretches.length) * size) / total));
     const results = stretches.map(({ held }) => ({ text: held ?? "", cut: false }));
     const waiting = stretches.map((stretch, index) => ({ ...stretch, index })).filter(({ held }) => held === undefined);
+    // A note that is being written needs no place among the requests.
+    const flying = waiting.filter(({ coming }) => coming).length;
     let done = stretches.length - waiting.length;
     onProgress?.(done, stretches.length);
     const worker = async (): Promise<void> => {
@@ -321,11 +346,12 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
         const { at, messages: part, size, index } = stretch;
         const result = await summarize(stretch, until, lengthOf(size));
         results[index] = result;
-        if (!result.cut) options.onNote?.({ at, count: part.length, key: keyOf(part, form), text: result.text });
+        // Whoever writes a note that was on its way keeps it too.
+        if (!result.cut && !result.known) options.onNote?.({ at, count: part.length, key: keyOf(part, form), text: result.text });
         onProgress?.(++done, stretches.length);
       }
     };
-    await Promise.all(Array.from({ length: Math.min(PARALLEL_REQUESTS, waiting.length) }, worker));
+    await Promise.all(Array.from({ length: Math.min(PARALLEL_REQUESTS + flying, waiting.length) }, worker));
     if (results.every(({ text }) => !text)) throw new Error("no summary came inside the time limit");
 
     const file = options.sessionFile || "the session's file";
@@ -413,6 +439,14 @@ function filesOf({ read, written, edited }: FileOps, messages: readonly Message[
   const modified = new Set([...written, ...edited]);
   const latest = (files: ReadonlySet<string>) => [...new Set([...[...touched].filter((file) => files.has(file)), ...files])];
   return { readFiles: latest(read).filter((file) => !modified.has(file)), modifiedFiles: latest(modified) };
+}
+
+/** The files that messages touched, as pi collects them. */
+export function fileOpsOf(messages: readonly Message[]): FileOps {
+  const { read, written, edited } = noFiles();
+  const sets = new Map([["read", read], ["write", written], ["edit", edited]]);
+  for (const { name, arguments: given } of messages.flatMap(callsOf)) if (typeof given?.path === "string") sets.get(name)?.add(given.path);
+  return { read, written, edited };
 }
 
 type Call = { name: string; arguments?: Record<string, unknown> };

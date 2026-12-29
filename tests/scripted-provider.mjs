@@ -1,9 +1,12 @@
 // A pi extension that registers the provider `scripted`. It answers each summary request with a numbered summary and
-// appends the request to SCRIPTED_LOG. A request whose prompt holds SCRIPTED_FAIL ends with an error.
+// appends the request to SCRIPTED_LOG. A request whose prompt holds SCRIPTED_FAIL ends with an error. With
+// SCRIPTED_WRITER it takes notes by rule: it fills the length that it is given, and it turns lines of the user into changes
+// of the ledger. With SCRIPTED_WINDOW its usage follows the size of the request, so that pi compacts by itself.
 import { appendFileSync } from "node:fs";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 
-const usage = { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.5 } };
+const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.5 };
+const textOf = ({ content }) => (typeof content === "string" ? content : content.map((block) => block.text ?? "").join(""));
 
 /** The headings that a request to shorten asks for, or those of a whole summary. */
 function sections(prompt) {
@@ -11,18 +14,64 @@ function sections(prompt) {
   return asked ? asked[1].trim().split("\n") : ["## Goal", "## Progress"];
 }
 
+/** Lines of `words` words in all under each heading. */
+const fill = (headings, words, line) => headings.map((heading) => `${heading}\n${`- ${line}\n`.repeat(Math.max(1, Math.floor(words / headings.length / (line.split(" ").length + 1))))}`).join("\n").trim();
+
+/** The text of the stretch that a request for notes is about. */
+function stretchOf(prompt, all) {
+  const edges = /<first-words>\n([\s\S]*?)\n<\/first-words>[\s\S]*?<last-words>\n([\s\S]*?)\n<\/last-words>/.exec(prompt);
+  if (!edges) return prompt.slice(0, prompt.indexOf("\n</conversation>"));
+  const start = all.indexOf(edges[1]);
+  return all.slice(start, all.indexOf(edges[2], start) + edges[2].length);
+}
+
+function write(prompt, all) {
+  const most = /Write at most (\d+) words in all/.exec(prompt);
+  if (most) return fill(sections(prompt), Number(most[1]), "shortened line of an old part");
+  const words = Number(/Write no more than (\d+) words in all/.exec(prompt)[1]);
+  const said = stretchOf(prompt, all);
+  const label = /ROUND (\d+)/.exec(said)?.[1] ?? "?";
+  const changes = [...said.matchAll(/^(SET|LIFT|CHANGE|OPEN) ([\w-]+)(?:: (.+))?$/gm)].map(([line, verb, name, text]) => ({ SET: `- add rule [${name}]: ${text}`, OPEN: `- add open [${name}]: ${text}`, LIFT: `- close [${name}]: "${line}"`, CHANGE: `- replace [${name}]: ${text} <= "${line}"` })[verb]);
+  // The writer also tries to close and to reword each rule with words that nobody said.
+  const listed = /<ledger>\n([\s\S]*?)\n<\/ledger>/.exec(prompt)?.[1] ?? "";
+  for (const [, name] of listed.matchAll(/^- rule \[([\w-]+)\]/gm)) changes.push(`- close [${name}]: "the work that this rule governs is finished"`, `- replace [${name}]: A rule in other words. <= "we agreed on other words for this rule"`);
+  const notes = fill(["## Goal", "## Constraints & Preferences", "## Progress", "## Key Decisions", "## Next Steps", "## Critical Context"], words * 0.8, `full note of round ${label}`);
+  const shorter = [...prompt.matchAll(/between <(\w+)> and <\/\w+>, each tag on a line of its own, in at most (\d+) words/g)].map(([, tag, count]) => `<${tag}>\n${fill(["## Goal", "## Progress"], Number(count) * 0.8, `${tag} note of round ${label}`)}\n</${tag}>`);
+  return [...(prompt.includes("<ledger>") ? [`## Ledger\n${changes.join("\n") || "- none"}`] : []), notes, ...shorter].join("\n\n");
+}
+
 export default function (pi) {
   let count = 0;
   pi.registerProvider("scripted", {
     name: "scripted", apiKey: "scripted", baseUrl: "http://127.0.0.1:9", api: "scripted",
-    models: [{ id: "m", name: "m", reasoning: true, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200_000, maxTokens: 8_000 }],
+    models: [{ id: "m", name: "m", reasoning: true, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: Number(process.env.SCRIPTED_WINDOW || 200_000), maxTokens: 8_000 }],
     streamSimple(model, context, options) {
-      const prompt = context.messages.filter((m) => m.role === "user").map((m) => (typeof m.content === "string" ? m.content : m.content.map((b) => b.text ?? "").join(""))).join("\n");
-      appendFileSync(process.env.SCRIPTED_LOG, `${JSON.stringify({ prompt, reasoning: options?.reasoning })}\n`);
+      const users = context.messages.filter((m) => m.role === "user").map(textOf);
+      const prompt = users.join("\n"), system = context.messages.filter((m) => m.role === "system").map(textOf).join("\n"), last = users.at(-1) ?? "";
+      const kind = last.includes("Other writers write") ? "shorten" : !last.includes("Keep the rules of the work complete.") ? "agent" : last.includes("<first-words>") ? "live" : "notes";
+      const size = Math.ceil(context.messages.reduce((sum, m) => sum + textOf(m).length, 0) / 4);
+      const writer = process.env.SCRIPTED_WRITER && kind !== "agent";
       const fail = process.env.SCRIPTED_FAIL && prompt.includes(process.env.SCRIPTED_FAIL);
-      const message = { role: "assistant", content: [{ type: "text", text: `${sections(prompt).join("\n- SUMMARY\n\n")}\n- SUMMARY ${++count}` }], api: "scripted", provider: "scripted", model: model.id, usage, stopReason: fail ? "error" : "stop", timestamp: Date.now(), ...(fail ? { errorMessage: process.env.SCRIPTED_ERROR || "ValidationException: scripted refusal" } : {}) };
+      const all = context.messages.filter((m) => m.role !== "system").slice(0, -1).map(textOf).join("\n");
+      const text = writer ? write(last, all) : `${sections(last).join("\n- SUMMARY\n\n")}\n- SUMMARY ${++count}`;
+      const usage = process.env.SCRIPTED_WINDOW ? { input: size, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: size + 5, cost } : { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost };
+      const message = { role: "assistant", content: [{ type: "text", text }], api: "scripted", provider: "scripted", model: model.id, usage, stopReason: fail ? "error" : "stop", timestamp: Date.now(), ...(fail ? { errorMessage: process.env.SCRIPTED_ERROR || "ValidationException: scripted refusal" } : {}) };
       const stream = createAssistantMessageEventStream();
-      queueMicrotask(() => { stream.push({ type: "start", partial: message }); stream.push(fail ? { type: "error", reason: "error", error: message } : { type: "done", reason: "stop", message }); stream.end(); });
+      const run = async () => {
+        let end = message;
+        try {
+          await options?.onPayload?.({ system, messages: context.messages.filter((m) => m.role !== "system").map((m) => ({ role: m.role, content: m.content })) }, model);
+          appendFileSync(process.env.SCRIPTED_LOG, `${JSON.stringify({ kind, size, prompt: process.env.SCRIPTED_WRITER ? last.slice(-200) : prompt, system: process.env.SCRIPTED_WRITER ? "" : system, reasoning: options?.reasoning })}\n`);
+        } catch (error) {
+          end = { ...message, content: [], stopReason: "error", errorMessage: error.message };
+        }
+        stream.push({ type: "start", partial: end });
+        stream.push(end.stopReason === "error" ? { type: "error", reason: "error", error: end } : { type: "done", reason: "stop", message: end });
+        stream.end();
+      };
+      // With a pace the agent takes longer for a turn than the writer for a note.
+      if (process.env.SCRIPTED_PACE && kind === "agent") setTimeout(run, Number(process.env.SCRIPTED_PACE));
+      else queueMicrotask(run);
       return stream;
     },
   });

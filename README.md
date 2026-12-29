@@ -128,7 +128,8 @@ Put these in `~/.pi/agent/deep-compact.json`. Every field is optional.
   "timeLimit": 240,
   "resendStopped": false,
   "ledger": false,
-  "aging": false
+  "aging": false,
+  "ahead": false
 }
 ```
 
@@ -141,6 +142,7 @@ Put these in `~/.pi/agent/deep-compact.json`. Every field is optional.
 | `resendStopped` | `false` | Send a request again that a content filter or a cyber policy alone stopped, see below |
 | `ledger` | `false` | Keep rules, decisions and open items in a list whose lines no later summary rewrites, see "Switches that wait for the evaluation" |
 | `aging` | `false` | Shorten old notes with versions that were written along with them, see the same section |
+| `ahead` | `false` | Write notes while the agent works, and put the summary in place at the end of a turn, see the same section. Read when the extension loads |
 
 The summary takes at most 0.4 characters for each token of the session model's window, about a tenth of the window: 51,200
 characters at 128k tokens and 25,600 at 64k. From 375k tokens on, `maxChars` alone counts. A model that states no window counts
@@ -214,6 +216,39 @@ summary is full, a program puts them in the place of the full notes:
 
 A summary from before the switch has no shorter versions. Once it no longer fits, five requests shorten it one time, and from
 then on it ages like the others.
+
+### `ahead`
+
+The agent does not wait for its summary where this works:
+
+1. From half of pi's threshold on, each stretch of about 200,000 characters gets its notes as soon as it is complete. The
+   notes stand in the session's file, so a restart or a compaction by hand uses them too.
+2. At 60,000 tokens ahead of the threshold, or a quarter of it on a small window, the notes on the last stretch and the
+   summary are written beside the agent.
+3. The end of the next turn puts the summary in place. Everything behind its cut stays word for word.
+
+Where pi's own compaction comes first, it takes the summary that is ready, or waits for the one on its way. Where the
+conversation changed meanwhile, or more than 40% of the threshold came behind the cut, it writes a new one from the notes that
+stand. An abort of the agent ends the work beside it.
+
+- **The provider's cache.** A request for notes repeats the agent's last request, with the same tools, prompt and thinking
+  level, and asks for the notes behind it. The extension compares the two payloads right before it sends. Where the request does
+  not begin with all of the agent's last one, or that one is older than four and a half minutes, the stretch goes out by itself
+  as plain input. The same happens where `model` names another model than the session's. `effort` does not count for requests
+  that read the cache, since another thinking level would miss it.
+- **Cost.** A session that ends between half of the threshold and its compaction has paid for notes that nobody reads. The cost
+  counts in the session's total, under `deep-compact`.
+- **AWS retries.** Beside the agent, `AWS_MAX_ATTEMPTS` stays as it is, so the agent's own calls to Bedrock keep their retries. A
+  request for notes ends at its first response with an error instead. A connection that breaks with no response at all is still
+  repeated by the AWS client.
+- **Stops.** Every rule of the next section holds here as well. A stop beside the agent ends the summaries of the session where
+  stops have to stay.
+
+Check once that your provider serves these requests from its cache. This makes two short calls to the model, for a few cents:
+
+```bash
+npm run cache-probe -- --model amazon-bedrock/global.anthropic.claude-opus-5-6
+```
 
 ## When a request fails
 

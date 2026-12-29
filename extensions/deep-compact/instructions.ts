@@ -60,3 +60,49 @@ Write no more than ${words} words in all. Only where that is too short for all f
 
 /** Added to the request that shortens the rules. */
 export const JOIN_RULES = RULES.replace("When a previous summary is given, carry", "Carry").replace("each of its rules", "each rule of the notes");
+
+/**
+ * Asks for the notes on one stretch behind the conversation of the agent itself, which the provider's cache holds. The other
+ * requests get the format from pi's own summary prompt.
+ */
+export const LIVE = (first: string, last: string, instructions: string): string => `This message comes from a program that takes notes on the session. The user did not write it. Do not go on with the work and call no tool. Answer with the notes alone.
+
+Take notes on one stretch of the conversation above, so that another agent can go on from them. Other notes cover what comes before the stretch and behind it, so take each fact from the stretch alone.
+
+The stretch begins with the message that starts like this:
+<first-words>
+${first}
+</first-words>
+It ends with the message that ends like this:
+<last-words>
+${last}
+</last-words>
+
+Use this format:
+
+## Goal
+[What the user wants to accomplish]
+
+## Constraints & Preferences
+- [Requirements of the user]
+
+## Progress
+### Done
+- [x] [Finished work]
+
+### In Progress
+- [ ] [Current work]
+
+### Blocked
+- [What prevents progress]
+
+## Key Decisions
+- **[Decision]**: [Reason]
+
+## Next Steps
+1. [What should happen next, in order]
+
+## Critical Context
+- [Data, examples and references that later work needs]
+
+${instructions}`;

@@ -151,6 +151,8 @@ export interface Note {
   /** Names the text of the messages and the form of the note, so that a note is taken for no other text. */
   key: string;
   text: string;
+  /** Brings the text of a note that is being written, or undefined where it fails. */
+  coming?: Promise<string | undefined>;
 }
 
 /** `form` holds all that shapes a note beside its messages. */
@@ -162,6 +164,7 @@ export interface Stretch {
   messages: Message[];
   size: number;
   held?: string;
+  coming?: Promise<string | undefined>;
 }
 
 /**
@@ -170,21 +173,21 @@ export interface Stretch {
  * the summarizer are there more.
  */
 export function plan(messages: readonly Message[], held: readonly Note[], { form, contextWindow, most, sizeOf }: { form: string; contextWindow: number; most: number; sizeOf: SizeOf }): Stretch[] {
-  const runs: { at: number; messages: Message[]; held?: string }[] = [];
+  const runs: { at: number; messages: Message[]; held?: string; coming?: Promise<string | undefined> }[] = [];
   let next = 0;
   const open = (end: number) => {
     if (end > next) runs.push({ at: next, messages: messages.slice(next, end) });
   };
-  for (const { at, count, key, text } of [...held].sort((a, b) => a.at - b.at)) {
+  for (const { at, count, key, text, coming } of [...held].sort((a, b) => a.at - b.at)) {
     const covered = messages.slice(at, at + count);
     if (at < next || count < 1 || covered.length < count || messages[at + count]?.role === "toolResult" || keyOf(covered, form) !== key) continue;
     open(at);
-    runs.push({ at, messages: covered, held: text });
+    runs.push({ at, messages: covered, ...(coming ? { coming } : { held: text }) });
     next = at + count;
   }
   open(messages.length);
 
-  const bare = runs.filter((run) => run.held === undefined);
+  const bare = runs.filter((run) => run.held === undefined && !run.coming);
   const countAt = (limit: number) => bare.reduce((sum, run) => sum + segment(run.messages, limit, sizeOf).length, 0);
   const count = Math.max(bare.length, Math.min(most, countAt(segmentLimit(contextWindow))));
   // The least limit that gives this count makes the longest segment as short as it can be.
@@ -195,7 +198,8 @@ export function plan(messages: readonly Message[], held: readonly Note[], { form
     if (countAt(middle) <= count) high = middle;
     else low = middle + 1;
   }
-  return runs.flatMap(({ at, messages: part, held: text }): Stretch[] => {
+  return runs.flatMap(({ at, messages: part, held: text, coming }): Stretch[] => {
+    if (coming) return [{ at, messages: part, size: groupSizes(part, sizeOf), coming }];
     if (text !== undefined) return [{ at, messages: part, size: groupSizes(part, sizeOf), held: text }];
     let start = at;
     return segment(part, high, sizeOf).map((cut) => {
