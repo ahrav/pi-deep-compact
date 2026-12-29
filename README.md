@@ -159,8 +159,10 @@ passed on to every request.
    end. An image leaves a line that says where it stood.
 4. The notes on each segment stand whole, as the parts of the summary, oldest first. The parts of earlier compactions stay
    byte for byte while all parts fit into `maxChars`.
-5. Past that length, five requests at the same time shorten the oldest parts into one, each for its own sections. They leave
-   out what the new notes say again and what is done or replaced. The newest parts and the new notes stay as they are.
+5. Past that length, five requests shorten the oldest parts into one, each for its own sections. They leave out what the new
+   notes say again and what is done or replaced. The newest parts and the new notes stay as they are. The text that the five
+   share is one system prompt in the provider's cache: the first request writes it there, and the other four start when its
+   answer begins. Where that takes longer than 15 seconds, they go as plain input.
 6. The whole ends inside `timeLimit`. When it ends, the notes written by then count, and the summary names the messages that
    have none and the session's file that holds them. A shortening that is not finished keeps the newest lines of each section.
 

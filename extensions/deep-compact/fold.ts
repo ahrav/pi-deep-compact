@@ -4,10 +4,11 @@
  * parts fit into `maxChars` characters. Behind that the model shortens the oldest ones. All of it ends inside
  * `timeLimitMs`.
  */
+import { randomUUID } from "node:crypto";
 import { normalizeContext, type Usage } from "@earendil-works/pi-ai";
 import { compact, convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
-import { JOIN_RULES, NOTES, SYSTEM } from "./instructions.ts";
-import { clip, GROUPS, joinPlainly, pick, shares, shortenPrompt, tidy, wordsFor } from "./join.ts";
+import { JOIN_RULES, NOTES } from "./instructions.ts";
+import { clip, GROUPS, joinPlainly, pick, shares, shortenPrompt, shortenTexts, tidy, wordsFor } from "./join.ts";
 import { Barred, Stopped, type Stream, TooLong } from "./stops.ts";
 
 type CompactArgs = Parameters<typeof compact>;
@@ -31,6 +32,8 @@ export const NEW_SHARE = 0.6;
 const NOTES_TIME = 0.6;
 /** Pi gives one answer 0.8 of the reserve. This is room for the longest notes and the thinking ahead of them. */
 const RESERVE_TOKENS = 50_000;
+/** How long the other requests to shorten wait for the first one to begin its answer. From then on the provider's cache holds the text that they share. */
+const LEAD_MS = 15_000;
 /** The time inside the limit that a request behind its abort and the plain join may use. */
 const MARGIN_MS = 3_000;
 /** How long a failed compaction waits for its other requests, since one of them can still report a stop. */
@@ -306,18 +309,26 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
     }
   };
 
-  /** What of the oldest parts still holds beside the new notes, in at most `limit` characters: one request for each group of sections. */
+  /**
+   * What of the oldest parts still holds beside the new notes, in at most `limit` characters: one request for each group of
+   * sections. The first one writes the shared text to the provider's cache, and the others start behind it and read it there.
+   */
   const shorten = async (oldest: readonly string[], notes: readonly { label: string; text: string }[], limit: number): Promise<string> => {
-    const checkpoint = joinParts(oldest);
-    const groups = GROUPS.map(async ({ headings, share }) => {
+    const systemPrompt = shortenTexts(joinParts(oldest), notes);
+    const sessionId = randomUUID();
+    let begin!: (held: boolean) => void;
+    const begun = new Promise<boolean>((resolve) => { begin = resolve; });
+    const timer = setTimeout(() => begin(false), LEAD_MS);
+    const write = async ({ headings, share }: (typeof GROUPS)[number], cached: boolean) => {
       const length = Math.floor(limit * share);
       const plain = () => joinPlainly(oldest, headings, length);
       const request = (level: CompactArgs[6], chars: number) =>
         ask(end, async (signal) => {
-          const prompt = shortenPrompt(checkpoint, notes, headings, chars, headings.includes("## Constraints & Preferences") ? `${JOIN_RULES}${lines}\n` : lines);
-          const context = normalizeContext({ systemPrompt: SYSTEM, messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }] });
+          const prompt = shortenPrompt(headings, chars, headings.includes("## Constraints & Preferences") ? `${JOIN_RULES}${lines}\n` : lines);
+          const context = normalizeContext({ systemPrompt, messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }] });
           const reasoning = model.reasoning && level && level !== "off" ? { reasoning: level } : {};
-          const answer = await (await options.stream(model, context, { signal, cacheRetention: "none", ...reasoning })).result();
+          const answer = await (await options.stream(model, context, { signal, sessionId, disableContinuation: true, cacheRetention: cached ? "short" : "none", onProviderStreamEvent: () => begin(true), ...reasoning })).result();
+          begin(answer.stopReason === "stop");
           return { text: answer.content.map((block) => (block.type === "text" ? block.text : "")).join(""), usage: answer.usage };
         });
       try {
@@ -329,9 +340,16 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
       } catch (error) {
         if (error instanceof Stopped || hard.aborted) throw error;
         return plain();
+      } finally {
+        begin(false);
       }
-    });
-    return (await Promise.all(groups)).join("\n\n");
+    };
+    // Where the cache does not hold the text by then, the others go as plain input, since a write to the cache costs more.
+    try {
+      return (await Promise.all(GROUPS.map(async (group, index) => write(group, index === 0 || (await begun))))).join("\n\n");
+    } finally {
+      clearTimeout(timer);
+    }
   };
 
   try {

@@ -1,4 +1,5 @@
 /** Shortens the oldest parts of a summary, and joins or cuts parts with no model. */
+import { SYSTEM } from "./instructions.ts";
 
 /** Headings of the checkpoint, each with its share of the room. One request writes each section, all at the same time. */
 export const GROUPS: readonly { headings: readonly string[]; share: number }[] = [
@@ -140,16 +141,21 @@ export function pick(answer: string, headings: readonly string[]): string | unde
   return headings.every((heading) => found.get(heading)?.length) ? headings.map((heading) => `${heading}\n${found.get(heading)?.join("\n")}`).join("\n\n") : undefined;
 }
 
-/** The request that shortens one group of sections of the earlier checkpoint. */
-export function shortenPrompt(checkpoint: string, notes: readonly { label: string; text: string }[], headings: readonly string[], limit: number, rules: string): string {
-  const others = HEADINGS.filter((heading) => !headings.includes(heading));
-  return `<checkpoint>
+type Notes = readonly { label: string; text: string }[];
+
+/** The texts that each request to shorten reads. As one system prompt they are the same for all of them, so a provider's cache can hold them. */
+export const shortenTexts = (checkpoint: string, notes: Notes): string => `${SYSTEM}
+
+<checkpoint>
 ${checkpoint}
 </checkpoint>
 
-${notes.map(({ label, text }) => `<notes label="${label}">\n${text}\n</notes>`).join("\n\n")}
+${notes.map(({ label, text }) => `<notes label="${label}">\n${text}\n</notes>`).join("\n\n")}`;
 
-The checkpoint above covers the older part of one coding-agent session. The notes behind it cover what came later, and a program carries them over whole. The agent that goes on reads your text first and the notes after it.
+/** The request that shortens one group of sections of the checkpoint in `shortenTexts`. */
+export function shortenPrompt(headings: readonly string[], limit: number, rules: string): string {
+  const others = HEADINGS.filter((heading) => !headings.includes(heading));
+  return `The checkpoint above covers the older part of one coding-agent session. The notes behind it cover what came later, and a program carries them over whole. The agent that goes on reads your text first and the notes after it.
 
 Write a shorter form of these sections of the checkpoint, with exactly these headings, in this order:
 ${headings.join("\n")}

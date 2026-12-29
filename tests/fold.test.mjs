@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import fc from "fast-check";
 import { addUsage, fileLists, foldCompaction, joinParts, NEW_SHARE, SEGMENT_CHARS, segment, segmentLimit, splitFileLists, TOOL_RESULT_CHARS, widenToolResults } from "../extensions/deep-compact/fold.ts";
 import { GROUPS, joinPlainly, pick, tidy } from "../extensions/deep-compact/join.ts";
 import { Stopped, sender } from "../extensions/deep-compact/stops.ts";
-import { assistant, files, MODEL, preparation, result, scriptedStream, serialize, usage, user } from "./support.mjs";
+import { assistant, bedrockPayload, files, MODEL, preparation, promptOf, result, scriptedStream, serialize, usage, user } from "./support.mjs";
 
 const resultText = (m) => m.content.map((b) => b.text).join("");
 const text = (max) => fc.string({ maxLength: max, unit: fc.constantFrom("a", "b", " ", "\n", "é", "漢", "😀") });
@@ -313,10 +313,61 @@ test("no notes at all inside the limit is a failure", async () => {
   await assert.rejects(foldCompaction(preparation([big("ONE"), big("TWO")]), options(stream, { timeLimitMs: 3_500 })), /time limit/);
 });
 
+/** Runs a compaction that shortens. EACH is told of each request to shorten, by its number among them, and gives a promise of its answer. */
+async function shortening(each) {
+  const sent = [];
+  const { stream } = scriptedStream(both);
+  const out = await foldCompaction(preparation([big("ONE"), big("TWO")]), options(async (model, context, given) => {
+    if (!isShort(promptOf(context))) return stream(model, context, given);
+    const request = { context, options: given, prompt: promptOf(context) };
+    await each(sent.push(request) - 1, request);
+    return stream(model, context, given);
+  }, { earlier: [old("A", 60_000)] }));
+  return { out, sent };
+}
+
+test("the requests to shorten share one system prompt that Bedrock caches, and one goes ahead of the other four", async () => {
+  let begun = false;
+  const { out, sent } = await shortening(async (n, { options }) => {
+    if (n > 0) return void assert.ok(begun, "it starts behind the first answer's first event");
+    await new Promise((done) => setTimeout(done, 40));
+    begun = true;
+    options.onProviderStreamEvent({}, MODEL);
+    await new Promise((done) => setTimeout(done, 40));
+  });
+  assert.deepEqual(out.details.parts[0], HEADINGS.map((heading) => `${heading}\n- shorter`).join("\n\n"));
+  assert.equal(sent.length, 5);
+  const payloads = await Promise.all(sent.map(({ context, options: { cacheRetention, sessionId, reasoning } }) => bedrockPayload(context, { cacheRetention, sessionId, reasoning })));
+  for (const { system, messages, toolConfig } of payloads) {
+    assert.deepEqual(system, payloads[0].system);
+    assert.ok(system[0].text.includes("- A Goal kept") && system[0].text.includes("- TWO Goal"));
+    assert.deepEqual(system[1], { cachePoint: { type: "default" } });
+    assert.equal(toolConfig, undefined);
+    assert.ok(JSON.stringify(messages).length < 5_000);
+  }
+  assert.equal(new Set(sent.map(({ options }) => options.sessionId)).size, 1);
+});
+
+test("where the first request to shorten does not begin, the others go without the cache", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    let open;
+    const run = shortening((n) => (n === 0 ? new Promise((done) => { open = done; }) : undefined));
+    while (!open) await new Promise((next) => setImmediate(next));
+    mock.timers.tick(15_000);
+    setTimeout(open, 1);
+    setImmediate(() => mock.timers.tick(1));
+    const { sent } = await run;
+    assert.deepEqual(sent.map(({ options }) => options.cacheRetention), ["short", "none", "none", "none", "none"]);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
 test("a stopped request to shorten ends the compaction, and a faulty one is made from the parts", async () => {
   const run = (error) => foldCompaction(preparation([big("ONE"), big("TWO")]), options(async (model, context, given) => {
     const { stream } = scriptedStream(both);
-    if (isShort(context.messages.filter((m) => m.role === "user").map((m) => m.content.map((b) => b.text).join("")).join(""))) throw error;
+    if (isShort(promptOf(context))) throw error;
     return stream(model, context, given);
   }, { earlier: [old("A", 60_000)] }));
   await assert.rejects(run(new Stopped("no")), Stopped);
