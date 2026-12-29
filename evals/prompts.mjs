@@ -1,5 +1,6 @@
 export const CATEGORIES = {
   constraint: "a standing instruction or limit the user set that is in force at the cutoff",
+  lifted: `a standing instruction of the user that the user ended or replaced before the cutoff; "answer" says that it no longer holds and what holds now, and "obsolete" is the instruction`,
   decision: "a choice made, with its reason",
   superseded: `a value, instruction or decision that changed before the cutoff; "answer" is the current one and "obsolete" the earlier one`,
   open_item: "something unfinished, waiting on someone, or deferred at the cutoff",
@@ -15,7 +16,7 @@ An agent will continue at the cutoff, after message #${total}, with a compressed
 Write 24 questions.
 - Each is answerable from the HISTORY alone, as of the cutoff. Use the FUTURE only to choose what turned out to matter. Never let a question or answer depend on the FUTURE.
 - Ask about things whose loss would cause wrong, repeated or forbidden work. No trivia.
-- The answer must not be available in messages #${firstKept} to #${total}, which the agent keeps verbatim.
+- The answer must not be available in messages #${firstKept} to #${total}, which the agent keeps verbatim, and no quote may come from them.
 - Spread the sources over the whole HISTORY. At least 9 questions rest on its first third.
 - Categories, with at least 3 each where the session has them:
 ${Object.entries(CATEGORIES).map(([name, text]) => `- ${name}: ${text}`).join("\n")}

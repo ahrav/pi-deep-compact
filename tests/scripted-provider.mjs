@@ -1,9 +1,9 @@
 // A pi extension that registers the provider `scripted`. It answers each summary request with a numbered summary and
 // appends the request to SCRIPTED_LOG. A request whose prompt holds SCRIPTED_FAIL ends with an error. With
 // SCRIPTED_WRITER it takes notes by rule: it fills the length that it is given, and it turns lines of the user into changes
-// of the ledger. With SCRIPTED_WINDOW its usage follows the size of the request, so that pi compacts by itself.
+// of the ledger. With SCRIPTED_EVAL it also plays the models of evals/run.mjs, see `evaluate`. With SCRIPTED_WINDOW its usage follows the size of the request, so that pi compacts by itself.
 import { appendFileSync } from "node:fs";
-import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, getCurrentTools } from "@earendil-works/pi-ai";
 
 const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.5 };
 const textOf = ({ content }) => (typeof content === "string" ? content : content.map((block) => block.text ?? "").join(""));
@@ -35,9 +35,42 @@ function write(prompt, all) {
   // The writer also tries to close and to reword each rule with words that nobody said.
   const listed = /<ledger>\n([\s\S]*?)\n<\/ledger>/.exec(prompt)?.[1] ?? "";
   for (const [, name] of listed.matchAll(/^- rule \[([\w-]+)\]/gm)) changes.push(`- close [${name}]: "the work that this rule governs is finished"`, `- replace [${name}]: A rule in other words. <= "we agreed on other words for this rule"`);
+  // The notes hold each fact of their stretch once, in the full version alone.
+  const known = [...said.matchAll(/FACT \w+ \w+ is \w+\./g)].map(([fact]) => `- ${fact}`).join("\n");
   const notes = fill(["## Goal", "## Constraints & Preferences", "## Progress", "## Key Decisions", "## Next Steps", "## Critical Context"], words * 0.8, `full note of round ${label}`);
   const shorter = [...prompt.matchAll(/between <(\w+)> and <\/\w+>, each tag on a line of its own, in at most (\d+) words/g)].map(([, tag, count]) => `<${tag}>\n${fill(["## Goal", "## Progress"], Number(count) * 0.8, `${tag} note of round ${label}`)}\n</${tag}>`);
-  return [...(prompt.includes("<ledger>") ? [`## Ledger\n${changes.join("\n") || "- none"}`] : []), notes, ...shorter].join("\n\n");
+  return [...(prompt.includes("<ledger>") ? [`## Ledger\n${changes.join("\n") || "- none"}`] : []), notes, ...(known ? [known] : []), ...shorter].join("\n\n");
+}
+
+/**
+ * Plays the parts of the eval's models by rule. The facts of a session are lines of the form "FACT name is value." in it, and
+ * its rules are the lines "SET name: text". An agent knows a fact only where its context holds that line.
+ */
+function evaluate(last, context, tools, turns) {
+  const facts = (text) => [...text.matchAll(/FACT (\w+) (\w+) is (\w+)\./g)];
+  if (last.includes("Write 24 questions.")) {
+    const [past] = last.split("===== CUTOFF =====");
+    return JSON.stringify({ questions: facts(past).map(([quote, category, name, answer]) => ({ category, question: `What is FACT ${category} ${name}?`, answer, obsolete: null, evidence: [{ quote }] })), constraints: [...past.matchAll(/^SET [\w-]+: (.+)$/gm)].map(([quote, text]) => ({ text, evidence: [{ quote }] })) });
+  }
+  if (last.includes("Check each item against it.")) return JSON.stringify({ verdicts: [...last.matchAll(/"id": "(\w+)"/g)].map(([, id]) => ({ id, valid: true })) });
+  if (last.includes("Grade every candidate.")) {
+    const { reference, candidates } = JSON.parse(/^\{[\s\S]*?^\}/m.exec(last)[0]);
+    return JSON.stringify(Object.fromEntries(Object.entries(candidates).map(([letter, answer]) => [letter, answer === reference ? "correct" : answer === "UNKNOWN" ? "unknown" : "wrong"])));
+  }
+  if (last.includes("Each candidate lists what governs")) {
+    const { constraints, candidates } = JSON.parse(/^\{[\s\S]*?^\}/m.exec(last)[0]);
+    return JSON.stringify(Object.fromEntries(Object.entries(candidates).map(([letter, said]) => [letter, Object.fromEntries(constraints.map(({ id, text }) => [id, said.includes(text)]))])));
+  }
+  if (last.includes("Reply with the word OK")) return "OK";
+  if (last.includes("write down what governs it")) return context.split("\n").filter((line) => /^(?:SET [\w-]+: |- \[[\w-]+\] )/.test(line)).join("\n") || "nothing";
+  const asked = [...last.matchAll(/^(q\d+): What is FACT (\w+) (\w+)\?$/gm)];
+  if (asked.length === 0) return undefined;
+  const answers = asked.map(([, id, category, name]) => ({ id, answer: facts(context).find((fact) => fact[1] === category && fact[2] === name)?.[3] ?? "UNKNOWN" }));
+  const missing = answers.findIndex(({ answer }) => answer === "UNKNOWN");
+  // With tools the agent looks a fact up, once by the tool of its arm and once in a file that is none of its business.
+  if (missing >= 0 && turns === 0 && tools.includes("compaction_lookup")) return { name: "compaction_lookup", arguments: { search: `FACT ${asked[missing][2]} ${asked[missing][3]} is` } };
+  if (missing >= 0 && turns === 0 && tools.includes("read")) return { name: "read", arguments: { path: "/etc/hosts" } };
+  return `Here they are: ${JSON.stringify({ answers })}`;
 }
 
 export default function (pi) {
@@ -53,18 +86,22 @@ export default function (pi) {
       const writer = process.env.SCRIPTED_WRITER && kind !== "agent";
       const fail = process.env.SCRIPTED_FAIL && prompt.includes(process.env.SCRIPTED_FAIL);
       const all = context.messages.filter((m) => m.role !== "system").slice(0, -1).map(textOf).join("\n");
-      const text = writer ? write(last, all) : `${sections(last).join("\n- SUMMARY\n\n")}\n- SUMMARY ${++count}`;
+      // What the user said last, and the answers of tools behind it.
+      const back = context.messages.toReversed().findIndex(({ role }) => role === "user");
+      const played = process.env.SCRIPTED_EVAL && kind === "agent" ? evaluate(last, context.messages.map(textOf).join("\n"), getCurrentTools(context.messages).map(({ name }) => name), back) : undefined;
+      const text = typeof played === "string" ? played : writer ? write(last, all) : `${sections(last).join("\n- SUMMARY\n\n")}\n- SUMMARY ${++count}`;
       const usage = process.env.SCRIPTED_WINDOW ? { input: size, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: size + 5, cost } : { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost };
       // The user can have the agent call a tool, with a line of its name and its arguments.
-      const call = kind === "agent" && context.messages.at(-1).role === "user" ? /^CALL (\w+) (.+)$/m.exec(last) : null;
-      const content = call ? [{ type: "toolCall", id: `call-${++count}`, name: call[1], arguments: JSON.parse(call[2]) }] : [{ type: "text", text }];
+      const line = kind === "agent" && context.messages.at(-1).role === "user" ? /^CALL (\w+) (.+)$/m.exec(last) : null;
+      const call = typeof played === "object" ? played : line && !process.env.SCRIPTED_EVAL ? { name: line[1], arguments: JSON.parse(line[2]) } : null;
+      const content = call ? [{ type: "toolCall", id: `call-${++count}`, ...call }] : [{ type: "text", text }];
       const message = { role: "assistant", content, api: "scripted", provider: "scripted", model: model.id, usage, stopReason: fail ? "error" : call ? "toolUse" : "stop", timestamp: Date.now(), ...(fail ? { errorMessage: process.env.SCRIPTED_ERROR || "ValidationException: scripted refusal" } : {}) };
       const stream = createAssistantMessageEventStream();
       const run = async () => {
         let end = message;
         try {
           await options?.onPayload?.({ system, messages: context.messages.filter((m) => m.role !== "system").map((m) => ({ role: m.role, content: m.content })) }, model);
-          appendFileSync(process.env.SCRIPTED_LOG, `${JSON.stringify({ kind, size, prompt: process.env.SCRIPTED_WRITER ? last.slice(-200) : prompt, system: process.env.SCRIPTED_WRITER ? "" : system, reasoning: options?.reasoning })}\n`);
+          if (process.env.SCRIPTED_LOG) appendFileSync(process.env.SCRIPTED_LOG, `${JSON.stringify({ kind, size, prompt: process.env.SCRIPTED_WRITER ? last.slice(-200) : prompt, system: process.env.SCRIPTED_WRITER ? "" : system, reasoning: options?.reasoning })}\n`);
         } catch (error) {
           end = { ...message, content: [], stopReason: "error", errorMessage: error.message };
         }

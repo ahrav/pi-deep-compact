@@ -163,8 +163,8 @@ passed on to every request.
    and longer ones where the span needs it. A tool result stays with its call. Only a writer whose window is too small for
    such a segment gets more than eight.
 2. Each segment goes to the model in a request of its own, all at the same time, with pi's summary prompt and added
-   instructions. The length that a request may write follows the length of its segment. They ask for every standing rule with its exact words and source, every decision and abandoned approach
-   with its reason, and every open item.
+   instructions. They ask for every standing rule with its exact words and source, every decision and abandoned approach with its
+   reason, and every open item. The length that a request may write follows the length of its segment.
 3. Up to 20,000 characters of each tool result reach the model. Pi's own compaction sends 2,000, so a rule further down a
    brief or a skill file is lost there. Of a longer result both ends stay, cut at line ends, since a log has its error at the
    end. An image leaves a line that says where it stood.
@@ -331,13 +331,42 @@ if (ask.yes) return;
 
 ## Measure it on your sessions
 
+See what a run would do and roughly cost first. This calls no model:
+
 ```bash
-npm run eval -- --sessions ~/.pi/agent/sessions --out ~/deep-compact-eval --count 5
+npm run eval -- --sessions ~/.pi/agent/sessions --out ~/deep-compact-eval --count 1 --plan
 ```
 
-The eval takes sessions that passed 600,000 tokens before their first compaction and compares pi with this extension as
-in the first test above. `--min-context`, `--writer`, `--agent`, and `--grader` change the sessions and the models. The
-output holds text of your sessions. One session cost about $40 in model calls in our runs.
+Without `--plan` the same command calls the models. A stopped run continues where it was. The output holds text of your sessions.
+
+The eval plays each session in ten stretches into real pi sessions, one for each arm, and compacts behind each stretch. After
+1, 3 and 10 compactions a model writes questions from the full history, a second model checks them, and the agent answers from
+what each arm left it, once without tools and once with them. With tools the agent can read its own session and nothing else.
+
+| Arm | What it is |
+|---|---|
+| `full`, `recent` | The whole history, and the kept messages with an empty summary |
+| `pi`, `v0.3`, `now` | Pi's own summary, version 0.3 of this extension, and this version with its defaults |
+| `medium`, `cheap` | The defaults with effort `medium`, and with the writer that `--cheap provider/model` names |
+| `ledger`, `aging-60k`, `aging-90k`, `lookup-50k`, `ahead` | The switches above |
+| `pi-tuck`, `eidnara` | Other writers, with `--pi-tuck` or `--eidnara` and the path of the extension |
+
+The report gives answers by kind and by age, seconds of waiting, fresh, cached and written tokens, output, dollars, and the
+size of the context as the provider counts it. Its last lines compare each change with its base and, from three sessions on, say
+whether the loss stays within three points.
+
+- `--arms`, `--count`, `--compactions`, `--ask-after` and `--replicates` set the size of a run, and `--writer`, `--agent` and
+  `--grader` the models.
+- `--window` is the window that the arms believe in, 250,000 tokens by default. Ten compactions of a history that a model can
+  still read whole need a small one.
+- `--pace` is the longest time in seconds that the agent of `ahead` and `eidnara` works between two turns.
+
+pi-tuck is a package of its own:
+
+```bash
+npm install --prefix ~/pi-tuck --ignore-scripts pi-tuck@1.21.1
+npm run eval -- --pi-tuck ~/pi-tuck/node_modules/pi-tuck/dist/index.js --sessions ~/.pi/agent/sessions --out ~/deep-compact-eval --plan
+```
 
 ## Development
 
