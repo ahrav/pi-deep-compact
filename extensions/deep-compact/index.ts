@@ -13,6 +13,10 @@ const STATUS_KEY = "deep-compact";
 /** The entry that a failure leaves in the session. An older bounded writer of summaries left the same one. */
 const ENTRY = "compaction-cap";
 type Failure = { stop: boolean; kind?: Kind; tokens: number };
+/** Characters of summary for each token of the session's window, so that a full summary takes about a tenth of the window. */
+const WINDOW_CHARS = 0.4;
+/** The window of a model that states none, such as a virtual one. */
+const UNKNOWN_WINDOW = 200_000;
 
 const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter((item) => typeof item === "string") : []);
 
@@ -108,7 +112,8 @@ export default function deepCompact(pi: ExtensionAPI): void {
       const compaction = await foldCompaction(preparation, {
         model,
         effort: config.effort,
-        maxChars: config.maxChars,
+        // The session's model reads the summary, so its window counts and not the writer's.
+        maxChars: Math.min(config.maxChars, Math.floor((ctx.model?.contextWindow || UNKNOWN_WINDOW) * WINDOW_CHARS)),
         timeLimitMs: config.timeLimit * 1_000,
         ...(event.customInstructions ? { focus: event.customInstructions } : {}),
         earlier,

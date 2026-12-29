@@ -133,8 +133,12 @@ Put these in `~/.pi/agent/deep-compact.json`. Every field is optional.
 |---|---|---|
 | `model` | the session's model | The model that writes the summary |
 | `effort` | `high` | `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` |
-| `maxChars` | `150000` | Characters of the whole summary, file lists included. At least 4000 |
+| `maxChars` | `150000` | Characters of the whole summary, file lists included. At least 4000. A small window lowers it, see below |
 | `timeLimit` | `240` | Seconds that one compaction may take. At least 20 |
+
+The summary takes at most 0.4 characters for each token of the session model's window, about a tenth of the window: 51,200
+characters at 128k tokens and 25,600 at 64k. From 375k tokens on, `maxChars` alone counts. A model that states no window counts
+as one of 200k tokens.
 
 A slow model can reach the time limit. Claude Fable 5.2 wrote about 100 tokens a second here, and its summaries of 600,000
 tokens ended at the limit of 240 seconds each time, with some notes cut. Claude Opus 5.6 wrote about 150 and took at most
