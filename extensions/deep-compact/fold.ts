@@ -9,6 +9,7 @@ import { normalizeContext, type Usage } from "@earendil-works/pi-ai";
 import { compact } from "@earendil-works/pi-coding-agent";
 import { JOIN_RULES, NOTES } from "./instructions.ts";
 import { clip, GROUPS, joinPlainly, pick, shares, shortenPrompt, shortenTexts, tidy, wordsFor } from "./join.ts";
+import { behindLedger, type Closed, type Line, listLedger, openLedger, printLedger, takeChanges } from "./ledger.ts";
 import { keyOf, type Message, type Note, plan, shrink, sizer, type Stretch, widenToolResults, windowLimit } from "./spans.ts";
 import { Barred, Stopped, type Stream, TooLarge, TooLong } from "./stops.ts";
 
@@ -35,6 +36,8 @@ const SETTLE_MS = 1_500;
 const rank = (stop: Stopped) => (stop instanceof Barred ? 0 : ["again", "doubt", "closed"].indexOf(stop.kind) + 1);
 /** The share of the summary that pi's file lists may take. */
 const LISTS_SHARE = 0.1;
+/** The share of the summary that the ledger may take. */
+const LEDGER_SHARE = 0.4;
 
 const noFiles = (): FileOps => ({ read: new Set(), written: new Set(), edited: new Set() });
 
@@ -73,7 +76,7 @@ export function splitFileLists(summary: string): { body: string; lists: string }
 }
 
 /** Pi's file lists in at most `limit` characters. The first names stay, and modified files come first in the claim on the room. */
-export function fileLists({ readFiles, modifiedFiles }: Omit<Details, "parts">, limit: number): string {
+export function fileLists({ readFiles, modifiedFiles }: Pick<Details, "readFiles" | "modifiedFiles">, limit: number): string {
   let room = limit;
   const list = (tag: string, files: readonly string[]) => {
     if (files.length === 0) return "";
@@ -92,6 +95,10 @@ export interface Details {
   modifiedFiles: string[];
   /** The parts of the summary, oldest first. */
   parts: string[];
+  /** Every line of the ledger that holds, also one that the text of the summary has no room for. */
+  ledger?: readonly Line[];
+  /** The lines that this compaction closed. */
+  closed?: readonly Closed[];
 }
 
 const PARTS_NOTE = "This summary is in parts, oldest first. Each part covers its own stretch of the work. Where two parts disagree, the later part is current.";
@@ -142,12 +149,17 @@ export interface FoldOptions {
   earlier?: readonly string[];
   /** The session's file, named where a stretch has no notes. */
   sessionFile?: string;
+  /** The ledger of the session so far. Without it the notes hold the rules, as the parts do. */
+  ledger?: readonly Line[] | undefined;
   /** Notes on stretches of this span that an earlier try finished. */
   held?: readonly Note[];
   /** Gets each note as it is finished, also where the compaction fails later. */
   onNote?: (note: Note) => void;
   onProgress?: (done: number, count: number) => void;
 }
+
+/** All that shapes a note beside its messages. A note of another form does not count. */
+export const formOf = ({ focus, ledger }: Pick<FoldOptions, "focus" | "ledger">): string => JSON.stringify([focus ?? "", ledger !== undefined]);
 
 const time = (message: Message | undefined) => (message?.timestamp ? new Date(message.timestamp).toISOString().slice(0, 16) : "unknown");
 
@@ -163,8 +175,9 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
   const end = Date.now() + options.timeLimitMs - MARGIN_MS;
   const messages = [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages];
   if (messages.length === 0) throw new Error("there is nothing to summarize");
-  // The words of the user shape each note, so notes under other words do not count.
-  const form = focus ?? "";
+  const form = formOf(options);
+  const ledger = options.ledger && openLedger(options.ledger);
+  const listed = options.ledger && listLedger(options.ledger);
   const stretches = plan(messages, options.held ?? [], { form, contextWindow: model.contextWindow, most: PARALLEL_REQUESTS, sizeOf: sizer() });
 
   // One failed request makes the compaction fail, so it also stops the others.
@@ -204,7 +217,7 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
   const lines = focus ? `\nThe user also asks: ${focus}` : "";
   const summarizeAt = (level: CompactArgs[6], part: readonly Message[], until: number, limit: number) =>
     ask(until, async (signal) => {
-      const instructions = `${NOTES(wordsFor(limit))}${lines}`;
+      const instructions = `${NOTES(wordsFor(limit), listed)}${lines}`;
       const result = await compact(
         { ...preparation, messagesToSummarize: [...part], turnPrefixMessages: [], isSplitTurn: false, previousSummary: undefined, fileOps: noFiles() },
         model, undefined, undefined, instructions, signal, level, options.stream, undefined, { enabled: false, maxRetries: 0, baseDelayMs: 0 },
@@ -279,7 +292,11 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
   try {
     const { readFiles, modifiedFiles } = filesOf(preparation.fileOps, messages);
     const lists = fileLists({ readFiles, modifiedFiles }, maxChars * LISTS_SHARE);
-    const room = maxChars - (lists ? lists.length + 2 : 0);
+    const whole = maxChars - (lists ? lists.length + 2 : 0);
+    const where = `They stand in ${options.sessionFile || "the session's file"}, in the last entry of type "compaction" under details.ledger.`;
+    const printed = () => (ledger ? printLedger(ledger.lines(), Math.floor(whole * LEDGER_SHARE), where) : "");
+    // The ledger stands ahead of the parts and takes its room first.
+    let room = whole - behindLedger(printed(), "").length;
     const until = earlier ? Date.now() + (end - Date.now()) * NOTES_TIME : end;
     // The length of the notes follows the length of their stretch.
     const budget = Math.floor(room * (earlier ? NEW_SHARE : 1));
@@ -306,8 +323,12 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
       const part = stretches[index]?.messages ?? [];
       const span = `messages from ${time(part[0])} to ${time(part.at(-1))} UTC`;
       const lost = `${LOST}${span} here. ${options.sessionFile ? `Those messages stand in ${options.sessionFile}.` : ""}`.trim();
-      return { label: `${index + 1} of ${results.length}, ${span}`, text: [text, cut ? lost : ""].filter(Boolean).join("\n\n") };
+      const { changes, body } = ledger ? takeChanges(text, cut) : { changes: [], body: text };
+      ledger?.apply(changes, part);
+      return { label: `${index + 1} of ${results.length}, ${span}`, text: [body, cut ? lost : ""].filter(Boolean).join("\n\n") || "- none" };
     });
+    const head = printed();
+    room = whole - behindLedger(head, "").length;
     // The new notes stand whole. Of the earlier parts the newest stay whole too, and the oldest ones share what is left.
     const claim = room - joinParts([]).length - PART_CHARS * (parts.length + notes.length);
     const size = (list: readonly string[]) => list.reduce((sum, text) => sum + text.length, 0);
@@ -322,15 +343,15 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
         const oldest = parts.slice(0, first);
         const limit = Math.max(claim - size(rest), Math.floor(claim * LEAST_SHARE));
         // The model can write past its limit, and the parts behind this one have no room to give.
-        kept = [cutTo(await shorten(oldest, notes, limit), limit, oldest.join("\n")), ...rest];
+        kept = [cutTo(await shorten(oldest, head ? [{ label: "the ledger", text: head }, ...notes] : notes, limit), limit, oldest.join("\n")), ...rest];
       }
       // Notes that are longer than asked for lose the oldest lines of their longest sections.
       const share = shares(kept.map((text) => text.length), claim);
       kept = kept.map((text, index) => cutTo(text, share[index] ?? 0));
     }
     const body = joinParts(kept);
-    const summary = [clip(body, room), lists].filter(Boolean).join("\n\n");
-    return { summary, firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore, ...(usage ? { usage } : {}), details: { readFiles, modifiedFiles, parts: kept } };
+    const summary = [behindLedger(head, clip(body, room)), lists].filter(Boolean).join("\n\n");
+    return { summary, firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore, ...(usage ? { usage } : {}), details: { readFiles, modifiedFiles, parts: kept, ...(ledger && { ledger: ledger.lines(), closed: ledger.closed() }) } };
   } catch (error) {
     failure.abort();
     let timer: NodeJS.Timeout | undefined;

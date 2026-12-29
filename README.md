@@ -126,7 +126,8 @@ Put these in `~/.pi/agent/deep-compact.json`. Every field is optional.
   "effort": "high",
   "maxChars": 150000,
   "timeLimit": 240,
-  "resendStopped": false
+  "resendStopped": false,
+  "ledger": false
 }
 ```
 
@@ -137,6 +138,7 @@ Put these in `~/.pi/agent/deep-compact.json`. Every field is optional.
 | `maxChars` | `150000` | Characters of the whole summary, file lists included. At least 4000. A small window lowers it, see below |
 | `timeLimit` | `240` | Seconds that one compaction may take. At least 20 |
 | `resendStopped` | `false` | Send a request again that a content filter or a cyber policy alone stopped, see below |
+| `ledger` | `false` | Keep rules, decisions and open items in a list whose lines no later summary rewrites, see "Switches that wait for the evaluation" |
 
 The summary takes at most 0.4 characters for each token of the session model's window, about a tenth of the window: 51,200
 characters at 128k tokens and 25,600 at 64k. From 375k tokens on, `maxChars` alone counts. A model that states no window counts
@@ -170,6 +172,31 @@ passed on to every request.
    summary drops the files that were touched longest ago and counts them.
 7. The whole ends inside `timeLimit`. When it ends, the notes written by then count, and the summary names the messages that
    have none and the session's file that holds them. A shortening that is not finished keeps the newest lines of each section.
+
+## Switches that wait for the evaluation
+
+These change what the agent remembers. No live model has been measured with them yet, so each one is off until you turn it on.
+
+### `ledger`
+
+The summary opens with a list of named lines: rules, open items and decisions. The notes on each segment propose changes to
+it, and a program makes them:
+
+- A new line keeps its words from then on. The writers of later notes see the ledger and propose changes alone.
+- A rule leaves the ledger only where the user lifts or replaces it. The proposal has to quote the user's words, and the
+  program looks for them in the user's messages of that segment. With no such words the line stays. A finished job closes no
+  rule.
+- An open item or a decision closes with words that stand anywhere in the segment, such as the output of a test.
+- The segments are read at the same time, so one of them can lift a rule that another one has just added. The lifting then
+  stands as a line behind the rule, the later line counts, and the next compaction can close the older one.
+
+The ledger takes at most 40% of the summary. Past that, rules claim the room first, then open items, then decisions, the
+latest ones ahead. A line with no room still holds: the summary counts such lines and names the place in the session's file
+that has all of them, `details.ledger` of the last compaction. `details.closed` there lists what a compaction closed, with the
+words that closed it.
+
+Turn it on before the first compaction of a session. Rules of earlier parts stay in those parts. Turned off again, the lines
+go on as the oldest part of the summary.
 
 ## When a request fails
 

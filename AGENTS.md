@@ -8,6 +8,7 @@ messages stay.
 | `extensions/deep-compact/index.ts` | The `session_before_compact` handler: config, model, status, the mark of a failure |
 | `extensions/deep-compact/fold.ts` | Notes, time limit, the parts of the summary |
 | `extensions/deep-compact/spans.ts` | What of a message reaches the model, the segments, the notes that are held for a later try |
+| `extensions/deep-compact/ledger.ts` | The lines of the ledger, the changes to them, and their place in the summary |
 | `extensions/deep-compact/join.ts` | The sections, the request that shortens the oldest parts, the same with no model |
 | `extensions/deep-compact/stops.ts` | A provider's stop, retries, the next models |
 | `extensions/deep-compact/again.ts` | Which stopped requests may go out again |
@@ -18,7 +19,7 @@ messages stay.
 
 - Node runs the TypeScript sources with type stripping. Use only erasable syntax.
 - After code changes, run `npm test` and `npm run typecheck`.
-- `instructions.ts`, the prompt and the shares in `join.ts`, and the limits in `fold.ts`, `spans.ts` and `config.ts` change only through the eval, on sessions that did not shape the change.
+- `instructions.ts`, the prompt and the shares in `join.ts`, and the limits in `fold.ts`, `spans.ts` and `config.ts` change only through the eval, on sessions that did not shape the change. A change of what the agent remembers comes behind a switch in `config.ts` that is off until the eval has run.
 - Eval output holds text of private sessions. Keep it outside this repository.
 - `evals/run.mjs` calls real models.
 - Never stash or discard working changes. Preserve concurrent user edits.
@@ -35,6 +36,7 @@ Tests fail when one of these breaks.
 - A finished note is written once. A failure keeps it in its entry, and the next try sends only the stretches without one.
 - The summary, with its file lists, never passes `maxChars`, whatever the model writes and however many compactions came before.
 - The new notes and the newest parts stay byte for byte while the summary fits. The oldest parts are shortened first.
+- With `ledger`, a line keeps its words until it is closed. A rule closes only with words that stand in a message of the user or in a later line. A line that has no room in the summary stays in `details.ledger`.
 - The whole ends inside `timeLimit`. Behind it the summary says which messages have no notes and which file holds them.
 - After one failure or an abort by the user no request starts, no partial answer is taken, and no progress is reported.
 - Only a stop by the content filter or the cyber policy alone may go out again, see `again.ts`. Every other one is sent once, under every setting. The AWS client below pi sends no request again by itself, so each send here is one request there. One that a model stopped at each of its sends is closed where no other model answered.

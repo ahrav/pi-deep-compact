@@ -274,6 +274,41 @@ test("the summary takes at most 0.4 characters for each token of the session's w
   }
 });
 
+test("with the ledger on, a rule keeps its words from one compaction to the next until the user lifts it", async () => {
+  writeFileSync(join(agentDir, "deep-compact.json"), '{"ledger":true}');
+  const entries = [];
+  const round = async (words, answer) => {
+    const s = setup([answer]);
+    const previousSummary = entries.at(-1)?.summary;
+    const { compaction: made } = await s.run({ preparation: preparation([user(words)], { previousSummary }), branchEntries: [...entries] });
+    entries.push(compaction(made.details, { fromHook: true, summary: made.summary }));
+    return { summary: made.summary, prompt: s.requests[0].prompt, details: made.details };
+  };
+  const body = (n) => `## Goal\n- part ${n}`;
+  await round("never push to main", `## Ledger\n- add rule [no-push]: Never push to main.\n\n${body(1)}`);
+  const second = await round("go on", `## Ledger\n- close [no-push]: "the work is finished"\n\n${body(2)}`);
+  assert.ok(second.prompt.includes("- rule [no-push] Never push to main."));
+  assert.ok(second.summary.includes("- [no-push] Never push to main."));
+  assert.deepEqual(second.details.parts, [body(1), body(2)]);
+  // A summary of another writer in between closes no line.
+  entries.push(compaction({}, { fromHook: true, summary: "## Goal\n- another writer" }));
+  const third = await round("you can push to main now", `## Ledger\n- close [no-push]: "you can push to main now"\n\n${body(3)}`);
+  assert.deepEqual(third.details.parts, ["## Goal\n- another writer", body(3)]);
+  assert.deepEqual([third.details.ledger, third.details.closed.length], [[], 1]);
+  assert.ok(!third.summary.includes("Never push"));
+});
+
+test("a ledger that was turned off goes on as the oldest part, once", async () => {
+  const lines = [{ kind: "rule", name: "no-push", text: "Never push to main." }];
+  const first = compaction({ readFiles: [], modifiedFiles: [], parts: ["## Goal\n- one"], ledger: lines, closed: [] }, { fromHook: true, summary: "## Ledger\n\n### Rules\n- [no-push] Never push to main.\n\n---\n\n## Goal\n- one" });
+  const s = setup(() => SUMMARY);
+  const { compaction: made } = await s.run({ preparation: preparation([user("a")], { previousSummary: first.summary }), branchEntries: [first] });
+  assert.deepEqual(made.details.parts, ["## Constraints & Preferences\n- Never push to main.", "## Goal\n- one", SUMMARY]);
+  assert.deepEqual(made.details.ledger, []);
+  const again = readEarlier({ preparation: preparation([], { previousSummary: made.summary }), branchEntries: [first, compaction(made.details, { fromHook: true, summary: made.summary })] });
+  assert.deepEqual([again.earlier, again.ledger], [made.details.parts, []]);
+});
+
 test("the parts of the last summary are read one by one", () => {
   const out = readEarlier({ preparation: preparation([], { previousSummary: `${joinParts(["one", "two"])}${lists}` }), branchEntries: [compaction({ parts: ["one", "two"], readFiles: [], modifiedFiles: [] })] });
   assert.deepEqual(out.earlier, ["one", "two"]);

@@ -13,12 +13,14 @@ export interface Config {
   timeLimit: number;
   /** A request that a content filter or a cyber policy alone stopped may go out again. */
   resendStopped: boolean;
+  /** Rules, decisions and open items stand in a ledger whose lines no later summary rewrites. */
+  ledger: boolean;
 }
 
 /** The switches of the config. Each is off unless the file says `true`. */
-const SWITCHES = ["resendStopped"] as const;
+const SWITCHES = ["resendStopped", "ledger"] as const;
 
-export const DEFAULT_CONFIG: Config = { effort: "high", maxChars: 150_000, timeLimit: 240, resendStopped: false };
+export const DEFAULT_CONFIG: Config = { effort: "high", maxChars: 150_000, timeLimit: 240, resendStopped: false, ledger: false };
 
 /** Parses the text of deep-compact.json. Throws an error that names the wrong field. */
 export function parseConfig(text: string): Config {

@@ -6,10 +6,35 @@ const RULES = `"## Constraints & Preferences" lists every rule that still govern
 - When a previous summary is given, carry over each of its rules. Remove a rule only when the user lifted or replaced it, or when the work it governs is finished. When a rule was replaced, state only the current one.
 - Name the document a rule comes from, with its path, so that it can be read again.`;
 
-/** Appended to pi's own summary prompt in each request that reads messages. */
-export const NOTES = (words: number): string => `Keep the rules of the work complete. These instructions override any request above for brevity or for a fixed set of sections.
+/** The rules for a session with a ledger. `lines` is the ledger as it stands ahead of these messages. */
+const LEDGER = (lines: string): string => `The rules, decisions and open items of the session stand in a ledger, one named line each. A program keeps the ledger and carries each line through all later summaries word for word. You write only what changes in it.
 
-${RULES}
+Begin your answer with the section "## Ledger", ahead of the sections above. Write one line for each change, in one of these forms:
+- add rule [short-name]: the rule in its operative words, with who set it, or the document it comes from with its path
+- add decision [short-name]: what was chosen or tried, why, and what ruled out the alternative
+- add open [short-name]: what is unfinished, deferred or unverified, or what waits on the user
+- close [name]: "words copied from the messages above that lift the rule, undo the decision or finish the item"
+- replace [name]: the whole new line <= "words copied from the messages above that change it"
+
+- Add each instruction, prohibition, limit, required step or check, approval requirement, and reporting or format requirement that comes from the user, or from a brief, plan, skill, or policy document that the user told the agent to follow. Include rules that have not come into play yet.
+- A rule has a line of its own with its operative words, commands, paths, numbers, and exceptions. Do not merge separate prohibitions into a general phrase, and do not leave out members of a list.
+- Write each line so that it can be understood alone, in at most 400 characters. A short name has two to four words.
+- Close or replace a rule only where the user lifts or replaces it, and quote the user. A rule holds on when the work it governs is finished.
+- Where the messages change something that the ledger below does not hold, add a line that says what holds now.
+- Where a later line of the ledger below lifts or replaces an earlier one, close the earlier one and quote the later line.
+- Leave out each line of the ledger below that still holds. Where nothing changes, write "- none".
+
+The ledger ahead of these messages:
+<ledger>
+${lines}
+</ledger>
+
+Under "## Constraints & Preferences" write "- See the ledger." alone. Elsewhere, give only what the ledger's lines leave out.`;
+
+/** Appended to pi's own summary prompt in each request that reads messages. With a `ledger`, the rules go there. */
+export const NOTES = (words: number, ledger?: string): string => `Keep the rules of the work complete. These instructions override any request above for brevity or for a fixed set of sections.
+
+${ledger === undefined ? RULES : LEDGER(ledger)}
 
 Under the open or remaining work, list each unfinished, deferred, and unverified item, and each question that waits on the user. Under the decisions, record each approach that was tried and abandoned, with the reason.
 

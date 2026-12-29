@@ -7,7 +7,7 @@ import { DEFAULT_CONFIG, parseConfig, readConfig, resends } from "../extensions/
 
 test("an absent file and an empty object give the defaults", () => {
   assert.deepEqual(readConfig(join(tmpdir(), "no-such-deep-compact.json")), DEFAULT_CONFIG);
-  assert.deepEqual(parseConfig("{}"), { effort: "high", maxChars: 150_000, timeLimit: 240, resendStopped: false });
+  assert.deepEqual(parseConfig("{}"), { effort: "high", maxChars: 150_000, timeLimit: 240, resendStopped: false, ledger: false });
 });
 
 test("a model id keeps the slashes after its provider", () => {
@@ -25,9 +25,11 @@ test("the bound and the time limit are whole numbers with a floor", () => {
 });
 
 test("a switch is off unless the file says true, and takes no other value", () => {
-  assert.equal(parseConfig('{"resendStopped":true}').resendStopped, true);
-  assert.equal(parseConfig('{"resendStopped":false}').resendStopped, false);
-  for (const value of ["null", "1", '"true"', "[]"]) assert.throws(() => parseConfig(`{"resendStopped":${value}}`), /"resendStopped" must be true or false/);
+  for (const name of ["resendStopped", "ledger"]) {
+    assert.deepEqual(parseConfig(`{"${name}":true}`), { ...DEFAULT_CONFIG, [name]: true });
+    assert.deepEqual(parseConfig(`{"${name}":false}`), DEFAULT_CONFIG);
+    for (const value of ["null", "1", '"true"', "[]"]) assert.throws(() => parseConfig(`{"${name}":${value}}`), new RegExp(`"${name}" must be true or false`));
+  }
 });
 
 test("a stopped request goes out again only where a file that reads says so", () => {

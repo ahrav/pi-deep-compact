@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { type CompactionEntry, type ExtensionAPI, type ExtensionContext, getAgentDir, type SessionBeforeCompactEvent, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { type Config, DEFAULT_CONFIG, readConfig, resends } from "./config.ts";
 import { type Compaction, type Details, foldCompaction, joinParts, type Preparation, splitFileLists } from "./fold.ts";
+import { type Line, ledgerAsPart, linesOf, withoutLedger } from "./ledger.ts";
 import type { Note } from "./spans.ts";
 import { Barred, followers, isListed, type Kind, list, Stopped, sender, stopsStay, turnStopped } from "./stops.ts";
 
@@ -23,15 +24,19 @@ const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filt
 
 /**
  * Reads what the last compaction left: the parts of its summary, and the file lists, which pi carries forward only from
- * its own compactions. A summary of another writer is one part, and lists that the details do not hold stay in it.
+ * its own compactions. A summary of another writer is one part, and lists that the details do not hold stay in it. The
+ * ledger is the last one of the branch, since a summary of another writer closes none of its lines.
  */
-export function readEarlier(event: Pick<SessionBeforeCompactEvent, "preparation" | "branchEntries">): { preparation: Preparation; earlier: string[] } {
+export function readEarlier(event: Pick<SessionBeforeCompactEvent, "preparation" | "branchEntries">): { preparation: Preparation; earlier: string[]; ledger: Line[] } {
   const { preparation } = event;
-  const previous = event.branchEntries.findLast((entry): entry is CompactionEntry => entry.type === "compaction");
-  const details = (previous?.details ?? {}) as Partial<Record<keyof Details, unknown>>;
+  const compactions = event.branchEntries.filter((entry): entry is CompactionEntry => entry.type === "compaction");
+  const detailsOf = (entry: CompactionEntry | undefined) => (entry?.details ?? {}) as Partial<Record<keyof Details, unknown>>;
+  const details = detailsOf(compactions.at(-1));
+  const ledger = linesOf(detailsOf(compactions.findLast((entry) => Array.isArray(detailsOf(entry).ledger))).ledger);
   const { read, written, edited } = preparation.fileOps;
   const fileOps = { read: new Set([...read, ...strings(details.readFiles)]), written: new Set(written), edited: new Set([...edited, ...strings(details.modifiedFiles)]) };
-  const text = preparation.previousSummary ?? "";
+  const summary = preparation.previousSummary ?? "";
+  const text = linesOf(details.ledger).length > 0 ? withoutLedger(summary) : summary;
   const held = Array.isArray(details.readFiles) || Array.isArray(details.modifiedFiles);
   const { body } = splitFileLists(text);
   const whole = (held && body.trim() ? body : text).trim();
@@ -40,7 +45,7 @@ export function readEarlier(event: Pick<SessionBeforeCompactEvent, "preparation"
   const joined = joinParts(parts).trim();
   // A path that holds `<` keeps splitFileLists from the lists behind the parts.
   const known = parts.length > 0 && (joined === body.trim() || (text.startsWith(joined) && /^\s*<(?:read|modified)-files>\n/.test(text.slice(joined.length))));
-  return { preparation: { ...preparation, fileOps }, earlier: known ? parts : whole ? [whole] : [] };
+  return { preparation: { ...preparation, fileOps }, earlier: known ? parts : whole ? [whole] : [], ledger };
 }
 
 /** The finished notes that a failure left. An entry of the session's file can hold anything, so each field is looked at. */
@@ -133,7 +138,9 @@ export default function deepCompact(pi: ExtensionAPI): void {
     // The next try takes the notes that this one finishes, and those that it took itself.
     const notes = notesOf(last?.notes);
     try {
-      const { preparation, earlier } = readEarlier(event);
+      const { preparation, earlier, ledger } = readEarlier(event);
+      // Where the ledger was turned off since, its lines go on as the oldest part.
+      const turnedOff = !config.ledger && ledger.length > 0;
       const compaction = await foldCompaction(preparation, {
         model,
         effort: config.effort,
@@ -141,7 +148,8 @@ export default function deepCompact(pi: ExtensionAPI): void {
         maxChars: Math.min(config.maxChars, Math.floor((ctx.model?.contextWindow || UNKNOWN_WINDOW) * WINDOW_CHARS)),
         timeLimitMs: config.timeLimit * 1_000,
         ...(event.customInstructions ? { focus: event.customInstructions } : {}),
-        earlier,
+        earlier: turnedOff ? [ledgerAsPart(ledger), ...earlier] : earlier,
+        ledger: config.ledger ? ledger : undefined,
         sessionFile: ctx.sessionManager.getSessionFile() ?? "",
         held: [...notes],
         onNote: (note) => notes.push(note),
@@ -158,6 +166,7 @@ export default function deepCompact(pi: ExtensionAPI): void {
         signal: event.signal,
         onProgress: (done, count) => status(`noted ${done} of ${count} stretches`),
       });
+      if (turnedOff) compaction.details.ledger = [];
       return { compaction };
     } catch (error) {
       const stop = error instanceof Stopped;

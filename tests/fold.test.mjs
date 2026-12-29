@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import fc from "fast-check";
-import { addUsage, fileLists, foldCompaction, joinParts, NEW_SHARE, splitFileLists } from "../extensions/deep-compact/fold.ts";
+import { addUsage, fileLists, foldCompaction, formOf, joinParts, NEW_SHARE, splitFileLists } from "../extensions/deep-compact/fold.ts";
 import { GROUPS, joinPlainly, pick, tidy } from "../extensions/deep-compact/join.ts";
 import { keyOf, plan, SEGMENT_CHARS, segment, segmentLimit, sizer, TOOL_RESULT_CHARS, widenToolResults } from "../extensions/deep-compact/spans.ts";
 import { Stopped, sender } from "../extensions/deep-compact/stops.ts";
@@ -430,7 +430,7 @@ test("a stretch that exceeds the context window goes out once more at half its s
     assert.ok(requests[1].prompt.length < requests[0].prompt.length / 2 + 6_000, `${requests[0].prompt.length} ${requests[1].prompt.length}`);
     for (const end of ends) assert.ok(requests[1].prompt.includes(end), end);
     assert.equal(out.summary, NOTE(span === typed ? "GO" : "short"));
-    assert.equal(notes[0].key, keyOf(span, ""));
+    assert.equal(notes[0].key, keyOf(span, formOf({})));
   }
   const { stream, requests } = scriptedStream(() => full);
   await assert.rejects(foldCompaction(preparation(results), options(sender({ stream }), { model: window })), /too long/);
@@ -578,7 +578,7 @@ test("a plan holds each message once and in order, takes a held note only for it
 test("the length of the notes follows the length of their stretch", async () => {
   const { stream, requests } = scriptedStream(both);
   const held = [user(`HELD ${"x".repeat(100_000)}`)];
-  const note = { at: 0, count: 1, key: keyOf(held, ""), text: NOTE("HELD") };
+  const note = { at: 0, count: 1, key: keyOf(held, formOf({})), text: NOTE("HELD") };
   // A long stretch, and behind a held note a short one.
   await foldCompaction(preparation([...held, user("tail")]), options(stream, { held: [note], maxChars: 40_000 }));
   const words = (prompt) => Number(/Write no more than (\d+) words/.exec(prompt)[1]);
