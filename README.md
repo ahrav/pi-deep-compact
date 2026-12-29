@@ -127,7 +127,8 @@ Put these in `~/.pi/agent/deep-compact.json`. Every field is optional.
   "maxChars": 150000,
   "timeLimit": 240,
   "resendStopped": false,
-  "ledger": false
+  "ledger": false,
+  "aging": false
 }
 ```
 
@@ -139,6 +140,7 @@ Put these in `~/.pi/agent/deep-compact.json`. Every field is optional.
 | `timeLimit` | `240` | Seconds that one compaction may take. At least 20 |
 | `resendStopped` | `false` | Send a request again that a content filter or a cyber policy alone stopped, see below |
 | `ledger` | `false` | Keep rules, decisions and open items in a list whose lines no later summary rewrites, see "Switches that wait for the evaluation" |
+| `aging` | `false` | Shorten old notes with versions that were written along with them, see the same section |
 
 The summary takes at most 0.4 characters for each token of the session model's window, about a tenth of the window: 51,200
 characters at 128k tokens and 25,600 at 64k. From 375k tokens on, `maxChars` alone counts. A model that states no window counts
@@ -197,6 +199,21 @@ words that closed it.
 
 Turn it on before the first compaction of a session. Rules of earlier parts stay in those parts. Turned off again, the lines
 go on as the oldest part of the summary.
+
+### `aging`
+
+Each request for notes also writes two shorter versions, of at most a quarter and a sixteenth of the full length. When the
+summary is full, a program puts them in the place of the full notes:
+
+- The oldest notes step down first. Each note takes one step before any takes its second.
+- Notes that have no shorter version left are left out, the oldest first. One line counts them and names their place in the
+  session's file, `details.notes` of the compaction that wrote them.
+- The new notes stand in full, and no text is written a second time. No request shortens, so that wait goes away. The notes
+  themselves take longer, since they are up to a third more text.
+- A version that the writer left out, or that the time limit cut, is cut by a program from the longer one.
+
+A summary from before the switch has no shorter versions. Once it no longer fits, five requests shorten it one time, and from
+then on it ages like the others.
 
 ## When a request fails
 

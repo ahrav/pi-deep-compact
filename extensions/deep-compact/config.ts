@@ -15,12 +15,14 @@ export interface Config {
   resendStopped: boolean;
   /** Rules, decisions and open items stand in a ledger whose lines no later summary rewrites. */
   ledger: boolean;
+  /** Old notes give way to shorter versions that were written with them, in the place of a request that shortens. */
+  aging: boolean;
 }
 
 /** The switches of the config. Each is off unless the file says `true`. */
-const SWITCHES = ["resendStopped", "ledger"] as const;
+const SWITCHES = ["resendStopped", "ledger", "aging"] as const;
 
-export const DEFAULT_CONFIG: Config = { effort: "high", maxChars: 150_000, timeLimit: 240, resendStopped: false, ledger: false };
+export const DEFAULT_CONFIG: Config = { effort: "high", maxChars: 150_000, timeLimit: 240, resendStopped: false, ledger: false, aging: false };
 
 /** Parses the text of deep-compact.json. Throws an error that names the wrong field. */
 export function parseConfig(text: string): Config {

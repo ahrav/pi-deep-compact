@@ -31,6 +31,22 @@ ${lines}
 
 Under "## Constraints & Preferences" write "- See the ledger." alone. Elsewhere, give only what the ledger's lines leave out.`;
 
+/** The shorter versions of a note, by the tag around each and its share of the full note's length. */
+export const VERSIONS = [
+  { tag: "shorter", share: 1 / 4 },
+  { tag: "shortest", share: 1 / 16 },
+] as const;
+
+/** Asks for the shorter versions of a note of at most `words` words. */
+export const SHORTER = (words: number): string => `
+
+Behind the summary, write two shorter versions of it. They take its place when the work has moved on: a program swaps them in, and no model sees this conversation again then.
+
+- ${VERSIONS.map(({ tag, share }) => `Put one between <${tag}> and </${tag}>, each tag on a line of its own, in at most ${Math.floor(words * share)} words.`).join("\n- ")}
+- The bound on the words of the summary does not count them.
+- Each version stands alone, under the same headings. Leave out a heading with nothing below it.
+- Keep in this order: rules and limits in force, decisions with their reasons, approaches that were ruled out and why, open work, exact ids, paths and numbers that later work needs. Leave out finished steps first.`;
+
 /** Appended to pi's own summary prompt in each request that reads messages. With a `ledger`, the rules go there. */
 export const NOTES = (words: number, ledger?: string): string => `Keep the rules of the work complete. These instructions override any request above for brevity or for a fixed set of sections.
 

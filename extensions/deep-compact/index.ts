@@ -5,6 +5,7 @@
  */
 import { join } from "node:path";
 import { type CompactionEntry, type ExtensionAPI, type ExtensionContext, getAgentDir, type SessionBeforeCompactEvent, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { type Item, itemsOf, keptIn } from "./aging.ts";
 import { type Config, DEFAULT_CONFIG, readConfig, resends } from "./config.ts";
 import { type Compaction, type Details, foldCompaction, joinParts, type Preparation, splitFileLists } from "./fold.ts";
 import { type Line, ledgerAsPart, linesOf, withoutLedger } from "./ledger.ts";
@@ -27,7 +28,7 @@ const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filt
  * its own compactions. A summary of another writer is one part, and lists that the details do not hold stay in it. The
  * ledger is the last one of the branch, since a summary of another writer closes none of its lines.
  */
-export function readEarlier(event: Pick<SessionBeforeCompactEvent, "preparation" | "branchEntries">): { preparation: Preparation; earlier: string[]; ledger: Line[] } {
+export function readEarlier(event: Pick<SessionBeforeCompactEvent, "preparation" | "branchEntries">): { preparation: Preparation; earlier: string[]; aged: Item[]; ordinal: number; ledger: Line[] } {
   const { preparation } = event;
   const compactions = event.branchEntries.filter((entry): entry is CompactionEntry => entry.type === "compaction");
   const detailsOf = (entry: CompactionEntry | undefined) => (entry?.details ?? {}) as Partial<Record<keyof Details, unknown>>;
@@ -45,7 +46,9 @@ export function readEarlier(event: Pick<SessionBeforeCompactEvent, "preparation"
   const joined = joinParts(parts).trim();
   // A path that holds `<` keeps splitFileLists from the lists behind the parts.
   const known = parts.length > 0 && (joined === body.trim() || (text.startsWith(joined) && /^\s*<(?:read|modified)-files>\n/.test(text.slice(joined.length))));
-  return { preparation: { ...preparation, fileOps }, earlier: known ? parts : whole ? [whole] : [], ledger };
+  const earlier = known ? parts : whole ? [whole] : [];
+  const aged = itemsOf(earlier, known ? details.shown : undefined, keptIn(compactions.map(detailsOf)));
+  return { preparation: { ...preparation, fileOps }, earlier, aged, ordinal: compactions.length + 1, ledger };
 }
 
 /** The finished notes that a failure left. An entry of the session's file can hold anything, so each field is looked at. */
@@ -138,9 +141,10 @@ export default function deepCompact(pi: ExtensionAPI): void {
     // The next try takes the notes that this one finishes, and those that it took itself.
     const notes = notesOf(last?.notes);
     try {
-      const { preparation, earlier, ledger } = readEarlier(event);
+      const { preparation, earlier, aged, ordinal, ledger } = readEarlier(event);
       // Where the ledger was turned off since, its lines go on as the oldest part.
       const turnedOff = !config.ledger && ledger.length > 0;
+      const former = turnedOff ? [ledgerAsPart(ledger)] : [];
       const compaction = await foldCompaction(preparation, {
         model,
         effort: config.effort,
@@ -148,7 +152,8 @@ export default function deepCompact(pi: ExtensionAPI): void {
         maxChars: Math.min(config.maxChars, Math.floor((ctx.model?.contextWindow || UNKNOWN_WINDOW) * WINDOW_CHARS)),
         timeLimitMs: config.timeLimit * 1_000,
         ...(event.customInstructions ? { focus: event.customInstructions } : {}),
-        earlier: turnedOff ? [ledgerAsPart(ledger), ...earlier] : earlier,
+        earlier: [...former, ...earlier],
+        ...(config.aging && { aged: [...former.map((text) => ({ text, level: 0 })), ...aged], ordinal }),
         ledger: config.ledger ? ledger : undefined,
         sessionFile: ctx.sessionManager.getSessionFile() ?? "",
         held: [...notes],
