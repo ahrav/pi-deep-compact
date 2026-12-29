@@ -155,7 +155,8 @@ passed on to every request.
    instructions. They ask for every standing rule with its exact words and source, every decision and abandoned approach
    with its reason, and every open item.
 3. Up to 20,000 characters of each tool result reach the model. Pi's own compaction sends 2,000, so a rule further down a
-   brief or a skill file is lost there.
+   brief or a skill file is lost there. Of a longer result both ends stay, cut at line ends, since a log has its error at the
+   end. An image leaves a line that says where it stood.
 4. The notes on each segment stand whole, as the parts of the summary, oldest first. The parts of earlier compactions stay
    byte for byte while all parts fit into `maxChars`.
 5. Past that length, five requests at the same time shorten the oldest parts into one, each for its own sections. They leave

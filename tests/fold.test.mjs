@@ -18,22 +18,38 @@ const message = fc.oneof(
 const messages = fc.array(message, { maxLength: 25 });
 
 
-test("widening gives pi's serializer the whole tool result up to the cap, and the cap's worth of a longer one", () => {
+/** What pi's serializer makes of a tool result, with its pieces joined again. */
+const seenOf = (value) => serialize(widenToolResults([result(value)])).split("\n\n[Tool result]: ").join("").replace(/^\[Tool result\]: /, "");
+
+test("widening gives pi's serializer the whole tool result up to the cap, and both ends of a longer one", () => {
   fc.assert(fc.property(longText, (value) => {
-    const pieces = widenToolResults([result(value)]);
-    const seen = serialize(pieces).split("\n\n[Tool result]: ").join("").replace(/^\[Tool result\]: /, "");
-    if (value.length <= TOOL_RESULT_CHARS) assert.equal(seen, value);
-    else assert.equal(seen, `${value.slice(0, TOOL_RESULT_CHARS)}\n[... ${value.length - TOOL_RESULT_CHARS} more characters truncated]`);
+    const seen = seenOf(value);
+    if (value.length <= TOOL_RESULT_CHARS) return void assert.equal(seen, value);
+    const [head, tail] = [value.slice(0, TOOL_RESULT_CHARS / 2), value.slice(-TOOL_RESULT_CHARS / 2)];
+    assert.equal(seen, `${head}\n[... ${value.length - TOOL_RESULT_CHARS} characters left out here ...]\n${tail}`);
   }), { numRuns: 200 });
 });
 
+test("the end of a long command output reaches the notes, and no cut stands inside a line", () => {
+  const lines = Array.from({ length: 1_200 }, (_, i) => `test ${i} ... ok (${i * 7} ms)`);
+  const log = [...lines, "error[E0308]: mismatched types", "test result: FAILED. 1199 passed; 1 failed", "[Full output: /tmp/pi-bash-1.log]"].join("\n");
+  assert.ok(log.length > TOOL_RESULT_CHARS);
+  const seen = seenOf(log);
+  for (const line of ["test 0 ... ok (0 ms)", "error[E0308]: mismatched types", "test result: FAILED. 1199 passed; 1 failed", "[Full output: /tmp/pi-bash-1.log]"]) assert.ok(seen.includes(line), line);
+  const whole = new Set(log.split("\n"));
+  const left = seen.split("\n").filter((line) => !whole.has(line));
+  assert.equal(left.length, 1);
+  assert.equal(Number(/^\[\.\.\. (\d+) characters left out here \.\.\.\]$/.exec(left[0])[1]) + seen.length - left[0].length - 1, log.length);
+  for (const piece of widenToolResults([result(log)]).map(resultText).slice(0, -1)) assert.ok(piece.endsWith("\n"));
+});
+
 test("no cut parts a character that takes two code units", () => {
-  for (const [before, after] of [[1_999, 3_000], [19_999, 5_000], [3_999, 0], [1_998, 3_000]]) {
+  for (const [before, after] of [[1_999, 3_000], [9_999, 15_000], [19_999, 9_999], [3_999, 0], [1_998, 3_000]]) {
     const value = `${"a".repeat(before)}😀${"b".repeat(after)}`;
     const pieces = widenToolResults([result(value)]).map(resultText);
     assert.ok(pieces.every((piece) => piece.isWellFormed() && piece.length <= 2_000));
     const joined = pieces.join("");
-    assert.ok(value.length <= TOOL_RESULT_CHARS ? joined === value : joined.startsWith("a".repeat(before)) && joined.includes("more characters truncated"));
+    assert.ok(value.length <= TOOL_RESULT_CHARS ? joined === value : joined.startsWith("a".repeat(9_999)) && joined.includes("characters left out here") && joined.isWellFormed());
   }
 });
 
@@ -91,9 +107,17 @@ test("sizes at the edge of a cap", () => {
   assert.equal(widenToolResults(one)[0], one[0]);
 });
 
-test("an image in a long tool result adds no text", () => {
-  const mixed = { ...result("q".repeat(3_000)), content: [{ type: "text", text: "q".repeat(1_500) }, { type: "image", data: "AAAA", mimeType: "image/png" }, { type: "text", text: "r".repeat(1_500) }] };
-  assert.equal(widenToolResults([mixed]).map(resultText).join(""), "q".repeat(1_500) + "r".repeat(1_500));
+test("an image of a tool or of the user leaves a line that names it", () => {
+  const image = { type: "image", data: "AAAA", mimeType: "image/png" };
+  const mark = "[An image stands here (image/png). Its content is not in this text.]";
+  const long = { ...result("x"), content: [{ type: "text", text: "q".repeat(1_500) }, image, { type: "text", text: "r".repeat(1_500) }] };
+  assert.equal(widenToolResults([long]).map(resultText).join(""), `${"q".repeat(1_500)}\n${mark}\n${"r".repeat(1_500)}`);
+  for (const message of [{ ...result("x"), content: [image] }, { ...user("x"), content: [{ type: "text", text: "see" }, image] }, { role: "custom", customType: "c", display: true, timestamp: 1, content: [image] }]) {
+    const copy = structuredClone(message);
+    assert.ok(serialize(widenToolResults([message])).includes(mark), message.role);
+    assert.ok(!serialize([message]).includes("image"), message.role);
+    assert.deepEqual(message, copy);
+  }
 });
 
 test("a group that ends exactly at the limit stays in the segment", () => {

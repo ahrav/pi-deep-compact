@@ -39,29 +39,57 @@ const rank = (stop: Stopped) => (stop instanceof Barred ? 0 : ["again", "doubt",
 /** The share of the summary that pi's file lists may take. */
 const LISTS_SHARE = 0.1;
 
-/** The end of a slice of at most `size` characters from `start` that keeps a surrogate pair whole. */
+/**
+ * The end of a slice of at most `size` characters from `start`: behind the last line end in its second half, else behind the
+ * last space there. A slice with neither takes its full size and keeps a surrogate pair whole.
+ */
 function sliceEnd(text: string, start: number, size: number): number {
   const end = start + size;
   if (end >= text.length) return text.length;
+  for (const mark of ["\n", " "]) {
+    const at = text.lastIndexOf(mark, end - 1);
+    if (at >= start + size / 2) return at + 1;
+  }
   const unit = text.charCodeAt(end - 1);
   return unit >= 0xd800 && unit <= 0xdbff ? end - 1 : end;
 }
 
+/** Both ends of a text of more than `most` characters, with a line between them that says how much is left out. An error stands at the end as a rule. */
+function bothEnds(text: string, most: number): string {
+  if (text.length <= most) return text;
+  const half = Math.floor(most / 2);
+  const head = text.slice(0, sliceEnd(text, 0, half));
+  let from = text.length - half;
+  const starts = ["\n", " "].map((mark) => text.indexOf(mark, from - 1) + 1);
+  const start = starts.find((at) => at > 0 && at <= from + half / 2);
+  const unit = text.charCodeAt(from);
+  from = start ?? (unit >= 0xdc00 && unit <= 0xdfff ? from + 1 : from);
+  return `${head}${head.endsWith("\n") ? "" : "\n"}[... ${from - head.length} characters left out here ...]\n${text.slice(from)}`;
+}
+
+/** The message with a line of text in the place of each image, since pi's serializer passes images over. */
+function markImages(message: Message): Message {
+  if (!("content" in message) || !Array.isArray(message.content)) return message;
+  const content: readonly { type: string; mimeType?: string }[] = message.content;
+  if (!content.some(({ type }) => type === "image")) return message;
+  return { ...message, content: content.map((block) => (block.type === "image" ? { type: "text", text: `\n[An image stands here (${block.mimeType ?? "unknown type"}). Its content is not in this text.]\n` } : block)) } as Message;
+}
+
 /**
- * Splits each long tool result into messages short enough for pi's serializer to keep whole. Text past
- * TOOL_RESULT_CHARS is replaced by a note of its length.
+ * Splits each long tool result into messages short enough for pi's serializer to keep whole. Of a result longer than
+ * TOOL_RESULT_CHARS both ends stay. An image, of a tool or of the user, leaves a line that names it.
  */
 export function widenToolResults(messages: readonly Message[]): Message[] {
   return messages.flatMap((message): Message[] => {
-    if (message.role !== "toolResult") return [message];
-    const text = message.content.map((block) => (block.type === "text" ? block.text : "")).join("");
-    if (text.length <= PI_TOOL_RESULT_CHARS) return [message];
-    const cap = sliceEnd(text, 0, TOOL_RESULT_CHARS);
-    const kept = cap < text.length ? `${text.slice(0, cap)}\n[... ${text.length - cap} more characters truncated]` : text;
+    const marked = markImages(message);
+    if (marked.role !== "toolResult") return [marked];
+    const text = marked.content.map((block) => (block.type === "text" ? block.text : "")).join("");
+    if (text.length <= PI_TOOL_RESULT_CHARS) return [marked];
+    const kept = bothEnds(text, TOOL_RESULT_CHARS);
     const pieces: Message[] = [];
     for (let start = 0, end = 0; start < kept.length; start = end) {
       end = sliceEnd(kept, start, PI_TOOL_RESULT_CHARS);
-      pieces.push({ ...message, content: [{ type: "text", text: kept.slice(start, end) }] });
+      pieces.push({ ...marked, content: [{ type: "text", text: kept.slice(start, end) }] });
     }
     return pieces;
   });
