@@ -9,8 +9,26 @@ and the next try asks only for the missing ones. Pi tries again when the context
 | A segment is too long for the model | Tries the next model with room. If there is none, sends the segment once more at half its size |
 | A provider stops the request because of its content | Sends it once. See [provider stops](#provider-stops) |
 | You cancel | Writes no summary |
+| Pi gets two compact commands in the same instant | The one that reaches this extension first writes. The other one ends with an error and sends nothing, with the limits under [two at once](#two-compactions-at-once) |
 
 A failure while the agent works is tried once more. After that, pi's own compaction time decides.
+
+## Two compactions at once
+
+Pi starts two compact commands that it gets in the same instant, for example through its RPC mode. This extension lets one write
+at a time: the one that reaches it first. The other one waits until pi is idle, a minute at most, and then ends with an error. Pi
+1.12.0 itself has no such rule, so these limits stay:
+
+- The second command can end with an error text of pi's own that does not name the reason.
+- This extension does not see when pi takes its answer. If the second command reaches it behind the answer and ahead of that moment,
+  the second one writes too, and pi drops the summary or the error of the first. A request that a provider stopped is still sent
+  once. This takes another extension that holds up the second command, and one that holds up the first.
+- If an extension behind this one takes longer than a minute for the first command, pi drops the result of the first too.
+- If another extension holds the second command up ahead of this one, a cancel at that time does not reach the first. It then writes
+  to its end.
+- A compact command that comes while an earlier one writes cancels the earlier one, and starts anew.
+
+Send a session one compact command, and wait for its answer.
 
 ## Next models
 
