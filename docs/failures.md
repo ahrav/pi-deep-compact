@@ -1,0 +1,56 @@
+# When a request fails
+
+If no model answers, the compaction fails and the session continues with all its messages. The extension keeps the finished notes,
+and the next try asks only for the missing ones. Pi tries again when the context has grown by a tenth. `/compact` tries at once.
+
+| What happened | What the extension does |
+|---|---|
+| Rate limit, lost connection, or another ordinary fault | Sends the request up to three more times, then tries the next model |
+| A segment is too long for the model | Tries the next model with room. If there is none, sends the segment once more at half its size |
+| A provider stops the request because of its content | Sends it once. See [provider stops](#provider-stops) |
+| You cancel | Writes no summary |
+
+A failure while the agent works is tried once more. After that, pi's own compaction time decides.
+
+## Next models
+
+The extension reads the words `provider/model` in `FILTER_RECOVERY_ORDER`. Without that variable it reads the JSON list in
+`~/.pi/agent/extensions/model-ladder.json`. Without either, a request stays on its own model.
+
+## Provider stops
+
+A summary carries the text of your session. If a provider stops that text, sending it again can count against your account. So by
+default a stopped request is sent once, and the session, its source and its forks send no further summary. Continue in a new
+session.
+
+These count as a stop:
+
+- a content filter, a cyber policy, a refusal, or a guardrail
+- a short answer without a heading, or an error that may be a stop
+- an error that `stopped(message)` in `~/.pi/agent/extensions/model-fallback.ts` recognizes. If that file exists and fails to
+  load, every error counts as a stop
+
+If a provider stopped a turn of the agent, compaction pauses until a later turn has an answer. To continue, go back to before that
+turn with `/tree` and take no branch summary, or start a new session.
+
+`~/.pi/agent/deep-compact-stops.txt` lists the stopped sessions by the id of their first entry.
+
+### Allow repeated sends
+
+`"resendStopped": true` allows up to three more sends, and then the next model, when a content filter or a cyber policy is the only
+reason. Read your provider's terms first. Every other stop is still sent once. If every send is stopped and no other model
+answers, the session sends no further summary.
+
+Either of these keeps the default in force, whatever `resendStopped` says:
+
+- `PI_STOPS_STAY` is set to anything except an empty value or `0`.
+- `~/.pi/agent/stops-stay-dirs.txt` names the directory of the session or of the pi process, or a directory above one of them.
+  Write one full path on each line, with no comments or wildcards. An unreadable file or line also keeps the default.
+
+Both are checked again before every send.
+
+## AWS retries
+
+While the agent waits for a summary, the extension turns off the retries of the AWS client, so each send is one request. While
+the agent works, the client keeps its retries for the agent's own calls. A request for notes then ends at the first error response.
+The client can still repeat a request that got no response at all.

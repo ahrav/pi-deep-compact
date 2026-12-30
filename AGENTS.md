@@ -17,6 +17,7 @@ messages stay.
 | `extensions/deep-compact/config.ts` | `deep-compact.json` |
 | `tests/` | Unit and property tests, and a real pi process with a scripted provider |
 | `evals/` | Retention eval on a user's own sessions |
+| `docs/` | Settings, details, failures, other extensions, evaluation. One topic for each page |
 
 - Node runs the TypeScript sources with type stripping. Use only erasable syntax.
 - After code changes, run `npm test` and `npm run typecheck`.
@@ -51,5 +52,6 @@ Tests fail when one of these breaks.
 
 ## Writing
 
+The README tells a new user what this is, how to install it, and what it brings. Details go to `docs/`, and history goes to git.
 Write prose, comments, and commit messages in plain, direct language. Lead with the claim or the action. Do not use em
 dashes. Comments explain invariants, preconditions, and failure modes that names do not convey.
