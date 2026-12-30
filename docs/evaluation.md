@@ -65,6 +65,10 @@ The eval replays each session in real pi sessions and compacts it several times.
 and a second model checks them. The agent answers from each compacted context, with and without tools, and its answers are graded
 without the name of the version. The report shows correct answers by kind and age, waiting, tokens, and cost.
 
+A replay ends at the first stretch where a compaction or a turn of the agent fails, since the session behind it no longer has the
+compactions that its place names. The points and costs from there on do not count, and the report lists what is left out and why. Two
+versions are compared only on the points and stretches that both have. An eval with no answer in any session ends with an error.
+
 This is the setup for a 1M window that compacts near 600k tokens:
 
 ```bash

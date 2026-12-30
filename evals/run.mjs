@@ -13,7 +13,7 @@ import { findCutPoint, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { armsOf, commitArm, REPO } from "./arms.mjs";
 import { flat, jsonIn, loadHistory, readJson, render, split, tokensOf } from "./history.mjs";
 import { CATEGORIES, CONSTRAINT_RECALL, GRADE, GRADE_RECALL, QUESTIONS, STILL, VERIFY } from "./prompts.mjs";
-import { report } from "./report.mjs";
+import { missing, report } from "./report.mjs";
 
 const text = (value) => ({ type: "string", ...(value !== undefined && { default: value }) });
 const { values: args } = parseArgs({ options: {
@@ -26,7 +26,7 @@ const quit = (message) => { console.error(message); process.exit(2); };
 if (!args.sessions || !args.out) quit("usage: node evals/run.mjs --sessions DIR --out DIR [--plan]");
 if (join(resolve(args.out), "/").startsWith(REPO)) quit("--out must lie outside this repository: it receives text of your sessions");
 const out = resolve(args.out), count = (name) => { const n = Number(args[name]); return Number.isFinite(n) && n > 0 ? n : quit(`--${name} takes a number above zero`); };
-const compactions = count("compactions"), checkpoints = args["ask-after"].split(",").map(Number);
+const compactions = count("compactions"), checkpoints = [...new Set(args["ask-after"].split(",").map(Number))];
 if (checkpoints.some((n) => !Number.isInteger(n) || n < 1 || n > compactions)) quit("--ask-after takes numbers from 1 to --compactions");
 const all = armsOf({ ...args, out }), names = args.arms ? args.arms.split(",") : Object.keys(all);
 for (const name of names) if (name.startsWith("@")) all[name] = commitArm(name, out);
@@ -199,21 +199,29 @@ async function grade(id, items, given) {
   return { grades, recall };
 }
 
+/** What the report does not count, with its reason. */
+const left = [];
+/** Errors of extensions, beside results that count. */
+const wrong = [];
 async function evaluate(session) {
   const { id, stretches } = session, dir = join(out, id);
   mkdirSync(dir, { recursive: true });
   const replays = {}, runs = names.flatMap((arm) => Array.from({ length: count("replicates") }, (_, i) => ({ arm, name: `${arm}-${i + 1}` })));
-  const lost = (what) => (error) => log(id, what, "is left out:", error.message);
+  const lost = (what) => (error) => { log(id, what, "is left out:", error.message); left.push(`${id} ${what}: ${error.message}`); };
   const replayed = Object.fromEntries(runs.map(({ arm, name }) => {
     const place = join(dir, name.replace(/[^\w.-]+/g, "_"));
     mkdirSync(place, { recursive: true });
-    return [name, child(place, "replay", { kind: "replay", name: `${id}-${name}`, arm: all[arm], stretches, checkpoints }).then((result) => { log(id, name, "is replayed"); for (const error of result.errors) log(id, name, "error of an extension:", error); if (all[arm].extensions.length > 0 && result.steps.some(({ own }) => own)) throw new Error("pi wrote a summary of its own in the place of the arm's extension"); (replays[arm] ??= []).push(result); return place; }).catch(lost(name))];
+    return [name, child(place, "replay", { kind: "replay", name: `${id}-${name}`, arm: all[arm], stretches, checkpoints }).then((result) => { log(id, name, "is replayed"); for (const error of result.errors) { log(id, name, "error of an extension:", error); wrong.push(`${id} ${name}: ${error}`); } if (all[arm].extensions.length > 0 && result.steps.some(({ own }) => own)) throw new Error("pi wrote a summary of its own in the place of the arm's extension"); (replays[arm] ??= []).push(result);
+      const gap = missing(result);
+      if (gap) lost(`${name}, from stretch ${gap.step} on`)(new Error(gap.by === "failed turn" ? gap.failure : `no compaction: ${gap.failure ?? "pi told no reason"}`));
+      return { place, until: gap?.step ?? Infinity };
+    }).catch(lost(name))];
   }));
   const points = {};
-  /** The answers of one arm at one point, or undefined where its replay failed or the history does not fit the model. */
+  /** The answers of one arm at one point, or undefined where its replay did not get there or the history does not fit the model. */
   const answersOf = async ({ arm, name, tools }, items, checkpoint) => {
-    const place = await replayed[name];
-    if (!place) return undefined;
+    const { place, until } = (await replayed[name]) ?? {};
+    if (!place || checkpoint >= until) return undefined;
     const held = all[arm].full ? tokensOf(stretches.slice(0, checkpoint).flat()) : 0, room = Math.floor(models.agent.contextWindow * 0.9);
     if (held > room) {
       // The answers with tools and those without are left out together, so one of the two says it.
@@ -221,7 +229,12 @@ async function evaluate(session) {
       return undefined;
     }
     try {
-      return { arm, tools, name, ...(await child(place, `answers-${checkpoint}-${tools}`, { kind: "answer", name: `${id}-${name}`, arm: all[arm], checkpoint, tools: tools === "tools", questions: items.questions, recall: CONSTRAINT_RECALL })) };
+      const answered = { arm, tools, name, ...(await child(place, `answers-${checkpoint}-${tools}`, { kind: "answer", name: `${id}-${name}`, arm: all[arm], checkpoint, tools: tools === "tools", questions: items.questions, recall: CONSTRAINT_RECALL })) };
+      for (const error of answered.errors) {
+        log(id, `${name}, answers after ${checkpoint}, ${tools}`, "error of an extension:", error);
+        wrong.push(`${id} ${name}, answers after ${checkpoint}, ${tools}: ${error}`);
+      }
+      return answered;
     } catch (error) {
       lost(`${name}, answers after ${checkpoint}, ${tools}`)(error);
       return undefined;
@@ -240,12 +253,14 @@ async function evaluate(session) {
     log(id, `after ${checkpoint}:`, items.questions.length, "questions,", items.constraints.length, "constraints");
   };
   await Promise.all(checkpoints.map(measure));
+  if (Object.values(points).every(({ answers }) => Object.keys(answers).length === 0)) throw new Error("no arm has an answer in it");
   return { id, replays, checkpoints: points };
 }
 const done = [];
-await pool(sessions, 2, (session) => evaluate(session).then((result) => done.push(result)).catch((error) => log(session.id, "is left out:", error.message)));
+const listed = (title, list) => (list.length > 0 ? `\n\n${title}:\n${list.toSorted().map((line) => `  ${line}`).join("\n")}` : "");
+await pool(sessions, 2, (session) => evaluate(session).then((result) => done.push(result)).catch((error) => { log(session.id, "is left out:", error.message); left.push(`${session.id}: ${error.message}`); }));
 if (done.length === 0) quit("no session came through");
-const lines = `${done.length} sessions, ${done.reduce((n, { checkpoints: points }) => n + Object.values(points).reduce((sum, { grades }) => sum + Object.keys(grades).length, 0), 0)} questions\n${report(done, names, Object.keys(CATEGORIES))}`;
+const lines = `${done.length} sessions, ${done.reduce((n, { checkpoints: points }) => n + Object.values(points).reduce((sum, { grades }) => sum + Object.values(grades).filter(({ given }) => Object.keys(given).length > 0).length, 0), 0)} questions\n${report(done, names, Object.keys(CATEGORIES))}${listed("Left out, so the averages of these arms cover less", left)}${listed("Errors of extensions, whose results are in the tables", wrong)}`;
 const paid = done.flatMap(({ replays, checkpoints: points }) => [...Object.values(replays).flat().flatMap(({ steps }) => steps.map(({ usage }) => usage.dollars)), ...Object.values(points).flatMap(({ answers }) => Object.values(answers).flatMap((by) => Object.values(by).flat().map(({ usage }) => usage.dollars)))]).reduce((a, b) => a + b, 0);
 console.log(`\n${lines}\n\nPaid for compactions and answers: $${paid.toFixed(2)}. For questions and grades in this run: $${spent.toFixed(2)}. The turns of the agent in arms with turns are not in this.`);
 writeFileSync(join(out, "report.txt"), `${lines}\n`);

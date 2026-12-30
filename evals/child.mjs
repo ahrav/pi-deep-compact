@@ -79,8 +79,9 @@ async function replay() {
   writeFileSync(file, `${JSON.stringify({ type: "session", version: 3, id, timestamp: new Date().toISOString(), cwd: place })}\n`);
   const { session, sessionManager, settingsManager } = await open(file, place, { tools: true });
   const steps = [];
-  let started = 0, waited = 0, failure;
+  let started = 0, waited = 0, failure, said;
   session.subscribe((event) => {
+    if (event.type === "message_end" && event.message.role === "assistant") said = event.message;
     if (event.type === "compaction_start") started = Date.now();
     if (event.type === "compaction_end") { waited += Date.now() - started; if (event.errorMessage) failure = event.errorMessage; }
   });
@@ -91,9 +92,11 @@ async function replay() {
     settingsManager.applyOverrides({ compaction: settings.compaction });
   };
   let sent = 0;
-  for (const [index, stretch] of stretches.entries()) {
+  // Behind a stretch with no compaction the session no longer has as many of them as its place says, so the replay ends there.
+  stretches: for (const [index, stretch] of stretches.entries()) {
     const from = sessionManager.getEntries().length;
     const behind = () => sessionManager.getEntries().slice(from).filter(({ type }) => type === "compaction");
+    const paid = () => sessionManager.getEntries().slice(from).filter(({ type }) => type === "compaction" || type === "usage").reduce((sum, entry) => add(sum, entry.usage), add({}));
     waited = 0;
     failure = undefined;
     const [far, near] = job.arm.turns && !job.arm.full ? approach(stretch) : [[stretch], []];
@@ -107,8 +110,14 @@ async function replay() {
       const gap = (part.at(-1)?.timestamp ?? 0) - (part[0]?.timestamp ?? 0);
       // Nothing is written on the far part of the way, so there is nothing to wait for.
       if (sent++ > 0 && turn >= far.length) await sleep(Math.min(Math.max(gap, 0), pace * 1_000));
+      said = undefined;
       await session.prompt("Reply with the word OK and nothing else. Call no tool.");
       await session.waitForIdle?.();
+      if (said?.stopReason !== "stop") {
+        failure = `turn ${turn + 1} of ${text.length} failed: ${said?.errorMessage ?? said?.stopReason ?? "no answer"}`;
+        steps.push({ step: index + 1, by: "failed turn", wait: waited / 1_000, usage: paid(), summary: 0, count: 0, failure });
+        break stretches;
+      }
       // The provider's count takes the place of the estimate, also for the text that is still to come. It is taken again up to the
       // last part of the way, so that the threshold stands at the end of the stretch. One that stands too early leaves more words to this arm.
       const counted = lastUse();
@@ -125,9 +134,9 @@ async function replay() {
       }
       waited = Date.now() - start;
     }
-    const entries = sessionManager.getEntries().slice(from), compaction = behind().at(-1);
-    const usage = entries.filter(({ type }) => type === "compaction" || type === "usage").reduce((sum, entry) => add(sum, entry.usage), add({}));
-    steps.push({ step: index + 1, by, wait: waited / 1_000, usage, summary: compaction?.summary.length ?? 0, count: behind().length, own: compaction ? compaction.fromHook !== true : undefined, ...(failure && { failure }) });
+    const compaction = behind().at(-1);
+    steps.push({ step: index + 1, by, wait: waited / 1_000, usage: paid(), summary: compaction?.summary.length ?? 0, count: behind().length, own: compaction ? compaction.fromHook !== true : undefined, ...(failure && { failure }) });
+    if (!job.arm.full && !compaction) break;
     if (checkpoints.includes(index + 1)) copyFileSync(file, join(dir, `after-${index + 1}.jsonl`));
   }
   await close(session);

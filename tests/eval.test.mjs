@@ -65,6 +65,28 @@ test("a change gets a verdict from three sessions on", () => {
   assert.match(lines([10, 10, 5]), /answered fully -16\.7 .*: not settled, take more sessions/);
 });
 
+test("two arms are compared on the points and stretches that both have", () => {
+  /** `waiting` answers all right after 1 and none after 2, and `now` has no compaction in stretch 2, where a failure cost it 50 seconds. */
+  const session = () => {
+    const usage = { input: 1, cacheRead: 0, cacheWrite: 0, output: 1, dollars: 1, inputDollars: 1 };
+    const step = (number, wait, count = 1) => ({ step: number, by: "command", wait, count, summary: 9, usage, ...(count === 0 && { failure: "gone" }) });
+    const grades = (given) => Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`q${i}`, { category: "decision", age: 1, given }]));
+    return {
+      replays: { waiting: [{ steps: [step(1, 9), step(2, 90)] }], now: [{ steps: [step(1, 4), step(2, 50, 0)] }] },
+      checkpoints: { 1: { grades: grades({ waiting: { none: ["correct"] }, now: { none: ["correct"] } }), recall: {}, answers: {} }, 2: { grades: grades({ waiting: { none: ["unknown"] } }), recall: {}, answers: {} } },
+    };
+  };
+  const text = report([session(), session(), session()], ["waiting", "now"], ["decision"]);
+  assert.match(text, /now against waiting: seconds of waiting -5\.0 \(-5\.0 to -5\.0\)/);
+  assert.match(text, /now against waiting: answered fully 0\.0 \(0\.0 to 0\.0\): kept within 3 points/);
+  // The averages of an arm take all of its own points.
+  assert.match(text, /\nwaiting +50 /);
+  // What a failed stretch cost is in no average, and the failure still counts.
+  const cost = (arm) => text.slice(text.indexOf("What one compaction costs")).split("\n").map((line) => line.trim().split(/\s{2,}/)).find(([name]) => name === arm);
+  assert.deepEqual([cost("waiting")[1], cost("now")[1]], ["49.5", "4.0"]);
+  assert.deepEqual([cost("waiting").at(-1), cost("now").at(-1)], ["0.0", "1.0"]);
+});
+
 /** A session of `rounds` rounds with a fact in each, one rule at its start and one in the middle. */
 function longSession(dir, rounds, size = 1) {
   const kinds = ["decision", "failed_approach", "open_item", "detail", "constraint", "lifted", "state"];
@@ -73,8 +95,8 @@ function longSession(dir, rounds, size = 1) {
     says(assistant("I look.", [`c${i}`])), says(result(`row of output ${i}\n`.repeat(150 * size), `c${i}`)), says(assistant(`Done with ${i}.`)),
   ]).flat());
 }
-const run = (args, dir, window = "400000") => spawnSync(process.execPath, [join(ROOT, "evals/run.mjs"), "--provider", join(ROOT, "tests/scripted-provider.mjs"), "--writer", "scripted/m", "--agent", "scripted/m", "--grader", "scripted/m", "--sessions", join(dir, "sessions"), "--min-tokens", "50000", "--count", "1", ...args], {
-  encoding: "utf8", env: { ...process.env, HOME: dir, PI_CODING_AGENT_DIR: join(dir, "agent"), SCRIPTED_WRITER: "1", SCRIPTED_EVAL: "1", SCRIPTED_WINDOW: window, PI_OFFLINE: "1" },
+const run = (args, dir, window = "400000", more = {}) => spawnSync(process.execPath, [join(ROOT, "evals/run.mjs"), "--provider", join(ROOT, "tests/scripted-provider.mjs"), "--writer", "scripted/m", "--agent", "scripted/m", "--grader", "scripted/m", "--sessions", join(dir, "sessions"), "--min-tokens", "50000", "--count", "1", ...args], {
+  encoding: "utf8", env: { ...process.env, HOME: dir, PI_CODING_AGENT_DIR: join(dir, "agent"), SCRIPTED_WRITER: "1", SCRIPTED_EVAL: "1", SCRIPTED_WINDOW: window, PI_OFFLINE: "1", ...more },
 });
 
 test("a history that no model reads whole is asked about stretch by stretch, and a commit is an arm", () => {
@@ -100,11 +122,56 @@ test("a history that no model reads whole is asked about stretch by stretch, and
 test("a history that no longer fits the model is left out of the full arm, and one line says where and why", () => {
   const dir = mkdtempSync(join(tmpdir(), "deep-compact-eval-"));
   longSession(join(dir, "sessions"), 80);
-  const { status, stdout, stderr } = run(["--arms", "full,recent", "--out", join(dir, "out"), "--compactions", "2", "--ask-after", "1,2", "--window", "60000", "--keep-recent", "1000", "--pace", "0.2"], dir, "150000");
+  const { status, stdout, stderr } = run(["--arms", "full,recent", "--out", join(dir, "out"), "--compactions", "2", "--ask-after", "1,2,2", "--window", "60000", "--keep-recent", "1000", "--pace", "0.2"], dir, "150000");
   assert.equal(status, 0, stdout + stderr);
   const lines = stdout.split("\n").filter((line) => line.includes("left out"));
   assert.equal(lines.length, 1, stdout);
-  assert.match(lines[0], /s01 full-1, answers after 2 is left out: the history has \d+ tokens, and at most \d+ fit the model/);
+  assert.match(lines[0], /s01 full-1, answers after 2 is left out: the history has 172799 tokens, and at most 135000 fit the model/);
+  const has = (arm) => readdirSync(join(dir, "out/s01", arm)).filter((name) => /^answers-\d-\w+\.json$/.test(name)).sort();
+  assert.deepEqual(has("full-1"), ["answers-1-none.json", "answers-1-tools.json"]);
+  assert.equal(has("recent-1").length, 4);
+  assert.match(readFileSync(join(dir, "out/report.txt"), "utf8"), /Left out.*:\n {2}s01 full-1, answers after 2: the history has 172799 tokens/);
+});
+
+const SHORT = ["--compactions", "2", "--ask-after", "1,2,2", "--window", "60000", "--keep-recent", "1000", "--pace", "0.2"];
+
+test("a compaction that fails ends the replay there: its point gets no answers, and the report names it", () => {
+  const dir = mkdtempSync(join(tmpdir(), "deep-compact-eval-"));
+  longSession(join(dir, "sessions"), 80);
+  // The second compaction fails, and each question meets an error in a handler of the extension.
+  writeFileSync(join(dir, "fails.mjs"), `let count = 0;
+export default (pi) => {
+  pi.on("before_agent_start", () => { throw new Error("no memory here"); });
+  pi.on("session_before_compact", ({ preparation }) => ({ compaction: { get summary() { if (++count > 1) throw new Error("the writer is gone"); return "TUCKED"; }, firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore } }));
+};`);
+  const { status, stdout, stderr } = run(["--arms", "recent,pi-tuck", "--pi-tuck", join(dir, "fails.mjs"), "--out", join(dir, "out"), ...SHORT], dir);
+  assert.equal(status, 0, stdout + stderr);
+  assert.match(stdout, /s01 pi-tuck-1, from stretch 2 on is left out: no compaction: .*the writer is gone/);
+  assert.deepEqual(readdirSync(join(dir, "out/s01/pi-tuck-1")).filter((name) => /^(after|answers)-\d.*(?<!job)\.jsonl?$/.test(name) && !name.includes(".job.")).sort(), ["after-1.jsonl", "answers-1-none.json", "answers-1-tools.json"]);
+  const report = readFileSync(join(dir, "out/report.txt"), "utf8");
+  const row = (title, arm) => report.slice(report.indexOf(title)).split("\n").find((line) => line.startsWith(`${arm} `)).trim().split(/\s{2,}/).slice(1);
+  // The columns are: correct, wrong, rules, after 1, after 2.
+  assert.deepEqual([row("Answers, in %", "pi-tuck")[4], row("Answers, in %", "recent")[4] !== "-"], ["-", true]);
+  assert.match(report, /Left out.*:\n {2}s01 pi-tuck-1, from stretch 2 on: no compaction: .*the writer is gone/);
+  assert.match(report, /Errors of extensions.*:\n {2}s01 pi-tuck-1, answers after 1, none: .*before_agent_start: .*no memory here/);
+});
+
+test("a turn of the agent that fails ends the replay there, and an eval with no answer at all ends with an error", () => {
+  const dir = mkdtempSync(join(tmpdir(), "deep-compact-eval-"));
+  longSession(join(dir, "sessions"), 80);
+  const fail = { SCRIPTED_FAIL: "Reply with the word OK", SCRIPTED_ERROR: "the agent is gone" };
+  const { status, stdout, stderr } = run(["--arms", "recent,now", "--out", join(dir, "out"), ...SHORT], dir, "400000", fail);
+  assert.equal(status, 0, stdout + stderr);
+  assert.match(stdout, /s01 now-1, from stretch 1 on is left out: turn 1 of \d+ failed: the agent is gone/);
+  assert.match(readFileSync(join(dir, "out/report.txt"), "utf8"), /Left out.*:\n {2}s01 now-1, from stretch 1 on: turn 1 of/);
+  // A turn that brings no answer at all is no turn either, whatever the one before it said.
+  writeFileSync(join(dir, "mute.mjs"), 'let count = 0;\nexport default (pi) => pi.on("input", () => (++count > 1 ? { action: "handled" } : undefined));');
+  const mute = run(["--arms", "recent,eidnara", "--eidnara", join(dir, "mute.mjs"), "--out", join(dir, "mute"), ...SHORT], dir);
+  assert.match(mute.stdout, /s01 eidnara-1, from stretch 1 on is left out: turn 2 of \d+ failed: no answer/);
+  const none = run(["--arms", "now", "--out", join(dir, "none"), ...SHORT], dir, "400000", fail);
+  assert.equal(none.status, 2, none.stdout);
+  assert.match(none.stderr, /no session came through/);
+  assert.ok(!readdirSync(join(dir, "none")).includes("report.txt"));
 });
 
 test("the eval plays a session through ten compactions in each arm and prints answers, waiting, tokens and dollars", () => {
