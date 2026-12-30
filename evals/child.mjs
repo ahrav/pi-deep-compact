@@ -109,9 +109,10 @@ async function replay() {
       if (sent++ > 0 && turn >= far.length) await sleep(Math.min(Math.max(gap, 0), pace * 1_000));
       await session.prompt("Reply with the word OK and nothing else. Call no tool.");
       await session.waitForIdle?.();
-      // From the first turn on, the provider's count takes the place of the estimate, also for the text that is still to come.
+      // The provider's count takes the place of the estimate, also for the text that is still to come. It is taken again up to the
+      // last part of the way, so that the threshold stands at the end of the stretch. One that stands too early leaves more words to this arm.
       const counted = lastUse();
-      if (turn === 0 && counted > 0) setThreshold(counted + tokensOf(text.slice(1).flat()) * (counted / Math.max(1, now())));
+      if (turn <= far.length && counted > 0 && behind().length === 0) setThreshold(counted + tokensOf(text.slice(turn + 1).flat()) * (counted / Math.max(1, now())));
     }
     let by = behind().length > 0 ? (waited > 0 ? "threshold" : "end of a turn") : undefined;
     if (!by && !job.arm.full) {

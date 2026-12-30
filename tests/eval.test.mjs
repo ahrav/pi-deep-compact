@@ -73,15 +73,15 @@ function longSession(dir, rounds, size = 1) {
     says(assistant("I look.", [`c${i}`])), says(result(`row of output ${i}\n`.repeat(150 * size), `c${i}`)), says(assistant(`Done with ${i}.`)),
   ]).flat());
 }
-const run = (args, dir) => spawnSync(process.execPath, [join(ROOT, "evals/run.mjs"), "--provider", join(ROOT, "tests/scripted-provider.mjs"), "--writer", "scripted/m", "--agent", "scripted/m", "--grader", "scripted/m", "--sessions", join(dir, "sessions"), "--min-tokens", "50000", "--count", "1", ...args], {
-  encoding: "utf8", env: { ...process.env, HOME: dir, PI_CODING_AGENT_DIR: join(dir, "agent"), SCRIPTED_WRITER: "1", SCRIPTED_EVAL: "1", SCRIPTED_WINDOW: "400000", PI_OFFLINE: "1" },
+const run = (args, dir, window = "400000") => spawnSync(process.execPath, [join(ROOT, "evals/run.mjs"), "--provider", join(ROOT, "tests/scripted-provider.mjs"), "--writer", "scripted/m", "--agent", "scripted/m", "--grader", "scripted/m", "--sessions", join(dir, "sessions"), "--min-tokens", "50000", "--count", "1", ...args], {
+  encoding: "utf8", env: { ...process.env, HOME: dir, PI_CODING_AGENT_DIR: join(dir, "agent"), SCRIPTED_WRITER: "1", SCRIPTED_EVAL: "1", SCRIPTED_WINDOW: window, PI_OFFLINE: "1" },
 });
 
 test("a history that no model reads whole is asked about stretch by stretch, and a commit is an arm", () => {
   const dir = mkdtempSync(join(tmpdir(), "deep-compact-eval-"));
   // Two stretches of 400,000 tokens. The checker of the scripted provider reads each of them.
   longSession(join(dir, "sessions"), 80, 24);
-  const { status, stdout, stderr } = run(["--arms", "v0.3,@c7321b9,@HEAD:ahead", "--out", join(dir, "out"), "--compactions", "2", "--ask-after", "1,2", "--min-tokens", "790000", "--max-tokens", "2000000", "--window", "1000000", "--pace", "0.2"], dir);
+  const { status, stdout, stderr } = run(["--arms", "v0.3,@c7321b9,@HEAD:ahead", "--out", join(dir, "out"), "--compactions", "2", "--ask-after", "1,2", "--min-tokens", "790000", "--max-tokens", "2000000", "--window", "1000000", "--pace", "0.2"], dir, "1000000");
   assert.equal(status, 0, stdout + stderr);
   assert.doesNotMatch(stdout, /left out|error of an extension/);
   const items = JSON.parse(readFileSync(join(dir, "out/s01/items-2.json"), "utf8"));
@@ -92,6 +92,9 @@ test("a history that no model reads whole is asked about stretch by stretch, and
   const row = (arm) => stdout.split("\n").find((line) => line.startsWith(`${arm} `)).trim().split(/\s{2,}/).slice(1);
   assert.deepEqual(row("v0.3"), row("@c7321b9"));
   assert.equal(JSON.parse(readFileSync(join(dir, "out/s01/_HEAD_ahead-1/replay.json"), "utf8")).steps.length, 2);
+  // The compaction beside the agent comes at the end of the stretch too, so that both arms have about the same words left.
+  const place = (arm) => { const lines = readFileSync(join(dir, `out/s01/${arm}/after-1.jsonl`), "utf8").trim().split("\n").map((line) => JSON.parse(line)); return tokensOf(lines.slice(lines.findIndex(({ id }) => id === lines.findLast(({ type }) => type === "compaction").firstKeptEntryId)).flatMap(({ message }) => message ?? [])); };
+  assert.ok(place("_HEAD_ahead-1") < place("v0.3-1") + 60_000, `${place("_HEAD_ahead-1")} against ${place("v0.3-1")}`);
 });
 
 test("the eval plays a session through ten compactions in each arm and prints answers, waiting, tokens and dollars", () => {

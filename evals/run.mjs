@@ -1,5 +1,5 @@
 // Measures what repeated compactions keep and cost, on your own pi sessions.
-//   node evals/run.mjs --sessions DIR --out DIR [--plan] [--arms a,b] [--count 3] [--compactions 10] [--ask-after 1,3,10]
+//   node evals/run.mjs --sessions DIR --out DIR [--plan] [--arms a,b] [--count 3] [--skip 0] [--compactions 10] [--ask-after 1,3,10]
 // Each session is played stretch by stretch into real pi sessions, one for each arm, with a compaction behind each stretch. At
 // the points of --ask-after a model writes questions from the full history and a second model checks them. The agent answers from
 // each arm's context, once without tools and once with them, and the second model grades the answers without the arms' names.
@@ -19,7 +19,7 @@ const text = (value) => ({ type: "string", ...(value !== undefined && { default:
 const { values: args } = parseArgs({ options: {
   sessions: text(), out: text(), plan: { type: "boolean", default: false }, count: text("3"), arms: text(), compactions: text("10"), "ask-after": text("1,3,10"), replicates: text("1"), jobs: text("4"),
   "min-tokens": text("500000"), "max-tokens": text("750000"), window: text("250000"), "keep-recent": text("20000"), pace: text("120"),
-  writer: text("amazon-bedrock/global.anthropic.claude-fable-5-2"), agent: text("amazon-bedrock/global.anthropic.claude-opus-5-6"), grader: text("amazon-bedrock/global.openai.gpt-6.2-astra"), checker: text(),
+  skip: text("0"), writer: text("amazon-bedrock/global.anthropic.claude-fable-5-2"), agent: text("amazon-bedrock/global.anthropic.claude-opus-5-6"), grader: text("amazon-bedrock/global.openai.gpt-6.2-astra"), checker: text(),
   cheap: text(), "pi-tuck": text(), eidnara: text(), provider: text(),
 } });
 const quit = (message) => { console.error(message); process.exit(2); };
@@ -104,12 +104,15 @@ async function child(dir, name, job) {
 }
 
 const sessions = [];
+let skipped = 0;
 for (const file of readdirSync(args.sessions, { recursive: true }).filter((f) => f.endsWith(".jsonl")).sort()) {
   if (sessions.length === count("count")) break;
   const { history, future } = loadHistory(join(args.sessions, file), count("max-tokens"));
   if (tokensOf(history) < count("min-tokens")) continue;
   const stretches = split(history, compactions);
-  if (stretches.length === compactions) sessions.push({ id: `s${String(sessions.length + 1).padStart(2, "0")}`, file, history, future, stretches });
+  // The session that runs this grows meanwhile, and so do its questions.
+  if (stretches.length !== compactions || resolve(join(args.sessions, file)) === process.env.PI_SESSION_FILE || skipped++ < Number(args.skip)) continue;
+  sessions.push({ id: `s${String(sessions.length + 1).padStart(2, "0")}`, file, history, future, stretches });
 }
 
 /** A rough cost in dollars, from the length of the text and the prices of the models. */
@@ -121,7 +124,7 @@ function costOf({ history, stretches }) {
     const arm = all[name], by = name === "cheap" ? models.cheap : agent, held = arm.config ? Math.min(arm.config.maxChars ?? 150_000, name === "v0.3" ? 150_000 : count("window") * 0.4) / 2.5 : 10_000;
     const context = (n) => (arm.full ? upTo(n) : held + 40_000);
     if (arm.config) sum += (runs * (whole * by.cost.input + compactions * Math.min(held, whole / compactions / 3) * 1.5 * by.cost.output)) / M;
-    if (arm.config && !arm.config.aging) sum += (runs * compactions * 0.7 * held * 2 * (by.cost.input + by.cost.output / 4)) / M;
+    if (arm.config) sum += (runs * compactions * 0.7 * held * 2 * (by.cost.input + by.cost.output / 4)) / M;
     if (name === "pi") sum += (runs * compactions * (40_000 * by.cost.input + 8_000 * by.cost.output)) / M;
     if (arm.turns) sum += (runs * (whole * agent.cost.cacheWrite + compactions * 3 * context(1) * agent.cost.cacheRead)) / M;
     for (const n of checkpoints) sum += (runs * variants * (context(n) * agent.cost.cacheWrite + 8 * context(n) * agent.cost.cacheRead + 6_000 * agent.cost.output)) / M;
