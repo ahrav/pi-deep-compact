@@ -20,8 +20,9 @@ const KEPT_TOKENS = 1.6;
 const SUMMARY_SHARE = 0.5;
 /** The window of a model that states none, such as a virtual one. */
 const UNKNOWN_WINDOW = 200_000;
-/** The longest wait of a second compaction for pi to take the result of the first. */
+/** The longest time for which pi may take over an answer, and the time between two looks at it. */
 const TAKEN_MS = 60_000;
+const LOOK_MS = 5;
 
 const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter((item) => typeof item === "string") : []);
 
@@ -173,22 +174,49 @@ export default function deepCompact(pi: ExtensionAPI): void {
       status(undefined);
     }
   };
-  /** The compaction that is being written, from the moment at which pi asks this extension to the answer. */
-  let running: { ended: Promise<void>; stop: AbortController; reason: SessionBeforeCompactEvent["reason"] } | undefined;
   /**
-   * Behind the compaction that is at work a second one writes nothing: it would send the same messages, also those that a
+   * The compaction that is at work, from pi's question until pi has taken the answer. `answered` is true once this extension has
+   * given it: pi still asks the extensions behind this one, and takes the summary or the failure after that.
+   */
+  interface Slot { stop: AbortController; answered: boolean; free: Promise<void>; release: () => void }
+  let slot: Slot | undefined;
+  const takeSlot = (): Slot => {
+    let done!: () => void;
+    const own: Slot = {
+      stop: new AbortController(), answered: false, free: new Promise((resolve) => { done = resolve; }),
+      release: () => {
+        if (slot === own) slot = undefined;
+        done();
+      },
+    };
+    slot = own;
+    return own;
+  };
+  // pi tells by these two that it has taken an answer. One that comes ahead of the answer from here is about another compaction.
+  const taken = () => { if (slot?.answered) slot.release(); };
+  pi.on("session_compact", taken);
+  pi.on("session_compact_failed", taken);
+  /** Frees the slot also where pi tells nothing: once pi is idle, and behind a minute at the latest. */
+  const settle = async (own: Slot, ctx: ExtensionContext) => {
+    own.answered = true;
+    const last = performance.now() + TAKEN_MS;
+    try {
+      while (slot === own && !ctx.isIdle() && performance.now() < last) await new Promise((next) => setTimeout(next, LOOK_MS).unref());
+    } catch {
+      // The session was replaced, and its context throws.
+    }
+    own.release();
+  };
+  /**
+   * Beside the compaction that is at work a second one writes nothing: it would send the same messages, also those that a
    * provider stopped meanwhile. pi lets two commands through that it gets in the same instant. It has one controller for them, so
    * an abort reaches the later one alone, and the one that ends first takes that controller from the other.
    */
-  const behind = async ({ ended, stop, reason }: NonNullable<typeof running>, event: SessionBeforeCompactEvent, ctx: ExtensionContext) => {
-    const { signal } = event;
+  const beside = async ({ stop, free }: Slot, { signal }: SessionBeforeCompactEvent) => {
     const abort = () => stop.abort();
     if (signal.aborted) abort();
     else signal.addEventListener("abort", abort, { once: true });
-    await ended;
-    // pi asks the other extensions behind this one, and then takes the first summary or its failure. It is idle from then on.
-    const last = performance.now() + TAKEN_MS;
-    while (reason === "manual" && event.reason === "manual" && !ctx.isIdle() && performance.now() < last) await new Promise((next) => setTimeout(next, 5));
+    await free;
     signal.removeEventListener("abort", abort);
     return signal.aborted ? { cancel: true } : failed("another compaction of this session was at work, so this one wrote nothing.");
   };
@@ -199,23 +227,18 @@ export default function deepCompact(pi: ExtensionAPI): void {
   };
   // A throw here would let pi write a summary of its own.
   pi.on("session_before_compact", async (event, ctx) => {
-    const stop = new AbortController();
-    const signal = AbortSignal.any([event.signal, stop.signal]);
-    let end: (() => void) | undefined;
+    let own: Slot | undefined;
     try {
       // No answer from here leaves the one of eidnara standing, whichever of the two pi asks first.
       if (eidnaraFolds({ reason: event.reason, ctx })) return;
-      if (running) return await behind(running, event, ctx);
-      if (late(event, ctx)) return failed("the session was compacted meanwhile, so this compaction wrote nothing.");
-      running = { ended: new Promise((resolve) => { end = resolve; }), stop, reason: event.reason };
-      return await write({ ...event, signal }, ctx);
+      if (slot) return await beside(slot, event);
+      if (late(event, ctx)) return event.signal.aborted ? { cancel: true } : failed("the session was compacted meanwhile, so this compaction wrote nothing.");
+      own = takeSlot();
+      return await write({ ...event, signal: AbortSignal.any([event.signal, own.stop.signal]) }, ctx);
     } catch (error) {
       return event.signal.aborted ? { cancel: true } : failed(error instanceof Error ? error.message : String(error));
     } finally {
-      if (end) {
-        running = undefined;
-        end();
-      }
+      if (own) void settle(own, ctx);
     }
   });
 }

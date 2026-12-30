@@ -75,7 +75,7 @@ const NOTE = (label) => `## Goal\n- notes on ${label}\n\n## Progress\n- done`;
 const answer = (_, request) => NOTE(stretchOf(request));
 
 test("with the switch off no handler runs at a turn", () => {
-  assert.deepEqual(Object.keys(world({ ahead: false }, answer).handlers), ["provider_stream_event", "session_before_compact"]);
+  assert.deepEqual(Object.keys(world({ ahead: false }, answer).handlers), ["provider_stream_event", "session_compact", "session_compact_failed", "session_before_compact"]);
 });
 
 /** Plays rounds up to LAST tokens. The threshold is 360,000 tokens, and the work begins 40,000 ahead of it. */

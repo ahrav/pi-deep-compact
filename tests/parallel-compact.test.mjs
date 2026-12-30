@@ -17,9 +17,10 @@ async function twice(t, env, { before, after } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "deep-compact-twice-")), agent = join(dir, "agent"), log = join(dir, "requests.jsonl"), sessions = join(dir, "sessions");
   mkdirSync(agent);
   writeFileSync(join(agent, "settings.json"), JSON.stringify({ cacheWarming: "off", compaction: { enabled: false, keepRecentTokens: 1 } }));
-  const other = join(dir, "other.mjs");
-  if (before || after) writeFileSync(other, before ?? after);
-  const extensions = [join(ROOT, "tests/scripted-provider.mjs"), ...(before ? [other] : []), ROOT, ...(after ? [other] : [])];
+  const early = join(dir, "early.mjs"), later = join(dir, "later.mjs");
+  if (before) writeFileSync(early, before);
+  if (after) writeFileSync(later, after);
+  const extensions = [join(ROOT, "tests/scripted-provider.mjs"), ...(before ? [early] : []), ROOT, ...(after ? [later] : [])];
   const child = spawn(process.execPath, [PI, "--mode", "rpc", "--session-dir", sessions, "--no-extensions", ...extensions.flatMap((path) => ["-e", path]), "--model", "scripted/m"], {
     cwd: dir, env: { ...process.env, HOME: dir, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", PI_STOPS_STAY: "", FILTER_RECOVERY_ORDER: "", SCRIPTED_LOG: log, ...env }, stdio: ["pipe", "pipe", "inherit"],
   });
@@ -69,4 +70,30 @@ test("a second compaction that another extension held up until the first summary
     pi.on("session_compact", () => { go(); });
   };` });
   assert.deepEqual([first.success, second.success, notes.length, compactions.length], [true, false, 1, 1]);
+});
+
+test("a second compaction that comes behind the first answer, ahead of pi's taking it, sends nothing and leaves that answer", { timeout: 40_000 }, async (t) => {
+  // The one ahead holds the second question until the first has passed this extension. The one behind holds the first for half a second.
+  const gap = {
+    before: `export default (pi) => {
+      let asked = 0, go;
+      const past = new Promise((done) => { go = done; });
+      pi.events.on("test:first-is-past", () => { go(); });
+      pi.on("session_before_compact", () => (++asked === 2 ? past : undefined));
+    };`,
+    after: `export default (pi) => {
+      let asked = 0;
+      pi.on("session_before_compact", () => {
+        if (++asked !== 1) return;
+        pi.events.emit("test:first-is-past", {});
+        return new Promise((done) => setTimeout(done, 500));
+      });
+    };`,
+  };
+  const good = await twice(t, {}, gap);
+  assert.deepEqual([good.first.success, good.second.success, good.notes.length], [true, false, 1]);
+  assert.deepEqual(good.compactions.map(({ summary }) => summary), [good.first.data.summary]);
+  const { first, second, notes, compactions } = await twice(t, STOPPED, gap);
+  assert.match(first.error, /provider stopped the summary/);
+  assert.deepEqual([second.success, notes.length, compactions.length], [false, 1, 0]);
 });

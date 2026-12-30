@@ -23,10 +23,10 @@ function setup(answers, { model = MODEL, models = {}, cwd = agentDir } = {}) {
   return { handlers, asks, entries, ctx, requests, notes, status, run: (event = {}) => handlers.session_before_compact({ preparation: preparation([user("a")]), branchEntries: [], signal: new AbortController().signal, reason: "manual", willRetry: false, ...event }, ctx) };
 }
 
-test("it registers the compaction hook, and beside it only what the work ahead needs", () => {
-  assert.deepEqual(Object.keys(setup([]).handlers), ["provider_stream_event", "session_before_compact"]);
+test("it registers the compaction hook, the two that tell of its end, and beside them only what the work ahead needs", () => {
+  assert.deepEqual(Object.keys(setup([]).handlers), ["provider_stream_event", "session_compact", "session_compact_failed", "session_before_compact"]);
   writeFileSync(join(agentDir, "deep-compact.json"), '{"ahead":true}');
-  assert.deepEqual(Object.keys(setup([]).handlers).sort(), ["agent_settled", "before_provider_request", "provider_stream_event", "session_before_compact", "session_compact", "session_shutdown", "session_tree", "turn_end"]);
+  assert.deepEqual(Object.keys(setup([]).handlers).sort(), ["agent_settled", "before_provider_request", "provider_stream_event", "session_before_compact", "session_compact", "session_compact_failed", "session_shutdown", "session_tree", "turn_end"]);
 });
 
 test("a refusal in the agent's stream leaves one mark in the session, in each form that OpenAI gives it", () => {
@@ -383,19 +383,46 @@ test("an abort that reaches the second compaction alone ends the first one too",
   assert.deepEqual(await Promise.all([late.run(), late.run({ signal: AbortSignal.abort() })]), [{ cancel: true }, { cancel: true }]);
 });
 
-test("a second command by hand waits until pi has taken the result of the first, and no other one does", async () => {
-  for (const [reasons, waits] of [[["manual", "manual"], true], [["manual", "overflow"], false], [["threshold", "manual"], false]]) {
-    const s = setup([SUMMARY]);
-    let idle = false, ended = false;
-    s.ctx.isIdle = () => idle;
-    const [first, second] = reasons.map((reason) => s.run({ reason }));
-    void second.then(() => { ended = true; });
+test("a second compaction waits until pi tells that it has taken the first answer, and one that comes meanwhile waits too", async () => {
+  for (const told of ["session_compact", "session_compact_failed", "idle", "replaced"]) {
+    const s = setup(() => SUMMARY);
+    let idle = () => false, ended = 0;
+    s.ctx.isIdle = () => idle();
+    const first = s.run(), more = [s.run()];
+    // Another extension ended a compaction of its own while the first one here writes.
+    s.handlers.session_compact_failed({ reason: "manual", aborted: true });
+    s.handlers.session_compact({ reason: "manual" });
     await first;
+    more.push(s.run({ reason: "threshold" }));
+    for (const one of more) void one.then(() => { ended += 1; });
     await new Promise((next) => setTimeout(next, 30));
-    assert.equal(ended, !waits, reasons.join());
-    idle = true;
-    assert.match(fails(await second), /another compaction of this session was at work/);
+    assert.equal(ended, 0, told);
+    if (told === "idle") idle = () => true;
+    else if (told === "replaced") idle = () => { throw new Error("This extension ctx is stale"); };
+    else s.handlers[told]({ reason: "manual" });
+    for (const one of more) assert.match(fails(await one), /another compaction of this session was at work/);
+    assert.equal(s.requests.length, 1);
+    // The next one writes again.
+    idle = () => true;
+    assert.equal((await s.run()).compaction.summary, SUMMARY);
   }
+});
+
+test("the end of one compaction leaves the place of the next one alone", async () => {
+  const s = setup((n) => (n === 0 ? SUMMARY : new Promise(() => {})));
+  s.ctx.isIdle = () => false;
+  await s.run();
+  // The first one still looks at pi every few milliseconds when the next one begins.
+  s.handlers.session_compact({ reason: "manual" });
+  const abort = new AbortController(), next = s.run();
+  await new Promise((done) => setTimeout(done, 40));
+  const second = s.run({ signal: abort.signal });
+  await new Promise((done) => setTimeout(done, 10));
+  assert.equal(s.requests.length, 2);
+  abort.abort();
+  assert.deepEqual(await next, { cancel: true });
+  s.handlers.session_compact_failed({ reason: "manual", aborted: true });
+  assert.deepEqual(await second, { cancel: true });
 });
 
 test("a pi that is never idle again does not hold the second command for good", async () => {
@@ -420,6 +447,7 @@ test("a compaction that was prepared ahead of another one's summary, and arrives
   const s = setup([SUMMARY]);
   s.ctx.sessionManager.getBranch = () => [...before, { type: "compaction", id: "new" }];
   assert.match(fails(await s.run({ branchEntries: before })), /compacted meanwhile/);
+  assert.deepEqual(await s.run({ branchEntries: before, signal: AbortSignal.abort() }), { cancel: true });
   assert.equal(s.requests.length, 0);
   // A mark or a message that came meanwhile is no summary.
   s.ctx.sessionManager.getBranch = () => [...before, { type: "custom", id: "c" }, { type: "message", id: "n" }];

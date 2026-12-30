@@ -16,11 +16,14 @@ A failure while the agent works is tried once more. After that, pi's own compact
 ## Two compactions at once
 
 Pi starts two compact commands that it gets in the same instant, for example through its RPC mode. This extension lets one write.
-Pi 1.12.0 itself has no such rule, so three things stay:
+The other one waits until pi has taken the summary or the failure of the first, and then ends with an error. Pi 1.12.0 itself has no
+such rule, so these limits stay:
 
 - The second command ends with an error text of pi's own that does not name the reason.
-- If another extension holds the second command up ahead of this one, a cancel at that time does not reach the first. It then writes
-  to its end.
+- If another extension holds the second command up ahead of this one, a cancel at that time does not reach the first, which then
+  writes to its end. If the first one fails meanwhile, the second one writes, and pi drops its summary.
+- Pi drops the summary of the first command, or its error, where the second one ends first. That happens if another extension
+  cancels the second one, or if one behind this extension takes longer than a minute for the first.
 - A compact command that comes while an earlier one writes cancels the earlier one, and starts anew.
 
 Send a session one compact command, and wait for its answer.
