@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { jsonIn, readJson, split, tokensOf } from "./history.mjs";
-import { refuses } from "../extensions/deep-compact/stops.ts";
+import { watchRequests } from "./requests.mjs";
 
 const [, , jobFile, resultFile] = process.argv;
 const job = readJson(jobFile);
@@ -35,12 +35,10 @@ const at = job.agent.indexOf("/"), known = runtime.getModel(job.agent.slice(0, a
 if (!known) throw new Error(`no model ${job.agent}`);
 const model = job.arm.full ? known : { ...known, contextWindow: Math.min(known.contextWindow, job.window) };
 const errors = [];
+const requests = watchRequests(runtime);
 
 /** The agent may read its own session and nothing else: the disk holds the answers, and later states of the work. */
-const guard = (dir, allowed, onRefusal) => (pi) => {
-  if (onRefusal) pi.on("provider_stream_event", ({ data }) => {
-    if (refuses(data)) onRefusal();
-  });
+const guard = (dir, allowed) => (pi) => {
   let calls = 0;
   pi.on("tool_call", ({ input }) => {
     if (!allowed) return { block: true, reason: "There are no tools here. Answer from what you have." };
@@ -50,9 +48,9 @@ const guard = (dir, allowed, onRefusal) => (pi) => {
   });
 };
 
-async function open(file, dir, { tools, onRefusal }) {
+async function open(file, dir, { tools }) {
   const settingsManager = SettingsManager.create(dir, agentDir);
-  const loader = new DefaultResourceLoader({ cwd: dir, agentDir, settingsManager, additionalExtensionPaths: job.arm.extensions, extensionFactories: [{ name: "guard", factory: guard(dir, tools, onRefusal) }], noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true });
+  const loader = new DefaultResourceLoader({ cwd: dir, agentDir, settingsManager, additionalExtensionPaths: job.arm.extensions, extensionFactories: [{ name: "guard", factory: guard(dir, tools) }], noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true });
   await loader.reload();
   const sessionManager = SessionManager.open(file, dir, dir);
   const { session, extensionsResult } = await createAgentSession({ cwd: dir, agentDir, modelRuntime: runtime, model, thinkingLevel: "medium", sessionManager, settingsManager, resourceLoader: loader });
@@ -81,8 +79,7 @@ async function replay() {
   rmSync(place, { recursive: true, force: true });
   mkdirSync(place, { recursive: true });
   writeFileSync(file, `${JSON.stringify({ type: "session", version: 3, id, timestamp: new Date().toISOString(), cwd: place })}\n`);
-  let refused = false;
-  const { session, sessionManager, settingsManager } = await open(file, place, { tools: true, onRefusal: () => { refused = true; } });
+  const { session, sessionManager, settingsManager } = await open(file, place, { tools: true });
   const steps = [];
   let started = 0, waited = 0, failure, said;
   session.subscribe((event) => {
@@ -91,7 +88,10 @@ async function replay() {
     if (event.type === "compaction_end") {
       waited += Date.now() - started;
       // A cancel is no failure: an extension that folds the session itself answers so, and the command asks it once more.
-      if (event.errorMessage) failure ??= event.errorMessage;
+      if (event.errorMessage) {
+        failure ??= event.errorMessage;
+        requests.fail(event.errorMessage);
+      }
     }
   });
   const lastUse = () => { const m = session.messages.at(-1); return m?.role === "assistant" && m.stopReason === "stop" ? m.usage.input + m.usage.cacheRead + m.usage.cacheWrite + m.usage.output : 0; };
@@ -127,8 +127,8 @@ async function replay() {
       } catch (error) {
         reason = error instanceof Error ? error.message : String(error);
       }
-      if (refused) reason = "provider refused the turn";
-      else if (said?.stopReason !== "stop") reason ??= said?.errorMessage ?? said?.stopReason ?? "no answer";
+      if (failure !== undefined) break;
+      if (said?.stopReason !== "stop") reason ??= said?.errorMessage ?? said?.stopReason ?? "no answer";
       else if (!said.content.some((part) => part.type === "text" && part.text.trim())) reason ??= "no answer text";
       if (reason !== undefined) {
         failure = `turn ${turn + 1} of ${text.length} failed: ${reason}`;
@@ -151,6 +151,8 @@ async function replay() {
       }
       waited = Date.now() - start;
     }
+    // An extension can hide a refused request behind a summary of its own.
+    failure ??= requests.reason();
     const compaction = behind().at(-1);
     steps.push({ step: index + 1, by, wait: waited / 1_000, usage: paid(), summary: compaction?.summary.length ?? 0, count: behind().length, own: compaction ? compaction.fromHook !== true : undefined, failure });
     // pi names a reason wherever the command brings no compaction.
@@ -172,19 +174,19 @@ async function answer() {
     rmSync(place, { recursive: true, force: true });
     mkdirSync(place, { recursive: true });
     writeFileSync(file, readFileSync(source, "utf8").replaceAll(former, JSON.stringify(file).slice(1, -1)));
-    let refused = false;
-    const { session } = await open(file, place, { tools, onRefusal: () => { refused = true; } });
+    const { session } = await open(file, place, { tools });
     try {
       let last;
       session.subscribe((event) => {
         if (event.type === "message_end" && event.message.role === "assistant") last = event.message;
+        if (event.type === "compaction_end" && event.errorMessage) requests.fail(event.errorMessage);
       });
       const known = session.messages.length;
       for (let attempt = 0; ; attempt++) {
         last = undefined;
         await session.prompt(attempt === 0 ? prompt : "Reply with the JSON only.");
         await session.waitForIdle?.();
-        if (refused) throw new Error("provider refused the turn");
+        if (requests.reason() !== undefined) throw new Error(requests.reason());
         if (!last) throw new Error("no answer");
         if (last.stopReason !== "stop") throw new Error(last.errorMessage ?? last.stopReason);
         const text = last.content.map((b) => (b.type === "text" ? b.text : "")).join("");
@@ -218,7 +220,7 @@ async function answer() {
   return { ...out, errors };
 }
 
-const result = await (job.kind === "replay" ? replay() : answer());
+const result = await (job.kind === "replay" ? replay() : answer().catch((error) => ({ failure: error instanceof Error ? error.message : String(error), refused: requests.refused(), errors })));
 writeFileSync(`${resultFile}.tmp`, JSON.stringify(result, null, 1));
 renameSync(`${resultFile}.tmp`, resultFile);
 process.exit(0);

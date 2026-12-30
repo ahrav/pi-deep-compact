@@ -65,12 +65,16 @@ The eval replays each session in real pi sessions and compacts it several times.
 and a second model checks them. The agent answers from each compacted context, with and without tools, and its answers are graded
 without the name of the version. The report shows correct answers by kind and age, waiting, tokens, and cost.
 
-A replay ends at the first stretch where a compaction or a turn of the agent fails. Those points and costs stay out of the averages,
-even when resuming from a saved replay that continued past the failure. The report lists what is left out and why. Each arm's tables
+A replay ends at the first stretch where a compaction or a turn of the agent fails or is refused. An answer failure ends the repeat
+at that checkpoint too. Those points and costs stay out of the averages, even when resuming from a saved replay that continued past
+the failure. The report lists what is left out and why. Each arm's tables
 use all of its usable results. Comparisons use only common questions and stretches, with the same weight on both sides. The check of
-rules after the last compaction still needs answers at that last point. Extension errors during successful answering are listed with
-the arm and point without dropping its answers. If no arm answers in any session, the eval exits with status 2 without writing a new
+rules after the last compaction still needs answers at that last point. Extension errors during answering are listed with
+the arm and point. A hook error alone does not drop a successful answer. If no arm answers in any session, the eval exits with status 2 without writing a new
 report.
+
+A stopped run continues where it was, and an answer that failed on an ordinary fault is asked for again. A replay that failed, and an
+answer that a provider refused, are kept. Delete the directory of the arm in that session to try the arm again.
 
 This is the setup for a 1M window that compacts near 600k tokens:
 

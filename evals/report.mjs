@@ -18,7 +18,10 @@ export function interval(differences) {
 /** The first stretch with a failure or a missing compaction. What comes behind it does not count. */
 export const missing = ({ steps }) => steps.find(({ by, count, failure }) => failure !== undefined || (by !== undefined && !(count > 0)));
 /** The stretches of a replay that count. */
-const usable = (replay) => { const lost = missing(replay); return lost ? replay.steps.slice(0, replay.steps.indexOf(lost)) : replay.steps; };
+const usable = (replay) => {
+  const until = Math.min(missing(replay)?.step ?? Infinity, replay.until ?? Infinity);
+  return replay.steps.filter(({ step }) => step < until);
+};
 
 /** Give each matched stretch or question the same weight on both sides, even if their counts of runs differ. */
 function matchedMeans(groups, value) {

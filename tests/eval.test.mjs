@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { assistant, result, user } from "./support.mjs";
 import { loadHistory, render, split, tokensOf } from "../evals/history.mjs";
 import { interval, report } from "../evals/report.mjs";
+import { watchRequests } from "../evals/requests.mjs";
 
 const ROOT = resolve(fileURLToPath(import.meta.url), "../..");
 
@@ -185,7 +186,7 @@ export default (pi) => pi.on("session_before_compact", ({ preparation }) => ({ c
     assert.ok(!readdirSync(place).some((name) => /^(after|answers)-/.test(name)));
   };
   check("failed", /eidnara-1, from stretch 1 on is left out: no compaction: Auto-compaction failed: the first threshold writer failed/);
-  check("refused", /eidnara-1, from stretch 1 on is left out: turn 1 of \d+ failed: provider refused/, { SCRIPTED_REFUSAL: "Reply with the word OK" });
+  check("refused", /eidnara-1, from stretch 1 on is left out: turn 1 of \d+ failed: the provider refused a request/, { SCRIPTED_REFUSAL: "Reply with the word OK" });
 });
 
 test("an extension may cancel at the threshold and write for the command", () => {
@@ -338,4 +339,172 @@ test("the eval plays a session through ten compactions in each arm and prints an
   const again = run(args, dir);
   assert.equal(again.status, 0, again.stderr);
   assert.match(again.stdout, /For questions and grades in this run: \$0\.00/);
+});
+
+test("behind a refused request the watch lets no other one out, and pi sees an error that it does not repeat", async () => {
+  const model = { api: "x", provider: "p", id: "m" }, good = assistant("fine");
+  /** A runtime that plays ANSWERS in turn, and what it was asked. */
+  const play = (...answers) => {
+    const asked = [];
+    const runtime = { streamSimple(_, __, options) {
+      asked.push(options);
+      const answer = answers[asked.length - 1];
+      if (answer instanceof Error) throw answer;
+      return { async *[Symbol.asyncIterator]() { if (answer.event) await options.onProviderStreamEvent(answer.event, model); yield { type: "start", partial: answer }; yield { type: "done" }; }, result: async () => answer };
+    } };
+    return { runtime, asked, watch: watchRequests(runtime), send: (options = {}) => runtime.streamSimple(model, { messages: [] }, options).result() };
+  };
+  const seen = [];
+  const refusal = { type: "response.refusal.delta", delta: "no" };
+  const a = play(good, { ...assistant("I cannot."), event: refusal }, good);
+  assert.equal(await a.send({ maxRetries: 6, onProviderStreamEvent: (event) => { seen.push(event); } }), good);
+  assert.equal(a.watch.reason(), undefined);
+  const refused = await a.send({ onProviderStreamEvent: (event) => { seen.push(event); } });
+  assert.deepEqual([refused.stopReason, refused.errorMessage, refused.content, refused.usage], ["error", "the provider refused a request", [], assistant("").usage]);
+  assert.equal((await a.send()).errorMessage, "the provider refused a request");
+  assert.deepEqual([a.asked.length, a.asked[0].maxRetries, seen, a.watch.refused()], [2, 0, [refusal], true]);
+  // A stop in the error alone counts too. A fault and an abort are handed on, and the next request goes out.
+  const b = play({ ...assistant(""), stopReason: "error", errorMessage: "Provider stopped with: content_filtered" }, good);
+  assert.equal((await b.send()).errorMessage, "the provider refused a request");
+  assert.equal((await b.send()).stopReason, "error");
+  assert.equal(b.asked.length, 1);
+  const c = play({ ...assistant(""), stopReason: "error", errorMessage: "503 busy" }, { ...assistant(""), stopReason: "aborted" }, new Error("no route"), good);
+  assert.deepEqual([(await c.send()).errorMessage, (await c.send()).stopReason, (await c.send()).errorMessage, (await c.send()).stopReason], ["503 busy", "aborted", "Error: no route", "stop"]);
+  assert.equal(c.watch.refused(), false);
+});
+
+test("a refusal that an extension hides behind its own summary ends the replay", () => {
+  const dir = mkdtempSync(join(tmpdir(), "deep-compact-eval-"));
+  longSession(join(dir, "sessions"), 40);
+  writeFileSync(join(dir, "hides.mjs"), `export default (pi) => pi.on("session_before_compact", async ({ preparation }, ctx) => {
+  await ctx.modelRegistry.streamSimple(ctx.model, { messages: [{ role: "user", content: "MADE REFUSAL", timestamp: 1 }] }, {}).result();
+  return { compaction: { summary: "TUCKED", firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore } };
+});`);
+  const ran = run(["--arms", "pi-tuck", "--pi-tuck", join(dir, "hides.mjs"), "--compactions", "1", "--ask-after", "1", "--out", join(dir, "out"), "--window", "60000", "--keep-recent", "1000"], dir, "400000", { SCRIPTED_REFUSAL: "MADE REFUSAL" });
+  assert.equal(ran.status, 2, ran.stdout + ran.stderr);
+  assert.match(ran.stdout, /pi-tuck-1, from stretch 1 on is left out: compaction failed: the provider refused a request/);
+});
+
+test("a refusal is not a native pi summary", () => {
+  const dir = mkdtempSync(join(tmpdir(), "deep-compact-eval-"));
+  longSession(join(dir, "sessions"), 40);
+  const out = join(dir, "out");
+  const ran = run(["--arms", "recent,pi", "--compactions", "1", "--ask-after", "1", "--out", out, "--window", "60000", "--keep-recent", "1000"], dir, "400000", { SCRIPTED_REFUSAL: "<conversation>" });
+  assert.equal(ran.status, 0, ran.stdout + ran.stderr);
+  const files = readdirSync(join(out, "s01/pi-1"));
+  const replay = JSON.parse(readFileSync(join(out, "s01/pi-1/replay.json"), "utf8"));
+  assert.ok(!files.some((name) => /^answers-\d-.*(?<!\.job)\.json$/.test(name)), JSON.stringify({ files, replay }));
+  assert.match(readFileSync(join(out, "report.txt"), "utf8"), /pi-1, from stretch 1 on: .*refus/);
+});
+
+/**
+ * A failure only when this arm answers at its first checkpoint, with a separate extension error. The points are named out of order, and
+ * the failing answer comes late, so that a later point would be through first if it could begin.
+ */
+function missedAnswer(dir, place = "ask-1-") {
+  longSession(join(dir, "sessions"), 80);
+  const ext = join(dir, "first.mjs"), out = join(dir, "out");
+  writeFileSync(ext, `export default (pi) => {
+  pi.on("session_before_compact", ({ preparation }) => ({ compaction: { summary: "TUCKED", firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore } }));
+  pi.on("input", async ({ text }, ctx) => {
+    if (!ctx.cwd.includes("${place}")) return;
+    await new Promise((done) => setTimeout(done, 2_500));
+    return { action: "transform", text: text + "\\nMADE_FAILURE" };
+  });
+  pi.on("before_agent_start", (_, ctx) => { if (ctx.cwd.includes("${place}")) throw new Error("made hook error"); });
+};`);
+  const ran = run(["--arms", "recent,pi-tuck", "--pi-tuck", ext, "--out", out, ...SHORT, "--ask-after", "2,1"], dir, "400000", { SCRIPTED_FAIL: "MADE_FAILURE", SCRIPTED_ERROR: "made terminal failure" });
+  assert.equal(ran.status, 0, ran.stdout + ran.stderr);
+  return readFileSync(join(out, "report.txt"), "utf8");
+}
+
+test("a failed answer disqualifies later checkpoints of that repeat", () => {
+  const dir = mkdtempSync(join(tmpdir(), "deep-compact-eval-"));
+  const report = missedAnswer(dir);
+  assert.match(report, /pi-tuck-1, answers after 1, none: .*made terminal failure/);
+  const row = report.split("\n").find((line) => line.startsWith("pi-tuck "))?.trim().split(/\s{2,}/);
+  assert.ok(!row || row[5] === "-", report);
+});
+
+test("a point where only the answers with tools fail does not count without them either", () => {
+  const dir = mkdtempSync(join(tmpdir(), "deep-compact-eval-"));
+  const report = missedAnswer(dir, "ask-1-tools");
+  assert.match(report, /pi-tuck-1, answers after 1, tools: .*made terminal failure/);
+  const [answers] = report.split("Correct by kind");
+  assert.ok(!answers.split("\n").some((line) => line.startsWith("pi-tuck ")), report);
+});
+
+test("a refusal behind the last answer of a point disqualifies it", () => {
+  const dir = mkdtempSync(join(tmpdir(), "deep-compact-eval-"));
+  // Five facts, so the questions fit one prompt, which comes second behind the one on the rules.
+  longSession(join(dir, "sessions"), 5, 20);
+  writeFileSync(join(dir, "asks.mjs"), `export default (pi) => {
+  pi.on("session_before_compact", ({ preparation }) => ({ compaction: { summary: "TUCKED", firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore } }));
+  pi.on("agent_end", async (_, ctx) => {
+    if (ctx.cwd.endsWith("ask-1-none-2")) await ctx.modelRegistry.streamSimple(ctx.model, { messages: [{ role: "user", content: "MADE REFUSAL", timestamp: 1 }] }, {}).result();
+  });
+};`);
+  const ran = run(["--arms", "pi-tuck", "--pi-tuck", join(dir, "asks.mjs"), "--compactions", "1", "--ask-after", "1", "--out", join(dir, "out"), "--window", "60000", "--keep-recent", "1000"], dir, "400000", { SCRIPTED_REFUSAL: "MADE REFUSAL" });
+  assert.match(ran.stdout, /pi-tuck-1, answers after 1, none is left out: the provider refused a request/);
+  assert.equal(ran.status, 2, ran.stdout + ran.stderr);
+});
+
+test("an answer that failed on a fault is asked for again by the next run, and a refused one is not", () => {
+  for (const [refusal, again] of [[{}, true], [{ SCRIPTED_REFUSAL: "write down what governs it" }, false]]) {
+    const dir = mkdtempSync(join(tmpdir(), "deep-compact-eval-")), requests = join(dir, "requests.jsonl");
+    longSession(join(dir, "sessions"), 40);
+    const args = ["--arms", "recent", "--compactions", "1", "--ask-after", "1", "--out", join(dir, "out"), "--window", "60000", "--keep-recent", "1000"];
+    const fault = { SCRIPTED_FAIL: "write down what governs it", SCRIPTED_ERROR: "made terminal failure" };
+    assert.equal(run(args, dir, "400000", again ? fault : refusal).status, 2);
+    const second = run(args, dir, "400000", { SCRIPTED_LOG: requests });
+    assert.equal(second.status, again ? 0 : 2, second.stdout + second.stderr);
+    if (!again) assert.ok(!readdirSync(dir).includes("requests.jsonl"));
+  }
+});
+
+test("extension errors survive a failed answer", () => {
+  const dir = mkdtempSync(join(tmpdir(), "deep-compact-eval-"));
+  const report = missedAnswer(dir);
+  assert.match(report, /pi-tuck-1, answers after 1, none: .*made hook error/);
+});
+
+test("a failed automatic compaction during answering disqualifies the point", () => {
+  const dir = mkdtempSync(join(tmpdir(), "deep-compact-eval-"));
+  longSession(join(dir, "sessions"), 40);
+  const ext = join(dir, "during.mjs"), out = join(dir, "out");
+  writeFileSync(ext, `export default (pi) => {
+  pi.on("input", ({ text }) => ({ action: "transform", text: text + "\\n" + "padding ".repeat(40000) }));
+  pi.on("session_before_compact", ({ reason, preparation }) => ({ compaction: {
+    get summary() { if (reason !== "manual") throw new Error("made overflow writer failure"); return "TUCKED"; },
+    firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore,
+  } }));
+};`);
+  const ran = run(["--arms", "pi-tuck", "--pi-tuck", ext, "--out", out, "--compactions", "1", "--ask-after", "1", "--window", "60000", "--keep-recent", "1000"], dir);
+  assert.equal(ran.status, 2, ran.stdout + ran.stderr);
+  assert.match(ran.stdout, /pi-tuck-1, answers after 1, none .*made overflow writer failure/);
+});
+
+test("a replay sends no more turns in a stretch after a compaction fails", () => {
+  const dir = mkdtempSync(join(tmpdir(), "deep-compact-eval-"));
+  longSession(join(dir, "sessions"), 80);
+  const ext = join(dir, "early.mjs"), out = join(dir, "out"), requests = join(dir, "requests.jsonl");
+  writeFileSync(ext, `export default (pi) => pi.on("session_before_compact", ({ preparation }) => ({ compaction: {
+    get summary() { throw new Error("made early writer failure"); },
+    firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore,
+  } }));`);
+  const ran = run(["--arms", "eidnara", "--eidnara", ext, "--out", out, "--compactions", "1", "--ask-after", "1", "--window", "18000", "--keep-recent", "1000", "--pace", "0"], dir, "400000", { SCRIPTED_LOG: requests });
+  assert.equal(ran.status, 2, ran.stdout + ran.stderr);
+  assert.match(ran.stdout, /eidnara-1, from stretch 1 on is left out: no compaction: .*made early writer failure/);
+  const turns = readFileSync(requests, "utf8").split("\n").filter((line) => line.includes("Reply with the word OK"));
+  assert.equal(turns.length, 1, JSON.stringify(turns.map((line) => JSON.parse(line).size)));
+});
+
+test("pi does not retry an agent refusal ending with a transport error", () => {
+  const dir = mkdtempSync(join(tmpdir(), "deep-compact-eval-"));
+  longSession(join(dir, "sessions"), 40);
+  const requests = join(dir, "requests.jsonl"), fail = "write down what governs it";
+  const ran = run(["--arms", "full", "--compactions", "1", "--ask-after", "1", "--out", join(dir, "out"), "--window", "60000", "--keep-recent", "1000"], dir, "400000", { SCRIPTED_REFUSAL: fail, SCRIPTED_FAIL: fail, SCRIPTED_ERROR: "503 made stream interruption", SCRIPTED_WRITER: "", SCRIPTED_LOG: requests });
+  assert.equal(ran.status, 2, ran.stdout + ran.stderr);
+  const refused = readFileSync(requests, "utf8").split("\n").filter((line) => line.includes(fail));
+  assert.equal(refused.length, 1, "no retry or remaining tool mode after the refusal");
 });

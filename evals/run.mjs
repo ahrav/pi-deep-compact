@@ -5,7 +5,7 @@
 // each arm's context, once without tools and once with them, and the second model grades the answers without the arms' names.
 // --plan prints the sessions, the arms and a rough cost, and calls no model. The output holds text of your sessions.
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
@@ -15,6 +15,7 @@ import { flat, jsonIn, loadHistory, readJson, render, split, tokensOf } from "./
 import { CATEGORIES, CONSTRAINT_RECALL, GRADE, GRADE_RECALL, QUESTIONS, STILL, VERIFY } from "./prompts.mjs";
 import { missing, report } from "./report.mjs";
 import { refuses } from "../extensions/deep-compact/stops.ts";
+import { wasStopped } from "./requests.mjs";
 
 const text = (value) => ({ type: "string", ...(value !== undefined && { default: value }) });
 const { values: args } = parseArgs({ options: {
@@ -45,10 +46,10 @@ let spent = 0;
 async function ask(m, system, blocks, reasoning = "medium") {
   for (let attempt = 0; ; attempt++) {
     let refused = false;
-    const answer = await runtime.streamSimple(m, { systemPrompt: system, messages: [{ role: "user", content: blocks.map((block) => ({ type: "text", text: block })), timestamp: Date.now() }] }, { reasoning, cacheRetention: "none", onProviderStreamEvent: (event) => { refused ||= refuses(event); } }).result();
+    const answer = await runtime.streamSimple(m, { systemPrompt: system, messages: [{ role: "user", content: blocks.map((block) => ({ type: "text", text: block })), timestamp: Date.now() }] }, { reasoning, cacheRetention: "none", maxRetries: 0, onProviderStreamEvent: (event) => { refused ||= refuses(event); } }).result();
     spent += answer.usage?.cost?.total ?? 0;
     // A refusal can end as an answer in words, and no request goes out again behind one.
-    if (refused) throw new Error("the provider refused the request");
+    if (refused || (await wasStopped(answer))) throw new Error("the provider refused the request");
     if (answer.stopReason === "stop") return answer.content.map((b) => (b.type === "text" ? b.text : "")).join("");
     // A request that a provider stopped for its content is not sent again.
     if (attempt === 6 || !/throttl|too many|timeout|timed out|unavailable|overloaded|network|socket|50\d|429/i.test(answer.errorMessage ?? "") || /filter|policy|safeguard|refus/i.test(answer.errorMessage ?? "")) throw new Error(`${answer.stopReason}: ${answer.errorMessage}`);
@@ -83,7 +84,12 @@ const waiting = [];
 /** Runs one job of an arm in its own process, whose agent directory holds the settings and the marks of this arm alone. */
 async function child(dir, name, job) {
   const file = join(dir, `${name}.json`);
-  if (existsSync(file)) return readJson(file);
+  if (existsSync(file)) {
+    const before = readJson(file);
+    // A fault may have passed since, so its job runs again. A refused one does not.
+    if (before.failure === undefined || before.refused) return before;
+    rmSync(file);
+  }
   if (slots > 0) slots--;
   else await new Promise((go) => waiting.push(go));
   try {
@@ -230,14 +236,14 @@ async function evaluate(session) {
         const reason = gap.by === "failed turn" ? gap.failure : `${gap.count > 0 ? "compaction failed" : "no compaction"}: ${gap.failure ?? "pi told no reason"}`;
         lost(`${name}, from stretch ${gap.step} on`)(new Error(reason));
       }
-      return { place, until };
+      return { place, until, replay: result };
     }).catch(lost(name))];
   }));
   const points = {};
   /** The answers of one arm at one point, or undefined where its replay did not get there or the history does not fit the model. */
   const answersOf = async ({ arm, name, tools }, items, checkpoint) => {
-    const { place, until } = (await replayed[name]) ?? {};
-    if (!place || checkpoint >= until) return undefined;
+    const { place, until, replay } = (await replayed[name]) ?? {};
+    if (!place || checkpoint >= Math.min(until, replay.until ?? Infinity)) return undefined;
     const held = all[arm].full ? tokensOf(stretches.slice(0, checkpoint).flat()) : 0, room = Math.floor(models.agent.contextWindow * 0.9);
     if (held > room) {
       // The answers with tools and those without are left out together, so one of the two says it.
@@ -250,16 +256,23 @@ async function evaluate(session) {
         log(id, `${name}, answers after ${checkpoint}, ${tools}`, "error of an extension:", error);
         wrong.push(`${id} ${name}, answers after ${checkpoint}, ${tools}: ${error}`);
       }
+      if (answered.failure !== undefined) throw new Error(answered.failure);
       return answered;
     } catch (error) {
+      // The points go in order, so no later one of this repeat has an answer yet.
+      replay.until = checkpoint;
       lost(`${name}, answers after ${checkpoint}, ${tools}`)(error);
       return undefined;
     }
   };
-  const ways = runs.flatMap((run) => [{ ...run, tools: "none" }, { ...run, tools: "tools" }]);
   const measure = async (checkpoint) => {
     const items = await itemsAt(dir, session, checkpoint);
-    const given = (await Promise.all(ways.map((way) => answersOf(way, items, checkpoint)))).filter(Boolean);
+    const given = (await Promise.all(runs.map(async (run) => {
+      const none = await answersOf({ ...run, tools: "none" }, items, checkpoint);
+      if (!none) return [];
+      const tools = await answersOf({ ...run, tools: "tools" }, items, checkpoint);
+      return tools ? [none, tools] : [];
+    }))).flat();
     given.sort((a, b) => `${a.name}${a.tools}`.localeCompare(`${b.name}${b.tools}`));
     const who = given.map(({ name, tools }) => `${name}-${tools}`);
     // The grades hold for this set of answers, so another set of arms is graded anew.
@@ -268,7 +281,7 @@ async function evaluate(session) {
     points[checkpoint] = { grades: Object.fromEntries(Object.entries(found.grades).map(([q, { category, age, marks }]) => [q, { category, age, given: by((i) => marks[i]) }])), recall: by((i) => found.recall[i]), answers: by((i) => ({ usage: given[i].usage, context: given[i].context, calls: given[i].calls })) };
     log(id, `after ${checkpoint}:`, items.questions.length, "questions,", items.constraints.length, "constraints");
   };
-  await Promise.all(checkpoints.map(measure));
+  for (const checkpoint of checkpoints.toSorted((a, b) => a - b)) await measure(checkpoint);
   if (Object.values(points).every(({ answers }) => Object.keys(answers).length === 0)) throw new Error("no arm has an answer in it");
   return { id, replays, checkpoints: points };
 }
@@ -278,5 +291,5 @@ await pool(sessions, 2, (session) => evaluate(session).then((result) => done.pus
 if (done.length === 0) quit("no session came through");
 const lines = `${done.length} sessions, ${done.reduce((n, { checkpoints: points }) => n + Object.values(points).reduce((sum, { grades }) => sum + Object.values(grades).filter(({ given }) => Object.keys(given).length > 0).length, 0), 0)} questions\n${report(done, names, Object.keys(CATEGORIES))}${listed("Left out, so the averages of these arms cover less", left)}${listed("Errors of extensions", wrong)}`;
 const paid = done.flatMap(({ replays, checkpoints: points }) => [...Object.values(replays).flat().flatMap(({ steps }) => steps.map(({ usage }) => usage.dollars)), ...Object.values(points).flatMap(({ answers }) => Object.values(answers).flatMap((by) => Object.values(by).flat().map(({ usage }) => usage.dollars)))]).reduce((a, b) => a + b, 0);
-console.log(`\n${lines}\n\nPaid for compactions and answers in the sessions above: $${paid.toFixed(2)}. For questions and grades in this run: $${spent.toFixed(2)}. The turns of the agent in arms with turns are not in this.`);
+console.log(`\n${lines}\n\nRecorded for the compactions and the graded answers of the sessions above: $${paid.toFixed(2)}. An answer that failed can have cost more. For questions and grades in this run: $${spent.toFixed(2)}. The turns of the agent in arms with turns are not in this.`);
 writeFileSync(join(out, "report.txt"), `${lines}\n`);
