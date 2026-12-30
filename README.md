@@ -127,7 +127,7 @@ Put these in `~/.pi/agent/deep-compact.json`. Every field is optional.
   "maxChars": 150000,
   "timeLimit": 240,
   "resendStopped": false,
-  "ahead": false
+  "ahead": true
 }
 ```
 
@@ -138,7 +138,7 @@ Put these in `~/.pi/agent/deep-compact.json`. Every field is optional.
 | `maxChars` | `150000` | Characters of the whole summary, file lists included. At least 4000. A small window lowers it, see below |
 | `timeLimit` | `240` | Seconds that one compaction may take. At least 20 |
 | `resendStopped` | `false` | Send a request again that a content filter or a cyber policy alone stopped, see below |
-| `ahead` | `false` | Write the summary while the agent works, and put it in place at the end of a turn, see "Without a wait". Read when the extension loads |
+| `ahead` | `true` | Write the summary while the agent works, and put it in place at the end of a turn, see "Without a wait". Read when the extension loads |
 
 In a small window the summary takes at most half of what is free: the window of the session's model without pi's reserve and the
 messages that stay. With pi's own settings that is 99,520 characters at 128k tokens and 19,520 at 64k. From about 170k tokens on,
@@ -175,7 +175,7 @@ passed on to every request.
 
 ## Without a wait
 
-With `"ahead": true` the agent does not wait for its summary:
+The agent does not wait for its summary, unless `"ahead": false` stands in the settings:
 
 1. At 40,000 tokens ahead of pi's threshold, or a quarter of it on a small window, the notes on each stretch are written beside
    the agent.
@@ -188,7 +188,8 @@ abort of the agent ends the work beside it.
 - **The provider's cache.** A request for notes repeats the agent's last request, with the same tools, prompt and thinking level,
   and asks for the notes behind it. The extension compares the two payloads right before it sends. Where the request does not begin
   with all of the agent's last one, or that one is older than four and a half minutes, the stretch goes out by itself as plain
-  input. The same happens where `model` names another model than the session's. `effort` does not count for requests that read the
+  input. The same happens where the provider reported no use of its cache for the agent's own turn, and where `model` names
+  another model than the session's. `effort` does not count for requests that read the
   cache, since another thinking level would miss it.
 - **Cost.** A session that ends inside the last 40,000 tokens has paid for a summary that nobody reads. Its cost counts in the
   session's total, under `deep-compact`.
@@ -285,9 +286,9 @@ what each arm left it, once without tools and once with them. With tools the age
 |---|---|
 | `full`, `recent` | The whole history, and the kept messages with an empty summary |
 | `pi`, `v0.3`, `now` | Pi's own summary, version 0.3 of this extension, and this version with its defaults |
-| `medium`, `cheap` | The defaults with effort `medium`, and with the writer that `--cheap provider/model` names |
-| `ahead` | The defaults with `ahead` on |
-| `@REF`, `@REF:ahead` | The extension as a commit has it, and with that switch on |
+| `waiting` | The defaults with `ahead` off, so that the agent waits for the summary |
+| `medium`, `cheap` | The arm `waiting` with effort `medium`, and with the writer that `--cheap provider/model` names |
+| `@REF`, `@REF:ahead`, `@REF:-ahead` | The extension as a commit has it, and with that switch on or off |
 | `pi-tuck`, `eidnara` | Other writers, with `--pi-tuck` or `--eidnara` and the path of the extension |
 
 The report gives answers by kind and by age, seconds of waiting, fresh, cached and written tokens, output, dollars, and the
@@ -298,7 +299,7 @@ whether the loss stays within three points.
   `--grader` the models.
 - `--window` is the window that the arms believe in, 250,000 tokens by default. Ten compactions of a history that a model can
   still read whole need a small one.
-- `--pace` is the longest time in seconds that the agent of `ahead` and `eidnara` works between two turns.
+- `--pace` is the longest time in seconds that the agent of `now` and `eidnara` works between two turns.
 
 pi-tuck is a package of its own:
 

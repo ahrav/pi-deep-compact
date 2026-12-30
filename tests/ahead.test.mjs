@@ -39,7 +39,7 @@ function world(config, answers, { window = 400_000, reserveTokens = 40_000, enab
   deepCompact(pi);
   const { stream, requests } = scriptedStream((index, prompt, signal) => answers(index, { ...requests[index] }, signal));
   const model = { ...MODEL, contextWindow: window };
-  const state = { tokens: 0, prompt: PROMPT.content, sent: (payload) => payload };
+  const state = { tokens: 0, prompt: PROMPT.content, sent: (payload) => payload, used: { input: 4, cacheRead: 325_000 } };
   const ctx = {
     model, cwd: dir, sessionManager: manager, getContextUsage: () => ({ tokens: state.tokens, contextWindow: window }), isProjectTrusted: () => true, getSystemPrompt: () => state.prompt,
     ui: { notify: (text) => notes.push(text), setStatus: () => {} },
@@ -57,7 +57,7 @@ function world(config, answers, { window = 400_000, reserveTokens = 40_000, enab
     for (const message of messages) manager.appendMessage(message);
     state.tokens = tokens;
     const { entries: contextEntries, messages: contextMessages } = entries();
-    const out = await emit("turn_end", { outcome: "completed", entries: [], continue: false, message: messages.at(-1), toolResults: [], context: { contextEntries, contextMessages, llmMessages: convertToLlm(contextMessages), pendingMessages: [], canContinue: true }, ...more });
+    const out = await emit("turn_end", { outcome: "completed", entries: [], continue: false, message: { ...messages.at(-1), usage: { ...usage(0), ...state.used } }, toolResults: [], context: { contextEntries, contextMessages, llmMessages: convertToLlm(contextMessages), pendingMessages: [], canContinue: true }, ...more });
     await settle();
     return out;
   };
@@ -158,6 +158,11 @@ test("where the cache does not hold the conversation, a stretch goes out by itse
     return isLive(w.requests[0]);
   };
   assert.equal(await plain(() => {}), true);
+  // A provider that reports no use of a cache would bill the whole conversation for each stretch.
+  assert.equal(await plain((w) => { w.state.used = { input: 325_000 }; }), false);
+  assert.equal(await plain((w) => { w.state.used = { input: 300_000, cacheRead: 25_000 }; }), false);
+  // The first turn behind a pause writes the cache anew.
+  assert.equal(await plain((w) => { w.state.used = { input: 4, cacheWrite: 325_000 }; }), true);
   // Another extension changes each payload of the agent on its way out.
   assert.equal(await plain((w) => { w.state.sent = (payload) => ({ ...payload, tools: [] }); }), false);
   assert.equal(await plain((w) => { w.state.sent = (payload) => ({ ...payload, messages: payload.messages.map((m) => ({ ...m, extra: 1 })) }); }), false);

@@ -52,14 +52,14 @@ test("the interval of a difference holds its mean, and is a point where all sess
 });
 
 test("a change gets a verdict from three sessions on", () => {
-  /** A session in which `now` waits 9 seconds for each compaction and `ahead` none, with SHARE of ten answers right for the latter. */
+  /** A session in which `waiting` waits 9 seconds for each compaction and `now` none, with SHARE of ten answers right for the latter. */
   const session = (share) => {
     const step = (wait) => [{ steps: [{ step: 1, wait, summary: 9, usage: { input: 1, cacheRead: 0, cacheWrite: 0, output: 1, dollars: 1, inputDollars: 1 } }] }];
-    const grades = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`q${i}`, { category: "decision", age: 1, given: { now: { none: ["correct"] }, ahead: { none: [i < share ? "correct" : "unknown"] } } }]));
-    return { replays: { now: step(9), ahead: step(0) }, checkpoints: { 1: { grades, recall: {}, answers: {} } } };
+    const grades = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`q${i}`, { category: "decision", age: 1, given: { waiting: { none: ["correct"] }, now: { none: [i < share ? "correct" : "unknown"] } } }]));
+    return { replays: { waiting: step(9), now: step(0) }, checkpoints: { 1: { grades, recall: {}, answers: {} } } };
   };
-  const lines = (shares) => report(shares.map(session), ["now", "ahead"], ["decision"]);
-  assert.match(lines([10]), /ahead against now: seconds of waiting -9\.0 .*: 1 of the 3 sessions that a verdict needs/);
+  const lines = (shares) => report(shares.map(session), ["waiting", "now"], ["decision"]);
+  assert.match(lines([10]), /now against waiting: seconds of waiting -9\.0 .*: 1 of the 3 sessions that a verdict needs/);
   assert.match(lines([10, 10, 10]), /seconds of waiting -9\.0 \(-9\.0 to -9\.0\): better\n[\s\S]*answered fully 0\.0 .*: kept within 3 points/);
   assert.match(lines([5, 5, 5]), /answered fully -50\.0 .*: WORSE by more than 3 points/);
   assert.match(lines([10, 10, 5]), /answered fully -16\.7 .*: not settled, take more sessions/);
@@ -100,7 +100,7 @@ test("a history that no model reads whole is asked about stretch by stretch, and
 test("the eval plays a session through ten compactions in each arm and prints answers, waiting, tokens and dollars", () => {
   const dir = mkdtempSync(join(tmpdir(), "deep-compact-eval-"));
   longSession(join(dir, "sessions"), 80);
-  const arms = "full,recent,pi,v0.3,now,ahead,pi-tuck";
+  const arms = "full,recent,pi,v0.3,waiting,now,pi-tuck";
   // A stand-in for another writer that uses no model.
   // Like pi-tuck it steps aside where the settings turn compaction off.
   writeFileSync(join(dir, "tuck.mjs"), 'export default (pi) => pi.on("session_before_compact", ({ preparation }) => preparation.settings.enabled && ({ compaction: { summary: "TUCKED FACT decision f0 is v0.", firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: 1 } }));');
@@ -115,19 +115,19 @@ test("the eval plays a session through ten compactions in each arm and prints an
   assert.equal(status, 0, stdout + stderr);
   assert.doesNotMatch(stdout, /left out|error of an extension/);
   const replay = (arm) => JSON.parse(readFileSync(join(dir, "out/s01", `${arm}-1`, "replay.json"), "utf8")).steps;
-  for (const arm of ["recent", "pi", "v0.3", "now", "pi-tuck"]) assert.deepEqual(replay(arm).map(({ by, count, failure }) => [by, count, failure]), Array(10).fill(["command", 1, undefined]), arm);
+  for (const arm of ["recent", "pi", "v0.3", "waiting", "pi-tuck"]) assert.deepEqual(replay(arm).map(({ by, count, failure }) => [by, count, failure]), Array(10).fill(["command", 1, undefined]), arm);
   assert.ok(replay("full").every(({ count }) => count === 0));
   // Beside the agent the summary is there at the end of a turn, and nobody waits.
-  assert.ok(replay("ahead").filter(({ by, wait }) => by === "end of a turn" && wait === 0).length >= 8, JSON.stringify(replay("ahead").map(({ by, wait }) => [by, wait])));
+  assert.ok(replay("now").filter(({ by, wait }) => by === "end of a turn" && wait === 0).length >= 8, JSON.stringify(replay("now").map(({ by, wait }) => [by, wait])));
   const row = (title, arm) => { const lines = stdout.slice(stdout.indexOf(title)).split("\n"); return lines.find((line) => line.startsWith(`${arm} `)).trim().split(/\s{2,}/).slice(1); };
   const answers = (arm) => row("Answers, in %", arm);
   assert.equal(answers("full")[0], "100");
-  assert.ok(Number(answers("recent")[0]) < 30 && Number(answers("now")[0]) > Number(answers("recent")[0]));
+  assert.ok(Number(answers("recent")[0]) < 30 && Number(answers("waiting")[0]) > Number(answers("recent")[0]));
   assert.ok(Number(answers("pi-tuck")[0]) < 50);
   assert.match(stdout, /5 and more/);
-  assert.ok(Number(row("What one compaction costs", "now")[1]) > 0 && Number(row("What one compaction costs", "pi-tuck")[5]) === 0);
-  assert.ok(Number(row("What the agent reads", "full")[3]) > Number(row("What the agent reads", "now")[3]));
-  assert.match(stdout, /ahead against now: seconds of waiting -/);
+  assert.ok(Number(row("What one compaction costs", "waiting")[1]) > 0 && Number(row("What one compaction costs", "pi-tuck")[5]) === 0);
+  assert.ok(Number(row("What the agent reads", "full")[3]) > Number(row("What the agent reads", "waiting")[3]));
+  assert.match(stdout, /now against waiting: seconds of waiting -/);
   assert.match(readFileSync(join(dir, "out/report.txt"), "utf8"), /1 sessions, \d+ questions/);
   // An arm whose extension leaves the summary to pi is left out, since its numbers would be pi's.
   writeFileSync(join(dir, "silent.mjs"), "export default () => {};");

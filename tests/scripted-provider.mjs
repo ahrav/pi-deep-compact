@@ -86,7 +86,9 @@ export default function (pi) {
       const back = context.messages.toReversed().findIndex(({ role }) => role === "user");
       const played = process.env.SCRIPTED_EVAL && kind === "agent" ? evaluate(last, context.messages.map(textOf).join("\n"), getCurrentTools(context.messages).map(({ name }) => name), back) : undefined;
       const text = typeof played === "string" ? played : writer ? write(last, all) : `${sections(last).join("\n- SUMMARY\n\n")}\n- SUMMARY ${++count}`;
-      const usage = process.env.SCRIPTED_WINDOW ? { input: size, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: size + 5, cost } : { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost };
+      // The cache serves the agent and the notes that stand behind its conversation, as a real provider's does.
+      const cached = kind === "agent" || kind === "live" ? size : 0;
+      const usage = process.env.SCRIPTED_WINDOW ? { input: size - cached, output: 5, cacheRead: cached, cacheWrite: 0, totalTokens: size + 5, cost } : { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost };
       // The user can have the agent call a tool, with a line of its name and its arguments.
       const line = kind === "agent" && context.messages.at(-1).role === "user" ? /^CALL (\w+) (.+)$/m.exec(last) : null;
       const call = typeof played === "object" ? played : line && !process.env.SCRIPTED_EVAL ? { name: line[1], arguments: JSON.parse(line[2]) } : null;

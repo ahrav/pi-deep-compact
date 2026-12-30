@@ -22,6 +22,8 @@ const TAIL_SHARE = 0.4;
 /** A provider keeps an entry of its cache for five minutes behind its last use. */
 const CACHE_MS = 270_000;
 const MOST_FAILURES = 2;
+/** The share of the agent's own input that has to come from the cache, or go into it. */
+const CACHED_SHARE = 0.5;
 /** Characters of the first and of the last words that name a stretch. */
 const EDGE_CHARS = 400;
 
@@ -76,6 +78,13 @@ export function spanOf(entries: readonly ProjectedSessionEntry[], keepRecentToke
 // The prompt and the tools are no part of the conversation.
 const messagesOf = (entries: readonly ProjectedSessionEntry[]): Message[] => entries.flatMap(({ sourceEntry, messages }) => (sourceEntry.type === "compaction" ? [] : messages.filter(({ role }) => (role as string) !== "system")));
 
+/** True where the agent's own turn used the cache. On a provider with none, each stretch would pay for the whole conversation. */
+function caches(message: TurnEndEvent["message"]): boolean {
+  if (message.role !== "assistant") return false;
+  const { input, cacheRead, cacheWrite } = message.usage;
+  return cacheRead + cacheWrite > 0 && cacheRead + cacheWrite >= (input + cacheRead + cacheWrite) * CACHED_SHARE;
+}
+
 interface Job {
   firstKeptEntryId: string;
   /** Names the text of the span. */
@@ -126,7 +135,7 @@ export function workAhead(pi: ExtensionAPI, host: Host) {
   /** Asks for the notes on a stretch behind the agent's conversation as it stood at the end of a turn. */
   const liveOf = (event: TurnEndEvent, ctx: ExtensionContext, gate: Gate, settings: SettingsManager): Live | undefined => {
     const model = ctx.model;
-    if (!model) return undefined;
+    if (!model || !caches(event.message)) return undefined;
     const said = event.context.llmMessages;
     const forced = ctx.getSystemPrompt();
     const reasoning = pi.getThinkingLevel();

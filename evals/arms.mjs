@@ -23,25 +23,28 @@ export function armsOf({ cheap, "pi-tuck": tuck, eidnara, out }) {
     recent: { extensions: [join(REPO, "evals/recent.mjs")], about: "the kept messages with an empty summary" },
     pi: { extensions: [], about: "pi's own summary" },
     "v0.3": { extensions: () => [codeAt(out, BEFORE)], config: {}, about: `version 0.3, commit ${BEFORE}` },
-    now: deep({}, { about: "this version with its defaults" }),
-    medium: deep({ effort: "medium" }, { about: "the defaults with effort medium" }),
-    ...(cheap && { cheap: deep({ model: cheap }, { about: `the defaults with ${cheap} as the writer` }) }),
-    ahead: deep({ ahead: true }, { turns: true, about: "the defaults with notes ahead of time" }),
+    now: deep({}, { turns: true, about: "this version with its defaults" }),
+    waiting: deep({ ahead: false }, { about: "the defaults with the summary written while the agent waits" }),
+    medium: deep({ effort: "medium", ahead: false }, { about: "the arm `waiting` with effort medium" }),
+    ...(cheap && { cheap: deep({ model: cheap, ahead: false }, { about: `the arm waiting with ${cheap} as the writer` }) }),
     ...(tuck && { "pi-tuck": { extensions: [resolve(tuck)], about: "pi-tuck, no model" } }),
     ...(eidnara && { eidnara: { extensions: [resolve(eidnara)], turns: true, apart: true, about: "eidnara's folding" } }),
   };
 }
 
 /**
- * The arm of a name like `@REF` or `@REF:ahead`: the extension as that commit has it, with the switches behind the colon on. So each
- * candidate is a commit, and one run compares any of them.
+ * The arm of a name like `@REF`, `@REF:ahead` or `@REF:-ahead`: the extension as that commit has it, with the switches behind the
+ * colon on, or off behind a minus. So each candidate is a commit, and one run compares any of them.
  */
 export function commitArm(name, out) {
-  const [, ref, switches] = /^@([\w./-]+?)(?::([\w+]+))?$/.exec(name) ?? [];
+  const [, ref, switches = ""] = /^@([\w./-]+?)(?::([\w+-]+))?$/.exec(name) ?? [];
   if (!ref) return undefined;
-  const commit = execFileSync("git", ["-C", GIT, "rev-parse", "--short", `${ref}^{commit}`], { encoding: "utf8" }).trim();
-  const on = switches ? switches.split("+") : [];
-  return { extensions: () => [codeAt(out, commit)], config: Object.fromEntries(on.map((each) => [each, true])), about: `commit ${commit}${on.length ? ` with ${on.join(", ")}` : ""}`, ...(on.includes("ahead") && { turns: true }) };
+  const git = (...args) => execFileSync("git", ["-C", GIT, ...args], { encoding: "utf8" }).trim();
+  const commit = git("rev-parse", "--short", `${ref}^{commit}`);
+  const config = Object.fromEntries(switches.split("+").filter(Boolean).map((each) => [each.replace(/^-/, ""), !each.startsWith("-")]));
+  // A commit that can work beside the agent gets turns of the agent, also where that is its default.
+  const beside = config.ahead ?? /ahead: true/.test(git("grep", "-h", "-e", "export const DEFAULT_CONFIG", commit, "--", "extensions/deep-compact/config.ts"));
+  return { extensions: () => [codeAt(out, commit)], config, about: `commit ${commit}${switches && ` with ${switches}`}`, ...(beside && { turns: true }) };
 }
 
 /** The extension as a commit has it, out of git and beside this repository's packages. */
@@ -57,8 +60,9 @@ function codeAt(out, commit) {
 
 /** What each change has to improve, and what it has to keep within three points. */
 export const CHECKS = [
-  { arm: "now", base: "v0.3", better: ["context", "dollars"], keep: ["correct"] },
-  { arm: "medium", base: "now", better: ["wait", "dollars"], keep: ["correct"] },
-  { arm: "cheap", base: "now", better: ["wait", "dollars"], keep: ["correct"] },
-  { arm: "ahead", base: "now", better: ["wait", "inputDollars"], keep: ["correct"] },
+  { arm: "now", base: "v0.3", better: ["wait", "dollars"], keep: ["correct", "correctWithTools", "rules"] },
+  { arm: "now", base: "waiting", better: ["wait", "dollars"], keep: ["correct"] },
+  { arm: "waiting", base: "v0.3", better: ["dollars"], keep: ["correct"] },
+  { arm: "medium", base: "waiting", better: ["wait", "dollars"], keep: ["correct"] },
+  { arm: "cheap", base: "waiting", better: ["wait", "dollars"], keep: ["correct"] },
 ];

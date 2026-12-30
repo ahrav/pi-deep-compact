@@ -44,7 +44,7 @@ Tests fail when one of these breaks.
 - Where stops stay, a stopped request is sent once, and no later compaction of the session, its source or its forks sends one. Doubt counts as a stop.
 - Behind a turn that a provider stopped, no compaction sends a request until a later turn has an answer, since a summary carries the turn's text. A fault, an abort or a full context is no answer. A stop that may go out again counts only where stops stay.
 - Stops stay unless `resendStopped` is `true` in a `deep-compact.json` that reads. Even then one source that says so is enough: the setting, the session's directory, the process's directory. Each is asked at the moment of a send, and one that stands and does not read says so too.
-- With `ahead`, a request goes behind the agent's conversation only where its payload begins with all of the agent's last one. A summary that is ready stands only for the messages it was written from. A fault beside the agent leaves no mark, and an abort of the agent ends all work beside it.
+- With `ahead`, a request goes behind the agent's conversation only where its payload begins with all of the agent's last one, and where the provider's cache served or took that one. A summary that is ready stands only for the messages it was written from. A fault beside the agent leaves no mark, and an abort of the agent ends all work beside it.
 - This extension is the one writer. A failure ends the compaction as pi's own failure does and leaves one entry, `compaction-cap`. The next automatic try comes at a tenth more context.
 - A cancelled compaction returns `{ cancel: true }`.
 - An empty answer is a failure.

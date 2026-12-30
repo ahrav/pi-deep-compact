@@ -23,7 +23,9 @@ function setup(answers, { model = MODEL, models = {}, cwd = agentDir } = {}) {
   return { handlers, asks, entries, ctx, requests, notes, status, run: (event = {}) => handlers.session_before_compact({ preparation: preparation([user("a")]), branchEntries: [], signal: new AbortController().signal, reason: "manual", willRetry: false, ...event }, ctx) };
 }
 
-test("it registers the compaction hook and nothing else", () => {
+test("it registers the compaction hook, and beside it only what the work ahead needs", () => {
+  assert.deepEqual(Object.keys(setup([]).handlers).sort(), ["agent_settled", "before_provider_request", "session_before_compact", "session_compact", "session_shutdown", "session_tree", "turn_end"]);
+  writeFileSync(join(agentDir, "deep-compact.json"), '{"ahead":false}');
   assert.deepEqual(Object.keys(setup([]).handlers), ["session_before_compact"]);
 });
 

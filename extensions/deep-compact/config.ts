@@ -17,10 +17,10 @@ export interface Config {
   ahead: boolean;
 }
 
-/** The switches of the config. Each is off unless the file says `true`. */
+/** The switches of the config. The file says `true` or `false`, and the defaults below hold where it says nothing. */
 const SWITCHES = ["resendStopped", "ahead"] as const;
 
-export const DEFAULT_CONFIG: Config = { effort: "high", maxChars: 150_000, timeLimit: 240, resendStopped: false, ahead: false };
+export const DEFAULT_CONFIG: Config = { effort: "high", maxChars: 150_000, timeLimit: 240, resendStopped: false, ahead: true };
 /** The shortest summary that still has room for its sections and its file lists. */
 export const LEAST_CHARS = 4_000;
 
@@ -45,7 +45,7 @@ export function parseConfig(text: string): Config {
   number("maxChars", maxChars, LEAST_CHARS);
   number("timeLimit", timeLimit, 20);
   for (const name of SWITCHES) {
-    const given = rest[name] ?? false;
+    const given = rest[name] ?? DEFAULT_CONFIG[name];
     if (typeof given !== "boolean" || rest[name] === null) throw new Error(`"${name}" must be true or false`);
     config[name] = given;
   }

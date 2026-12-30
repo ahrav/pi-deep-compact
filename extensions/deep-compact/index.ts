@@ -141,7 +141,12 @@ export default function deepCompact(pi: ExtensionAPI): void {
       }
     };
     if (ahead) {
-      const compaction = await ahead.take(event, () => status("waiting for the summary that is on its way")).finally(() => status(undefined));
+      let waits = false;
+      const compaction = await ahead.take(event, () => {
+        waits = true;
+        status("waiting for the summary that is on its way");
+      });
+      if (waits) status(undefined);
       if (signal.aborted) return { cancel: true };
       if (compaction) return { compaction };
     }
