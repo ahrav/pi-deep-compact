@@ -65,6 +65,27 @@ The eval replays each session in real pi sessions and compacts it several times.
 and a second model checks them. The agent answers from each compacted context, with and without tools, and its answers are graded
 without the name of the version. The report shows correct answers by kind and age, waiting, tokens, and cost.
 
+A replay ends at the first stretch where a compaction or a turn of the agent fails or is refused. An answer failure ends the repeat
+at that checkpoint too. Those points and costs stay out of the averages, even when resuming from a saved replay that continued past
+the failure. The report lists what is left out and why. Each arm's tables
+use all of its usable results. Comparisons use only common questions and stretches, with the same weight on both sides. The check of
+rules after the last compaction still needs answers at that last point. Extension errors during answering are listed with
+the arm and point. A hook error alone does not drop a successful answer. If no arm answers in any session, the eval exits with status 2 without writing a new
+report.
+
+A stopped run continues where it was, and an answer that failed on an ordinary fault is asked for again. A replay that failed, and an
+answer that a provider refused, are kept. Take a new `--out` to try an arm again, since grades are kept by the names of the arms.
+
+### Known limits
+
+- The AWS client sends a request to Bedrock up to three times where it ends with a server error, also where the provider refused it.
+  Start the eval with `AWS_MAX_ATTEMPTS=1`, and it goes out once.
+- A refusal ends the requests of a replay or of an answer, but not each one: a request that waits in a hook still goes out, and so does
+  one that an extension sends through `modelRegistry.complete`. The models that write and grade the questions go on with other sessions.
+- A refusal that comes while the session of an answer closes is not seen, and the answer counts.
+- Where pi and an extension both write a summary in one stretch, the stretch counts for the extension.
+- An `--out` directory of an older version can hold answers that the agent did not give. Take a new one.
+
 This is the setup for a 1M window that compacts near 600k tokens:
 
 ```bash

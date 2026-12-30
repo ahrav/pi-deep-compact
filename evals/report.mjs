@@ -15,6 +15,39 @@ export function interval(differences) {
   return [mean(differences), means[250], means[9_750]];
 }
 
+/** The first stretch with a failure or a missing compaction. What comes behind it does not count. */
+export const missing = ({ steps }) => steps.find(({ by, count, failure }) => failure !== undefined || (by !== undefined && !(count > 0)));
+/** The stretches of a replay that count. */
+const usable = (replay) => {
+  const until = Math.min(missing(replay)?.step ?? Infinity, replay.until ?? Infinity);
+  return replay.steps.filter(({ step }) => step < until);
+};
+
+/** Give each matched stretch or question the same weight on both sides, even if their counts of runs differ. */
+function matchedMeans(groups, value) {
+  const both = groups.filter((pair) => pair.every((runs) => runs?.length));
+  return [0, 1].map((i) => mean(both.map((pair) => mean(pair[i].map(value)))));
+}
+
+/** The two means for a verdict. The tables do not use this restriction. */
+function paired(session, arms, name) {
+  if (name === "wait" || name === "dollars") {
+    const steps = arms.map((arm) => Map.groupBy((session.replays[arm] ?? []).flatMap(usable), ({ step }) => step));
+    const groups = [...steps[0]].map(([step, a]) => [a, steps[1].get(step)]);
+    return matchedMeans(groups, name === "wait" ? ({ wait }) => wait : ({ usage }) => usage.dollars);
+  }
+  const tools = name === "correctWithTools" ? "tools" : "none";
+  let points = Object.entries(session.checkpoints);
+  if (name === "rules") {
+    // This check requires the last planned point, not an earlier one with more answers.
+    const last = Math.max(...points.map(([n]) => Number(n)));
+    points = points.filter(([n]) => Number(n) === last);
+  }
+  const grades = points.flatMap(([, point]) => Object.values(point.grades));
+  const groups = grades.filter(({ category }) => name !== "rules" || RULES.includes(category)).map(({ given }) => arms.map((arm) => given[arm]?.[tools]));
+  return matchedMeans(groups, (mark) => Number(mark === "correct")).map((share) => 100 * share);
+}
+
 /**
  * The measures of one arm in one session. `session` holds the replays and the grades by checkpoint. Shares are in points of 100,
  * and NaN stands for a measure that this session does not give.
@@ -24,7 +57,7 @@ export function measures(session, arm) {
   const graded = (tools, at) => Object.entries(session.checkpoints).filter(([n]) => at === undefined || Number(n) === at).flatMap(([, { grades }]) => Object.values(grades).flatMap(({ category, age, given }) => (given[arm]?.[tools] ?? []).map((grade) => ({ category, age, grade }))));
   const share = (list, test = (grade) => grade === "correct") => 100 * mean(list.map(({ grade }) => (test(grade) ? 1 : 0)));
   const answers = (tools) => Object.values(session.checkpoints).flatMap(({ answers }) => answers[arm]?.[tools] ?? []);
-  const steps = session.replays[arm]?.flatMap(({ steps }) => steps) ?? [];
+  const steps = session.replays[arm]?.flatMap(usable) ?? [];
   const each = (list, read) => mean(list.map(read));
   const none = graded("none"), end = graded("none", last);
   return {
@@ -36,7 +69,7 @@ export function measures(session, arm) {
     calls: each(answers("tools"), ({ calls }) => calls), answerDollars: each(answers("none"), ({ usage }) => usage.dollars), answerDollarsWithTools: each(answers("tools"), ({ usage }) => usage.dollars),
     wait: each(steps, ({ wait }) => wait), dollars: each(steps, ({ usage }) => usage.dollars), inputDollars: each(steps, ({ usage }) => usage.inputDollars), laterDollars: each(steps.filter(({ step }) => step > 1), ({ usage }) => usage.dollars),
     ...Object.fromEntries(["input", "cacheRead", "cacheWrite", "output"].map((name) => [name, each(steps, ({ usage }) => usage[name])])),
-    summary: each(steps.filter(({ summary }) => summary > 0), ({ summary }) => summary), failures: steps.filter(({ failure }) => failure).length,
+    summary: each(steps.filter(({ summary }) => summary > 0), ({ summary }) => summary), failures: (session.replays[arm] ?? []).flatMap(({ steps }) => steps).filter(({ failure }) => failure).length,
     byKind: (category, tools = "none") => share(graded(tools).filter((g) => g.category === category)), byAge: (age, tools = "none") => share(graded(tools).filter((g) => AGES[age](g.age))), at: (n, tools = "none") => share(graded(tools, Number(n))),
   };
 }
@@ -66,7 +99,7 @@ export function report(sessions, arms, categories) {
     "\nEach change against its base, as mean of the sessions with a 95% interval",
   ];
   const differ = (arm, base, name) => {
-    const pairs = sessions.map((session) => [read.get(session).get(arm)?.[name], read.get(session).get(base)?.[name]]).filter((pair) => pair.every(Number.isFinite));
+    const pairs = sessions.map((session) => paired(session, [arm, base], name)).filter((pair) => pair.every(Number.isFinite));
     return pairs.length > 0 ? [...interval(pairs.map(([a, b]) => a - b)), pairs.length] : undefined;
   };
   for (const { arm, base, better, keep } of checksOf(arms)) {

@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { jsonIn, readJson, split, tokensOf } from "./history.mjs";
+import { watchRequests } from "./requests.mjs";
 
 const [, , jobFile, resultFile] = process.argv;
 const job = readJson(jobFile);
@@ -34,6 +35,7 @@ const at = job.agent.indexOf("/"), known = runtime.getModel(job.agent.slice(0, a
 if (!known) throw new Error(`no model ${job.agent}`);
 const model = job.arm.full ? known : { ...known, contextWindow: Math.min(known.contextWindow, job.window) };
 const errors = [];
+const requests = watchRequests(runtime);
 
 /** The agent may read its own session and nothing else: the disk holds the answers, and later states of the work. */
 const guard = (dir, allowed) => (pi) => {
@@ -79,10 +81,18 @@ async function replay() {
   writeFileSync(file, `${JSON.stringify({ type: "session", version: 3, id, timestamp: new Date().toISOString(), cwd: place })}\n`);
   const { session, sessionManager, settingsManager } = await open(file, place, { tools: true });
   const steps = [];
-  let started = 0, waited = 0, failure;
+  let started = 0, waited = 0, failure, said;
   session.subscribe((event) => {
+    if (event.type === "message_end" && event.message.role === "assistant") said = event.message;
     if (event.type === "compaction_start") started = Date.now();
-    if (event.type === "compaction_end") { waited += Date.now() - started; if (event.errorMessage) failure = event.errorMessage; }
+    if (event.type === "compaction_end") {
+      waited += Date.now() - started;
+      // A cancel is no failure: an extension that folds the session itself answers so, and the command asks it once more.
+      if (event.errorMessage) {
+        failure ??= event.errorMessage;
+        requests.fail(event.errorMessage);
+      }
+    }
   });
   const lastUse = () => { const m = session.messages.at(-1); return m?.role === "assistant" && m.stopReason === "stop" ? m.usage.input + m.usage.cacheRead + m.usage.cacheWrite + m.usage.output : 0; };
   const setThreshold = (tokens) => {
@@ -91,9 +101,11 @@ async function replay() {
     settingsManager.applyOverrides({ compaction: settings.compaction });
   };
   let sent = 0;
-  for (const [index, stretch] of stretches.entries()) {
+  // Behind a failure the session no longer has as many compactions as its place says, so the replay ends there.
+  stretches: for (const [index, stretch] of stretches.entries()) {
     const from = sessionManager.getEntries().length;
     const behind = () => sessionManager.getEntries().slice(from).filter(({ type }) => type === "compaction");
+    const paid = () => sessionManager.getEntries().slice(from).filter(({ type }) => type === "compaction" || type === "usage").reduce((sum, entry) => add(sum, entry.usage), add({}));
     waited = 0;
     failure = undefined;
     const [far, near] = job.arm.turns && !job.arm.full ? approach(stretch) : [[stretch], []];
@@ -107,27 +119,44 @@ async function replay() {
       const gap = (part.at(-1)?.timestamp ?? 0) - (part[0]?.timestamp ?? 0);
       // Nothing is written on the far part of the way, so there is nothing to wait for.
       if (sent++ > 0 && turn >= far.length) await sleep(Math.min(Math.max(gap, 0), pace * 1_000));
-      await session.prompt("Reply with the word OK and nothing else. Call no tool.");
-      await session.waitForIdle?.();
+      said = undefined;
+      let reason;
+      try {
+        await session.prompt("Reply with the word OK and nothing else. Call no tool.");
+        await session.waitForIdle?.();
+      } catch (error) {
+        reason = error instanceof Error ? error.message : String(error);
+      }
+      if (failure !== undefined) break;
+      if (said?.stopReason !== "stop") reason ??= said?.errorMessage ?? said?.stopReason ?? "no answer";
+      else if (!said.content.some((part) => part.type === "text" && part.text.trim())) reason ??= "no answer text";
+      if (reason !== undefined) {
+        failure = `turn ${turn + 1} of ${text.length} failed: ${reason}`;
+        steps.push({ step: index + 1, by: "failed turn", wait: waited / 1_000, usage: paid(), summary: 0, count: 0, failure });
+        break stretches;
+      }
       // The provider's count takes the place of the estimate, also for the text that is still to come. It is taken again up to the
       // last part of the way, so that the threshold stands at the end of the stretch. One that stands too early leaves more words to this arm.
       const counted = lastUse();
       if (turn <= far.length && counted > 0 && behind().length === 0) setThreshold(counted + tokensOf(text.slice(turn + 1).flat()) * (counted / Math.max(1, now())));
     }
-    let by = behind().length > 0 ? (waited > 0 ? "threshold" : "end of a turn") : undefined;
+    let by = failure !== undefined ? "threshold" : behind().length > 0 ? (waited > 0 ? "threshold" : "end of a turn") : undefined;
     if (!by && !job.arm.full) {
       by = "command";
       const start = Date.now();
       try {
         await session.compact();
       } catch (error) {
-        failure = error instanceof Error ? error.message : String(error);
+        failure ??= error instanceof Error ? error.message : String(error);
       }
       waited = Date.now() - start;
     }
-    const entries = sessionManager.getEntries().slice(from), compaction = behind().at(-1);
-    const usage = entries.filter(({ type }) => type === "compaction" || type === "usage").reduce((sum, entry) => add(sum, entry.usage), add({}));
-    steps.push({ step: index + 1, by, wait: waited / 1_000, usage, summary: compaction?.summary.length ?? 0, count: behind().length, own: compaction ? compaction.fromHook !== true : undefined, ...(failure && { failure }) });
+    // An extension can hide a refused request behind a summary of its own.
+    failure ??= requests.reason();
+    const compaction = behind().at(-1);
+    steps.push({ step: index + 1, by, wait: waited / 1_000, usage: paid(), summary: compaction?.summary.length ?? 0, count: behind().length, own: compaction ? compaction.fromHook !== true : undefined, failure });
+    // pi names a reason wherever the command brings no compaction.
+    if (failure !== undefined) break;
     if (checkpoints.includes(index + 1)) copyFileSync(file, join(dir, `after-${index + 1}.jsonl`));
   }
   await close(session);
@@ -147,15 +176,24 @@ async function answer() {
     writeFileSync(file, readFileSync(source, "utf8").replaceAll(former, JSON.stringify(file).slice(1, -1)));
     const { session } = await open(file, place, { tools });
     try {
+      let last;
+      session.subscribe((event) => {
+        if (event.type === "message_end" && event.message.role === "assistant") last = event.message;
+        if (event.type === "compaction_end" && event.errorMessage) requests.fail(event.errorMessage);
+      });
       const known = session.messages.length;
       for (let attempt = 0; ; attempt++) {
+        last = undefined;
         await session.prompt(attempt === 0 ? prompt : "Reply with the JSON only.");
         await session.waitForIdle?.();
-        const last = session.messages.at(-1);
-        if (last?.role !== "assistant" || last.stopReason !== "stop") throw new Error(`${last?.stopReason}: ${last?.errorMessage}`);
+        if (requests.reason() !== undefined) throw new Error(requests.reason());
+        if (!last) throw new Error("no answer");
+        if (last.stopReason !== "stop") throw new Error(last.errorMessage ?? last.stopReason);
+        const text = last.content.map((b) => (b.type === "text" ? b.text : "")).join("");
+        if (!text.trim()) throw new Error("no answer text");
         const said = session.messages.slice(known).filter(({ role }) => role === "assistant");
         try {
-          read(last.content.map((b) => (b.type === "text" ? b.text : "")).join(""));
+          read(text);
         } catch (error) {
           if (attempt === 0) continue;
           throw error;
@@ -182,7 +220,7 @@ async function answer() {
   return { ...out, errors };
 }
 
-const result = await (job.kind === "replay" ? replay() : answer());
+const result = await (job.kind === "replay" ? replay() : answer().catch((error) => ({ failure: error instanceof Error ? error.message : String(error), refused: requests.refused(), errors })));
 writeFileSync(`${resultFile}.tmp`, JSON.stringify(result, null, 1));
 renameSync(`${resultFile}.tmp`, resultFile);
 process.exit(0);
