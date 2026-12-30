@@ -4,33 +4,30 @@
  * parts fit into `maxChars` characters. Behind that the model shortens the oldest ones. All of it ends inside
  * `timeLimitMs`.
  */
+import { randomUUID } from "node:crypto";
 import { normalizeContext, type Usage } from "@earendil-works/pi-ai";
-import { compact, convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
-import { JOIN_RULES, NOTES, SYSTEM } from "./instructions.ts";
-import { clip, GROUPS, joinPlainly, pick, shares, shortenPrompt, tidy, wordsFor } from "./join.ts";
-import { Barred, Stopped, type Stream, TooLong } from "./stops.ts";
+import { compact } from "@earendil-works/pi-coding-agent";
+import { JOIN_RULES, NOTES } from "./instructions.ts";
+import { clip, GROUPS, joinPlainly, pick, shares, shortenPrompt, shortenTexts, tidy, wordsFor } from "./join.ts";
+import { keyOf, type Message, type Note, plan, shrink, sizer, type Stretch, widenToolResults, windowLimit } from "./spans.ts";
+import { Barred, Stopped, type Stream, TooLarge, TooLong } from "./stops.ts";
 
 type CompactArgs = Parameters<typeof compact>;
 export type Preparation = CompactArgs[0];
 export type Compaction = Awaited<ReturnType<typeof compact>>;
-type Message = Preparation["messagesToSummarize"][number];
 type FileOps = Preparation["fileOps"];
 
-/** Characters that pi's serializer keeps of one tool result message. */
-const PI_TOOL_RESULT_CHARS = 2_000;
-/** Characters of one tool result that reach the summarizer. */
-export const TOOL_RESULT_CHARS = 20_000;
-/** Serialized characters of one segment: about 85k tokens of agent transcript. */
-export const SEGMENT_CHARS = 200_000;
 const PARALLEL_REQUESTS = 8;
 /** Characters of the notes on one segment. One request writes them in about 90 seconds at 150 tokens a second. */
 const NOTE_CHARS = 50_000;
+/** Characters of notes that the shortest segment may have, where all notes together have room for it. */
+const LEAST_NOTE = 2_000;
 /** With an earlier checkpoint, the share of the summary's length that all new notes may take. */
 export const NEW_SHARE = 0.6;
 /** With an earlier checkpoint, the share of the time limit that the notes may use. Its shortening has the rest. */
 const NOTES_TIME = 0.6;
-/** Pi gives one answer 0.8 of the reserve. This is room for the longest notes and the thinking ahead of them. */
-const RESERVE_TOKENS = 50_000;
+/** How long the other requests to shorten wait for the first one to begin its answer. From then on the provider's cache holds the text that they share. */
+const LEAD_MS = 15_000;
 /** The time inside the limit that a request behind its abort and the plain join may use. */
 const MARGIN_MS = 3_000;
 /** How long a failed compaction waits for its other requests, since one of them can still report a stop. */
@@ -38,66 +35,6 @@ const SETTLE_MS = 1_500;
 const rank = (stop: Stopped) => (stop instanceof Barred ? 0 : ["again", "doubt", "closed"].indexOf(stop.kind) + 1);
 /** The share of the summary that pi's file lists may take. */
 const LISTS_SHARE = 0.1;
-
-/** The end of a slice of at most `size` characters from `start` that keeps a surrogate pair whole. */
-function sliceEnd(text: string, start: number, size: number): number {
-  const end = start + size;
-  if (end >= text.length) return text.length;
-  const unit = text.charCodeAt(end - 1);
-  return unit >= 0xd800 && unit <= 0xdbff ? end - 1 : end;
-}
-
-/**
- * Splits each long tool result into messages short enough for pi's serializer to keep whole. Text past
- * TOOL_RESULT_CHARS is replaced by a note of its length.
- */
-export function widenToolResults(messages: readonly Message[]): Message[] {
-  return messages.flatMap((message): Message[] => {
-    if (message.role !== "toolResult") return [message];
-    const text = message.content.map((block) => (block.type === "text" ? block.text : "")).join("");
-    if (text.length <= PI_TOOL_RESULT_CHARS) return [message];
-    const cap = sliceEnd(text, 0, TOOL_RESULT_CHARS);
-    const kept = cap < text.length ? `${text.slice(0, cap)}\n[... ${text.length - cap} more characters truncated]` : text;
-    const pieces: Message[] = [];
-    for (let start = 0, end = 0; start < kept.length; start = end) {
-      end = sliceEnd(kept, start, PI_TOOL_RESULT_CHARS);
-      pieces.push({ ...message, content: [{ type: "text", text: kept.slice(start, end) }] });
-    }
-    return pieces;
-  });
-}
-
-/**
- * Cuts messages into chronological segments of at most `limit` serialized characters. A message and the tool
- * results behind it stay together, so a group longer than the limit forms a segment of its own.
- */
-export function segment(messages: readonly Message[], limit: number): Message[][] {
-  const segments: Message[][] = [];
-  let current: Message[] = [];
-  let size = 0;
-  let start = 0;
-  while (start < messages.length) {
-    let end = start + 1;
-    while (messages[end]?.role === "toolResult") end++;
-    const group = messages.slice(start, end);
-    const groupSize = serializeConversation(convertToLlm(group)).length;
-    if (current.length > 0 && size + groupSize > limit) {
-      segments.push(current);
-      current = [];
-      size = 0;
-    }
-    current.push(...group);
-    size += groupSize;
-    start = end;
-  }
-  if (current.length > 0) segments.push(current);
-  return segments;
-}
-
-/** Keeps a segment and its answer inside the summarizer's window. A virtual model can state a window of 0. */
-export function segmentLimit(contextWindow: number): number {
-  return !contextWindow ? SEGMENT_CHARS : Math.min(SEGMENT_CHARS, Math.floor(contextWindow * 1.2));
-}
 
 const noFiles = (): FileOps => ({ read: new Set(), written: new Set(), edited: new Set() });
 
@@ -135,7 +72,7 @@ export function splitFileLists(summary: string): { body: string; lists: string }
   return { body: summary.slice(0, start), lists: summary.slice(start) };
 }
 
-/** Pi's file lists in at most `limit` characters. Modified files come first in the claim on the room. */
+/** Pi's file lists in at most `limit` characters. The first names stay, and modified files come first in the claim on the room. */
 export function fileLists({ readFiles, modifiedFiles }: Omit<Details, "parts">, limit: number): string {
   let room = limit;
   const list = (tag: string, files: readonly string[]) => {
@@ -149,7 +86,7 @@ export function fileLists({ readFiles, modifiedFiles }: Omit<Details, "parts">, 
   return [list("read-files", readFiles), modified].filter(Boolean).join("\n\n");
 }
 
-/** What a compaction of this extension stores: pi's file lists, whole. */
+/** What a compaction of this extension stores: pi's file lists, whole, with the file that was touched last at the head of each. */
 export interface Details {
   readFiles: string[];
   modifiedFiles: string[];
@@ -205,8 +142,16 @@ export interface FoldOptions {
   earlier?: readonly string[];
   /** The session's file, named where a stretch has no notes. */
   sessionFile?: string;
+  /** Notes on stretches of this span that an earlier try finished. */
+  held?: readonly Note[];
+  /** Gets each note as it is finished, also where the compaction fails later. */
+  onNote?: (note: Note) => void;
   onProgress?: (done: number, count: number) => void;
+  /** Asks for the notes on a stretch behind the agent's own conversation, which the provider's cache holds. Undefined where that brings none. */
+  live?: Live | undefined;
 }
+
+export type Live = (stretch: readonly Message[], instructions: string, signal: AbortSignal) => Promise<{ text: string; usage?: Usage } | undefined>;
 
 const time = (message: Message | undefined) => (message?.timestamp ? new Date(message.timestamp).toISOString().slice(0, 16) : "unknown");
 
@@ -220,9 +165,11 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
   const parts = options.earlier ?? [];
   const earlier = parts.length > 0;
   const end = Date.now() + options.timeLimitMs - MARGIN_MS;
-  const messages = widenToolResults([...preparation.messagesToSummarize, ...preparation.turnPrefixMessages]);
-  const segments = segment(messages, segmentLimit(model.contextWindow));
-  if (segments.length === 0) throw new Error("there is nothing to summarize");
+  const messages = [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages];
+  if (messages.length === 0) throw new Error("there is nothing to summarize");
+  // The words of the user shape each note, so notes under other words do not count.
+  const form = focus ?? "";
+  const stretches = plan(messages, options.held ?? [], { form, contextWindow: model.contextWindow, most: PARALLEL_REQUESTS, sizeOf: sizer() });
 
   // One failed request makes the compaction fail, so it also stops the others.
   const failure = new AbortController();
@@ -259,37 +206,67 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
   };
 
   const lines = focus ? `\nThe user also asks: ${focus}` : "";
-  const summarizeAt = (level: CompactArgs[6], part: Message[], until: number, limit: number) =>
+  const instructionsFor = (limit: number) => `${NOTES(wordsFor(limit))}${lines}`;
+  const summarizeAt = (level: CompactArgs[6], part: readonly Message[], until: number, limit: number) =>
     ask(until, async (signal) => {
-      const instructions = `${NOTES(wordsFor(limit))}${lines}`;
+      const instructions = instructionsFor(limit);
       const result = await compact(
-        { ...preparation, settings: { ...preparation.settings, reserveTokens: Math.max(preparation.settings.reserveTokens, RESERVE_TOKENS) }, messagesToSummarize: part, turnPrefixMessages: [], isSplitTurn: false, previousSummary: undefined, fileOps: noFiles() },
+        { ...preparation, messagesToSummarize: [...part], turnPrefixMessages: [], isSplitTurn: false, previousSummary: undefined, fileOps: noFiles() },
         model, undefined, undefined, instructions, signal, level, options.stream, undefined, { enabled: false, maxRetries: 0, baseDelayMs: 0 },
       );
       return { text: result.summary, usage: result.usage };
     });
-  /** An answer that reached the output limit gets one more try at half the length and low effort. */
-  const summarize = async (part: Message[], until: number, limit: number) => {
-    try {
-      return await summarizeAt(effort, part, until, limit);
-    } catch (error) {
-      if (!(error instanceof TooLong)) throw error;
-      return await summarizeAt("low", part, until, Math.floor(limit / 2));
+  /**
+   * The notes on one stretch. An answer that reached the output limit gets one more try at half the length and low effort. A
+   * text that exceeds the context window gets one more try at half its size.
+   */
+  const summarize = async ({ messages: stretch, size }: Stretch, until: number, limit: number) => {
+    if (options.live) {
+      const { live } = options;
+      // A stop ends the compaction inside `ask`. After any other failure the stretch goes out by itself.
+      const answer = await ask(until, async (signal) => (await live(stretch, instructionsFor(limit), signal)) ?? { text: "" }).catch((error: unknown) => {
+        if (error instanceof Stopped || hard.aborted) throw error;
+        return { text: "", cut: false };
+      });
+      if (answer.text || answer.cut) return answer;
+    }
+    let part = widenToolResults(stretch);
+    let level = effort;
+    let length = limit;
+    const seen = new Set<unknown>();
+    for (;;) {
+      try {
+        return await summarizeAt(level, part, until, length);
+      } catch (error) {
+        const kind = error instanceof TooLong ? TooLong : error instanceof TooLarge ? TooLarge : undefined;
+        if (!kind || seen.has(kind)) throw error;
+        seen.add(kind);
+        if (kind === TooLong) [level, length] = ["low", Math.floor(limit / 2)];
+        else part = shrink(stretch, Math.min(size, windowLimit(model.contextWindow)) / 2);
+      }
     }
   };
 
-  /** What of the oldest parts still holds beside the new notes, in at most `limit` characters: one request for each group of sections. */
+  /**
+   * What of the oldest parts still holds beside the new notes, in at most `limit` characters: one request for each group of
+   * sections. The first one writes the shared text to the provider's cache, and the others start behind it and read it there.
+   */
   const shorten = async (oldest: readonly string[], notes: readonly { label: string; text: string }[], limit: number): Promise<string> => {
-    const checkpoint = joinParts(oldest);
-    const groups = GROUPS.map(async ({ headings, share }) => {
+    const systemPrompt = shortenTexts(joinParts(oldest), notes);
+    const sessionId = randomUUID();
+    let begin!: (held: boolean) => void;
+    const begun = new Promise<boolean>((resolve) => { begin = resolve; });
+    const timer = setTimeout(() => begin(false), LEAD_MS);
+    const write = async ({ headings, share }: (typeof GROUPS)[number], cached: boolean) => {
       const length = Math.floor(limit * share);
       const plain = () => joinPlainly(oldest, headings, length);
       const request = (level: CompactArgs[6], chars: number) =>
         ask(end, async (signal) => {
-          const prompt = shortenPrompt(checkpoint, notes, headings, chars, headings.includes("## Constraints & Preferences") ? `${JOIN_RULES}${lines}\n` : lines);
-          const context = normalizeContext({ systemPrompt: SYSTEM, messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }] });
+          const prompt = shortenPrompt(headings, chars, headings.includes("## Constraints & Preferences") ? `${JOIN_RULES}${lines}\n` : lines);
+          const context = normalizeContext({ systemPrompt, messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }] });
           const reasoning = model.reasoning && level && level !== "off" ? { reasoning: level } : {};
-          const answer = await (await options.stream(model, context, { signal, cacheRetention: "none", ...reasoning })).result();
+          const answer = await (await options.stream(model, context, { signal, sessionId, disableContinuation: true, cacheRetention: cached ? "short" : "none", onProviderStreamEvent: () => begin(true), ...reasoning })).result();
+          begin(answer.stopReason === "stop");
           return { text: answer.content.map((block) => (block.type === "text" ? block.text : "")).join(""), usage: answer.usage };
         });
       try {
@@ -301,32 +278,46 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
       } catch (error) {
         if (error instanceof Stopped || hard.aborted) throw error;
         return plain();
+      } finally {
+        begin(false);
       }
-    });
-    return (await Promise.all(groups)).join("\n\n");
+    };
+    // Where the cache does not hold the text by then, the others go as plain input, since a write to the cache costs more.
+    try {
+      return (await Promise.all(GROUPS.map(async (group, index) => write(group, index === 0 || (await begun))))).join("\n\n");
+    } finally {
+      clearTimeout(timer);
+    }
   };
 
   try {
-    const { readFiles, modifiedFiles } = filesOf(preparation.fileOps);
+    const { readFiles, modifiedFiles } = filesOf(preparation.fileOps, messages);
     const lists = fileLists({ readFiles, modifiedFiles }, maxChars * LISTS_SHARE);
     const room = maxChars - (lists ? lists.length + 2 : 0);
-    const results: { text: string; cut: boolean }[] = [];
     const until = earlier ? Date.now() + (end - Date.now()) * NOTES_TIME : end;
-    const length = Math.min(NOTE_CHARS, Math.floor((room * (earlier ? NEW_SHARE : 1)) / segments.length));
-    let next = 0;
-    let done = 0;
-    onProgress?.(0, segments.length);
+    // The length of the notes follows the length of their stretch.
+    const budget = Math.floor(room * (earlier ? NEW_SHARE : 1));
+    const least = Math.min(LEAST_NOTE, budget / (2 * stretches.length));
+    const total = stretches.reduce((sum, { size }) => sum + size, 0) || 1;
+    const lengthOf = (size: number) => Math.min(NOTE_CHARS, Math.floor(least + ((budget - least * stretches.length) * size) / total));
+    const results = stretches.map(({ held }) => ({ text: held ?? "", cut: false }));
+    const waiting = stretches.map((stretch, index) => ({ ...stretch, index })).filter(({ held }) => held === undefined);
+    let done = stretches.length - waiting.length;
+    onProgress?.(done, stretches.length);
     const worker = async (): Promise<void> => {
-      for (let index = next++; index < segments.length; index = next++) {
-        results[index] = await summarize(segments[index] ?? [], until, length);
-        onProgress?.(++done, segments.length);
+      for (let stretch = waiting.shift(); stretch; stretch = waiting.shift()) {
+        const { at, messages: part, size, index } = stretch;
+        const result = await summarize(stretch, until, lengthOf(size));
+        results[index] = result;
+        if (!result.cut) options.onNote?.({ at, count: part.length, key: keyOf(part, form), text: result.text });
+        onProgress?.(++done, stretches.length);
       }
     };
-    await Promise.all(Array.from({ length: Math.min(PARALLEL_REQUESTS, segments.length) }, worker));
+    await Promise.all(Array.from({ length: Math.min(PARALLEL_REQUESTS, waiting.length) }, worker));
     if (results.every(({ text }) => !text)) throw new Error("no summary came inside the time limit");
 
     const notes = results.map(({ text, cut }, index) => {
-      const part = segments[index] ?? [];
+      const part = stretches[index]?.messages ?? [];
       const span = `messages from ${time(part[0])} to ${time(part.at(-1))} UTC`;
       const lost = `${LOST}${span} here. ${options.sessionFile ? `Those messages stand in ${options.sessionFile}.` : ""}`.trim();
       return { label: `${index + 1} of ${results.length}, ${span}`, text: [text, cut ? lost : ""].filter(Boolean).join("\n\n") };
@@ -365,8 +356,33 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
   }
 }
 
-/** Pi's split of the touched files: a file that was changed counts as modified alone. */
-function filesOf({ read, written, edited }: FileOps): Omit<Details, "parts"> {
+/**
+ * Pi's split of the touched files, the latest first: a file that was changed counts as modified alone. A file that this span
+ * does not touch keeps its place behind the others, in the order of the last compaction.
+ */
+function filesOf({ read, written, edited }: FileOps, messages: readonly Message[]): Pick<Details, "readFiles" | "modifiedFiles"> {
+  const touched = new Set<string>();
+  for (const message of [...messages].reverse()) {
+    for (const { name, arguments: given } of callsOf(message).reverse()) {
+      if (/^(?:read|write|edit)$/.test(name) && typeof given?.path === "string") touched.add(given.path);
+    }
+  }
   const modified = new Set([...written, ...edited]);
-  return { readFiles: [...read].filter((file) => !modified.has(file)).sort(), modifiedFiles: [...modified].sort() };
+  const latest = (files: ReadonlySet<string>) => [...new Set([...[...touched].filter((file) => files.has(file)), ...files])];
+  return { readFiles: latest(read).filter((file) => !modified.has(file)), modifiedFiles: latest(modified) };
+}
+
+type Call = { name: string; arguments?: Record<string, unknown> };
+/** The files that messages read and changed, as pi collects them for a compaction. */
+export function fileOpsOf(messages: readonly Message[]): FileOps {
+  const { read, written, edited } = noFiles();
+  const sets = new Map([["read", read], ["write", written], ["edit", edited]]);
+  for (const { name, arguments: given } of messages.flatMap(callsOf)) if (typeof given?.path === "string") sets.get(name)?.add(given.path);
+  return { read, written, edited };
+}
+
+/** The tool calls of a message, and those that a script made, which pi keeps on the script's result. */
+function callsOf(message: Message): Call[] {
+  if (message.role === "assistant") return message.content.filter((block) => block.type === "toolCall");
+  return message.role === "toolResult" ? [...((message as { nestedCalls?: { calls?: Call[] } }).nestedCalls?.calls ?? [])] : [];
 }

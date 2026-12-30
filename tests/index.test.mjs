@@ -8,20 +8,24 @@ import deepCompact, { readEarlier } from "../extensions/deep-compact/index.ts";
 import { joinParts } from "../extensions/deep-compact/fold.ts";
 
 const SUMMARY = "## Goal\n- one";
+/** Lets a stopped request go out again, as deep-compact.json can say. */
+const resend = () => writeFileSync(join(agentDir, "deep-compact.json"), '{"resendStopped":true}');
 
 let agentDir;
 beforeEach(() => { agentDir = mkdtempSync(join(tmpdir(), "deep-compact-")); process.env.PI_CODING_AGENT_DIR = agentDir; process.env.HOME = agentDir; delete process.env.PI_STOPS_STAY; delete process.env.FILTER_RECOVERY_ORDER; });
 
 function setup(answers, { model = MODEL, models = {}, cwd = agentDir } = {}) {
   const handlers = {}, asks = {}, entries = [];
-  deepCompact({ on: (name, handler) => { handlers[name] = handler; }, events: { on: (name, handler) => { asks[name] = handler; } }, appendEntry: (type, data) => entries.push({ type: "custom", customType: type, data }) });
+  deepCompact({ on: (name, handler) => { handlers[name] = handler; }, events: { on: (name, handler) => { asks[name] = handler; }, emit: (name, ask) => { asks[name]?.(ask); } }, appendEntry: (type, data) => entries.push({ type: "custom", customType: type, data }) });
   const { stream, requests } = scriptedStream(answers);
   const notes = [], status = [];
-  const ctx = { model, cwd, sessionManager: { getSessionFile: () => "/s/session.jsonl", getEntries: () => entries, getCwd: () => cwd, getHeader: () => ({ cwd }) }, ui: { notify: (text, type) => notes.push([type, text]), setStatus: (key, text) => status.push(text) }, modelRegistry: { find: (provider, id) => models[`${provider}/${id}`], getAvailable: () => Object.values(models), streamSimple: stream } };
+  const ctx = { model, cwd, sessionManager: { getSessionFile: () => "/s/session.jsonl", getEntries: () => entries, getCwd: () => cwd, getHeader: () => ({ cwd }) }, ui: { notify: (text, type) => notes.push([type, text]), setStatus: (_key, text) => status.push(text) }, modelRegistry: { find: (provider, id) => models[`${provider}/${id}`], getAvailable: () => Object.values(models), streamSimple: stream } };
   return { handlers, asks, entries, ctx, requests, notes, status, run: (event = {}) => handlers.session_before_compact({ preparation: preparation([user("a")]), branchEntries: [], signal: new AbortController().signal, reason: "manual", willRetry: false, ...event }, ctx) };
 }
 
-test("it registers the compaction hook and nothing else", () => {
+test("it registers the compaction hook, and beside it only what the work ahead needs", () => {
+  assert.deepEqual(Object.keys(setup([]).handlers).sort(), ["agent_settled", "before_provider_request", "session_before_compact", "session_compact", "session_shutdown", "session_tree", "turn_end"]);
+  writeFileSync(join(agentDir, "deep-compact.json"), '{"ahead":false}');
   assert.deepEqual(Object.keys(setup([]).handlers), ["session_before_compact"]);
 });
 
@@ -138,11 +142,65 @@ test("another writer of summaries learns that this one is loaded", () => {
   assert.deepEqual(ask, { yes: true });
 });
 
+test("where eidnara folds, this one sends nothing, answers nothing and says that it does not write", async () => {
+  const s = setup(() => SUMMARY), asked = [];
+  let folds = true;
+  s.asks["eidnara:folds"] = (ask) => { asked.push(ask); if (folds) ask.yes = true; };
+  for (const reason of ["threshold", "manual", "overflow"]) assert.equal(await s.run({ reason }), undefined);
+  assert.equal(s.requests.length, 0);
+  assert.deepEqual([s.entries, s.status, s.notes], [[], [], []]);
+  assert.deepEqual(asked.map((ask) => [ask.reason, ask.ctx === s.ctx]), [["threshold", true], ["manual", true], ["overflow", true]]);
+  const ask = {};
+  s.asks["deep-compact:writes"](ask);
+  assert.deepEqual(ask, {});
+  // eidnara is loaded, and its folding is off or it leaves this compaction to pi.
+  folds = false;
+  assert.equal((await s.run()).compaction.summary, SUMMARY);
+  s.asks["deep-compact:writes"](ask);
+  assert.deepEqual(ask, { yes: true });
+});
+
 test("a failure ends the compaction as pi's own, clears the status, and leaves one mark", async () => {
   const s = setup([{ stopReason: "error", errorMessage: "ValidationException: bad request" }]);
   assert.match(fails(await s.run(at(1_000))), /bad request/);
   assert.equal(s.status.at(-1), undefined);
   assert.deepEqual(s.entries, [{ type: "custom", customType: "compaction-cap", data: { stop: false, tokens: 1_000 } }]);
+});
+
+test("the next try behind a failure sends no stretch again that has its notes", async () => {
+  const big = (label) => user(`${label} ${"x".repeat(150_000)}`);
+  const labels = (requests) => requests.map(({ prompt }) => /\[User\]: ([A-Z]+) /.exec(prompt)[1]).sort();
+  const bad = { stopReason: "error", errorMessage: "ValidationException: bad request" };
+  const span = ["ONE", "TWO", "THREE", "FOUR", "FIVE", "SIX", "SEVEN", "EIGHT"].map(big);
+  const answer = (fails) => async (_, prompt) => {
+    const [label] = labels([{ prompt }]);
+    if (fails !== label) return `## Goal\n- ${label}`;
+    await new Promise((done) => setTimeout(done, 20));
+    return bad;
+  };
+  const first = setup(answer("SIX"));
+  assert.match(fails(await first.run({ preparation: preparation(span, { tokensBefore: 1_000 }) })), /bad request/);
+  assert.deepEqual(first.entries.map(({ data }) => [data.stop, data.tokens, data.notes.length]), [[false, 1_000, 7]]);
+  // The session has grown by a tenth, and the second try fails on the new stretch.
+  const grown = preparation([...span, big("NINE")], { tokensBefore: 1_200 });
+  const second = setup(answer("NINE"));
+  assert.match(fails(await second.run({ preparation: grown, branchEntries: first.entries })), /bad request/);
+  assert.deepEqual(labels(second.requests), ["NINE", "SIX"]);
+  const third = setup(answer());
+  const { summary } = (await third.run({ preparation: grown, branchEntries: [...first.entries, ...second.entries] })).compaction;
+  assert.deepEqual(labels(third.requests), ["NINE"]);
+  assert.deepEqual([...summary.matchAll(/^- ([A-Z]+)$/gm)].map(([, label]) => label), ["ONE", "TWO", "THREE", "FOUR", "FIVE", "SIX", "SEVEN", "EIGHT", "NINE"]);
+  // Other words behind /compact ask for other notes, and a compaction in between ends the claim of the old ones.
+  const focused = setup(answer());
+  await focused.run({ preparation: grown, branchEntries: second.entries, customInstructions: "ports" });
+  assert.equal(focused.requests.length, 8);
+  const later = setup(answer());
+  await later.run({ preparation: grown, branchEntries: [...second.entries, compaction({})] });
+  assert.equal(later.requests.length, 8);
+  // What a file holds under the name in another shape counts for nothing.
+  const odd = setup(answer());
+  await odd.run({ preparation: grown, branchEntries: [{ type: "custom", customType: "compaction-cap", data: { stop: false, tokens: 1, notes: [null, 5, { at: -1 }, { at: 0, count: 1, key: "k", text: 7 }, { at: 0, count: 1, key: "k", text: "x" }] } }] });
+  assert.equal(odd.requests.length, 8);
 });
 
 test("behind a failure the next try of its own comes at a tenth more, and /compact or an overflow tries at once", async () => {
@@ -168,7 +226,27 @@ test("a stopped summary is sent once where stops stay, and no summary of the ses
   assert.equal(s.requests.length, 1);
 });
 
+test("with no setting, text that a filter stopped goes to no provider again", async () => {
+  const strong = { ...MODEL, provider: "q", id: "strong" };
+  mkdirSync(join(agentDir, "extensions"));
+  writeFileSync(join(agentDir, "extensions/model-ladder.json"), '["strong"]');
+  const branchEntries = [{ type: "model_change", id: "first", parentId: null }];
+  const s = setup([stopped, SUMMARY], { models: { "q/strong": strong } });
+  assert.match(fails(await s.run({ ...at(1_000), branchEntries })), /provider stopped the summary/);
+  assert.deepEqual(s.requests.map((r) => r.model.id), ["m"]);
+  assert.deepEqual(s.entries.map((e) => e.data), [{ stop: true, kind: "again", tokens: 1_000 }]);
+  const fork = setup([SUMMARY]);
+  for (const reason of ["threshold", "manual", "overflow"]) assert.match(fails(await fork.run({ ...at(9_000), branchEntries, reason })), /not sent again/);
+  assert.equal(fork.requests.length, 0);
+  // A broken file is no choice of anyone. The choice itself lets the session go on.
+  writeFileSync(join(agentDir, "deep-compact.json"), '{"resendStopped":true');
+  assert.match(fails(await fork.run({ ...at(9_000), branchEntries })), /not sent again/);
+  resend();
+  assert.equal((await fork.run({ ...at(9_000), branchEntries })).compaction.summary, SUMMARY);
+});
+
 test("elsewhere a stopped summary goes to the next model of the host's order", async () => {
+  resend();
   const strong = { ...MODEL, provider: "q", id: "strong" };
   mkdirSync(join(agentDir, "extensions"));
   writeFileSync(join(agentDir, "extensions/model-ladder.json"), '["strong"]');
@@ -188,6 +266,17 @@ test("the settings bound the summary, and the next one keeps it as its first par
   assert.ok(two.summary.length <= 5_000 && two.details.parts.length === 2 && two.summary.includes(SUMMARY));
 });
 
+test("the summary takes at most half of what the window has free, whoever writes it", async () => {
+  writeFileSync(join(agentDir, "deep-compact.json"), '{"model":"q/wide"}');
+  const models = { "q/wide": { ...MODEL, provider: "q", id: "wide", contextWindow: 1_000_000 } };
+  // Pi's own settings, and those that compact a window of a million tokens at 600,000. A window of 40,000 has nothing free.
+  for (const [contextWindow, reserveTokens, most] of [[40_000, 16_384, 4_000], [64_000, 16_384, 19_520], [128_000, 16_384, 99_520], [0, 16_384, 150_000], [200_000, 16_384, 150_000], [1_000_000, 400_000, 150_000]]) {
+    const s = setup([`## Goal\n${"- a line\n".repeat(40_000)}`], { model: { ...MODEL, contextWindow }, models });
+    const { summary } = (await s.run({ preparation: preparation([user("a")], { settings: { enabled: true, reserveTokens, keepRecentTokens: 20_000 } }) })).compaction;
+    assert.ok(summary.length <= most && summary.length > most * 0.9, `${contextWindow}: ${summary.length}`);
+  }
+});
+
 test("the parts of the last summary are read one by one", () => {
   const out = readEarlier({ preparation: preparation([], { previousSummary: `${joinParts(["one", "two"])}${lists}` }), branchEntries: [compaction({ parts: ["one", "two"], readFiles: [], modifiedFiles: [] })] });
   assert.deepEqual(out.earlier, ["one", "two"]);
@@ -198,6 +287,7 @@ test("the parts of the last summary are read one by one", () => {
 });
 
 test("the word that stops stay is asked at each send, and it holds to the end of the compaction", async () => {
+  resend();
   const list = join(agentDir, "stops-stay-dirs.txt");
   const s = setup((n) => { if (n === 0) writeFileSync(list, agentDir); return n === 0 ? { stopReason: "error", errorMessage: "terminated" } : stopped; });
   assert.match(fails(await s.run(at(1_000))), /provider stopped/);
@@ -209,6 +299,7 @@ test("the word that stops stay is asked at each send, and it holds to the end of
 });
 
 test("a mark counts from the moment that stops stay, also inside a compaction", async () => {
+  resend();
   const list = join(agentDir, "stops-stay-dirs.txt"), fault = { stopReason: "error", errorMessage: "terminated" };
   // The session has a mark from before. A compaction starts, and the word comes behind its first send.
   const s = setup(() => { writeFileSync(list, agentDir); return fault; });
@@ -235,6 +326,7 @@ test("a list of stopped sessions that does not read for a while bars the send an
 });
 
 test("a cancel in the wait behind a stop leaves the mark once stops stay", async () => {
+  resend();
   const controller = new AbortController();
   const s = setup((n) => { if (n === 0) return stopped; setTimeout(() => { writeFileSync(join(agentDir, "stops-stay-dirs.txt"), agentDir); controller.abort(); }, 50); return { stopReason: "error", errorMessage: "terminated" }; });
   assert.deepEqual(await s.run({ ...at(1_000), signal: controller.signal }), { cancel: true });
@@ -243,6 +335,7 @@ test("a cancel in the wait behind a stop leaves the mark once stops stay", async
 });
 
 test("a reload during a compaction turns no retry off", async () => {
+  resend();
   let gone = false;
   const s = setup((n) => { gone = true; return n === 0 ? stopped : SUMMARY; });
   writeFileSync(join(agentDir, "stops-stay-dirs.txt"), "/none");
@@ -261,7 +354,8 @@ test("a stop beside a cancel is kept where stops stay", async () => {
   assert.deepEqual(s.entries.map((e) => e.data), [{ stop: true, kind: "again", tokens: 1_000 }]);
 });
 
-test("a stop by the content filter at each send closes the summaries of the session, with no setting", async () => {
+test("a stop by the content filter at each send closes the summaries of the session, where stopped requests go out again", async () => {
+  resend();
   const branch = [{ type: "model_change", id: "spent", parentId: null }];
   const s = setup((n) => (n < 4 ? stopped : SUMMARY));
   assert.match(fails(await s.run({ ...at(1_000), branchEntries: branch })), /provider stopped/);
@@ -275,6 +369,7 @@ test("a stop by the content filter at each send closes the summaries of the sess
 const turn = (message) => ({ type: "message", message: { role: "assistant", content: [], stopReason: "stop", ...message } });
 
 test("behind a stopped turn no summary goes out, under each reason of a compaction", async () => {
+  resend();
   const refusal = turn({ stopReason: "error", errorMessage: "Provider stopped with: refusal", rawStopReason: "refusal" });
   const filtered = turn({ ...stopped });
   const run = async (branchEntries, reason = "threshold") => {
@@ -325,13 +420,15 @@ test("behind a stopped turn no summary goes out, under each reason of a compacti
 });
 
 test("behind a stopped turn the word that stops stay ends the sends of a summary at work", async () => {
+  resend();
   const s = setup(() => { process.env.PI_STOPS_STAY = "1"; return { stopReason: "error", errorMessage: "terminated" }; });
   assert.match(fails(await s.run({ ...at(1_000), branchEntries: [turn({ ...stopped })] })), /stopped a turn that no answer follows/);
   assert.equal(s.requests.length, 1);
   assert.deepEqual(s.entries, []);
 });
 
-test("a stop for another reason closes the summaries of the session, its source and its forks, with no setting", async () => {
+test("a stop for another reason closes the summaries of the session, its source and its forks, under every setting", async () => {
+  resend();
   const branch = [{ type: "model_change", id: "first", parentId: null }];
   const s = setup([refused, SUMMARY]);
   assert.match(fails(await s.run({ ...at(1_000), branchEntries: branch })), /provider stopped the summary/);
@@ -353,6 +450,7 @@ test("a stop for another reason closes the summaries of the session, its source 
 });
 
 test("a summary that may have been stopped bars the same conversation, and one that has grown goes", async () => {
+  resend();
   const s = setup(["I can't help with that.", SUMMARY]);
   assert.match(fails(await s.run(at(1_000))), /provider stopped/);
   assert.deepEqual(s.entries.map((e) => e.data), [{ stop: true, kind: "doubt", tokens: 1_000 }]);
@@ -370,6 +468,7 @@ test("a mark with no data stands in nobody's way", async () => {
 });
 
 test("where stops stay, a stop holds for the source and each fork of a session, and for no other session", async () => {
+  resend();
   process.env.PI_STOPS_STAY = "1";
   const branch = (id) => [{ type: "model_change", id, parentId: null }];
   const s = setup([stopped]);

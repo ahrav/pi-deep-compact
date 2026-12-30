@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { MODEL, scriptedStream } from "./support.mjs";
-import { Barred, followers, isListed, list, Stopped, sender, stopsStay, TooLong } from "../extensions/deep-compact/stops.ts";
+import { Barred, followers, isListed, list, Stopped, sender, stopsStay, TooLarge, TooLong } from "../extensions/deep-compact/stops.ts";
 
 const GOOD = "## Goal\n- one";
 // The agent directory of the machine can hold a stop test of its own.
@@ -179,6 +179,18 @@ test("an answer that ends on its length goes back to the caller", async () => {
   const { error, models } = await run([{ stopReason: "length" }, GOOD]);
   assert.ok(error instanceof TooLong);
   assert.equal(models, "m");
+});
+
+test("a request that exceeds the context window goes to the next model, and back to the caller where none has room", async () => {
+  const full = { stopReason: "error", errorMessage: "ValidationException: Input is too long for requested model." };
+  assert.equal((await run([full, GOOD])).models, "mb");
+  for (const ends of [[full, full, full], [full, other, other]]) {
+    const { error, models } = await run(ends);
+    assert.ok(error instanceof TooLarge && /too long/.test(error.message));
+    assert.equal(models, "mbc");
+  }
+  assert.ok(!((await run([other, other, other])).error instanceof TooLarge));
+  assert.ok((await run([full, stop])).error instanceof Stopped);
 });
 
 test("where stops stay, a provider gets no other model to hand the request to", async () => {
@@ -484,31 +496,71 @@ async function endpoint(status, text) {
   return { seen, url: `http://127.0.0.1:${server.address().port}`, close: () => new Promise((done) => server.close(done)) };
 }
 
-test("a stop with a status that the AWS client repeats is one request, where stops stay", async () => {
-  const { streamSimple } = await import("@earendil-works/pi-ai/api/bedrock-converse-stream");
+/** Runs BODY with made credentials and none of the machine's own AWS settings. */
+async function withKeys(body) {
   const keys = { AWS_ACCESS_KEY_ID: "made", AWS_SECRET_ACCESS_KEY: "made", AWS_REGION: "us-east-1", AWS_BEDROCK_FORCE_HTTP1: "1", NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1", AWS_EC2_METADATA_DISABLED: "true", AWS_CONFIG_FILE: "/dev/null", AWS_SHARED_CREDENTIALS_FILE: "/dev/null" };
   const before = Object.fromEntries([...Object.keys(keys), "AWS_PROFILE", "AWS_MAX_ATTEMPTS", "AWS_BEARER_TOKEN_BEDROCK"].map((name) => [name, process.env[name]]));
   for (const name of Object.keys(before)) delete process.env[name];
   Object.assign(process.env, keys);
   try {
-    for (const [status, text] of [[429, "content_filtered: too many requests"], [500, "Output blocked by content filtering policy"], [503, "cyber_policy: This request has been flagged"], [503, "guardrail_intervened"], [429, "Provider stopped with: refusal"]]) {
-      const { seen, url, close } = await endpoint(status, text);
-      const model = named("anthropic.made-v1:0", { api: "bedrock-converse-stream", provider: "amazon-bedrock", baseUrl: url, reasoning: false });
-      try {
-        const direct = await streamSimple(model, context, {}).result();
-        assert.equal(direct.stopReason, "error");
-        const alone = seen.count;
-        const send = sender({ stream: (requested, words, options) => streamSimple(requested, words, options), stay: true, baseDelayMs: 1 });
-        await assert.rejects(send(model, context, {}), Stopped, `${status} ${text}`);
-        assert.deepEqual([alone, seen.count - alone], [3, 1], `${status} ${text}`);
-      } finally {
-        await close();
-      }
-    }
+    await body();
   } finally {
-    for (const [name, value] of Object.entries(before)) value === undefined ? delete process.env[name] : (process.env[name] = value);
+    for (const [name, value] of Object.entries(before)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
   }
-});
+}
+const bedrock = (url) => named("anthropic.made-v1:0", { api: "bedrock-converse-stream", provider: "amazon-bedrock", baseUrl: url, reasoning: false });
+const STATUSES = [[429, "content_filtered: too many requests"], [500, "Output blocked by content filtering policy"], [503, "cyber_policy: This request has been flagged"], [503, "guardrail_intervened"], [429, "Provider stopped with: refusal"]];
+
+test("a stop with a status that the AWS client repeats is one request, where stops stay", () => withKeys(async () => {
+  const { streamSimple } = await import("@earendil-works/pi-ai/api/bedrock-converse-stream");
+  for (const [status, text] of STATUSES) {
+    const { seen, url, close } = await endpoint(status, text);
+    const model = bedrock(url);
+    try {
+      const direct = await streamSimple(model, context, {}).result();
+      assert.equal(direct.stopReason, "error");
+      const alone = seen.count;
+      const send = sender({ stream: (requested, words, options) => streamSimple(requested, words, options), stay: true, baseDelayMs: 1 });
+      await assert.rejects(send(model, context, {}), Stopped, `${status} ${text}`);
+      assert.deepEqual([alone, seen.count - alone], [3, 1], `${status} ${text}`);
+    } finally {
+      await close();
+    }
+  }
+}));
+
+test("beside the agent a stop is one request too, and the agent's own calls keep the tries of the AWS client", () => withKeys(async () => {
+  const { streamSimple } = await import("@earendil-works/pi-ai/api/bedrock-converse-stream");
+  for (const [status, text] of STATUSES) {
+    const [ours, agent] = [await endpoint(status, text), await endpoint(status, text)];
+    try {
+      let own;
+      const send = sender({ stream: (requested, words, options) => {
+        assert.equal(process.env.AWS_MAX_ATTEMPTS, undefined);
+        own ??= streamSimple(bedrock(agent.url), context, {}).result();
+        return streamSimple(requested, words, options);
+      }, stay: true, beside: true, baseDelayMs: 1 });
+      await assert.rejects(send(bedrock(ours.url), context, {}), (error) => error instanceof Stopped && error.message.includes(text), `${status} ${text}`);
+      await own;
+      assert.deepEqual([ours.seen.count, agent.seen.count], [1, 3], `${status} ${text}`);
+    } finally {
+      await ours.close();
+      await agent.close();
+    }
+  }
+  // An ordinary limit is a fault, and the sender counts its own tries.
+  const { seen, url, close } = await endpoint(429, "Too many requests");
+  try {
+    const send = sender({ stream: (requested, words, options) => streamSimple(requested, words, options), stay: true, beside: true, baseDelayMs: 1 });
+    await assert.rejects(send(bedrock(url), context, {}), (error) => !(error instanceof Stopped) && /Too many requests/.test(error.message));
+    assert.equal(seen.count, 4);
+  } finally {
+    await close();
+  }
+}));
 
 test("the AWS client's own tries are off while a request is open, and the former value comes back behind the last one", async () => {
   const before = process.env.AWS_MAX_ATTEMPTS;

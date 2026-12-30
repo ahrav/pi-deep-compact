@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import fc from "fast-check";
-import { addUsage, fileLists, foldCompaction, joinParts, NEW_SHARE, SEGMENT_CHARS, segment, segmentLimit, splitFileLists, TOOL_RESULT_CHARS, widenToolResults } from "../extensions/deep-compact/fold.ts";
+import { addUsage, fileLists, foldCompaction, joinParts, NEW_SHARE, splitFileLists } from "../extensions/deep-compact/fold.ts";
 import { GROUPS, joinPlainly, pick, tidy } from "../extensions/deep-compact/join.ts";
+import { keyOf, plan, SEGMENT_CHARS, segment, segmentLimit, sizer, TOOL_RESULT_CHARS, widenToolResults } from "../extensions/deep-compact/spans.ts";
 import { Stopped, sender } from "../extensions/deep-compact/stops.ts";
-import { assistant, files, MODEL, preparation, result, scriptedStream, serialize, usage, user } from "./support.mjs";
+import { assistant, bedrockPayload, files, MODEL, preparation, promptOf, result, scriptedStream, serialize, usage, user } from "./support.mjs";
 
 const resultText = (m) => m.content.map((b) => b.text).join("");
 const text = (max) => fc.string({ maxLength: max, unit: fc.constantFrom("a", "b", " ", "\n", "é", "漢", "😀") });
@@ -18,22 +19,38 @@ const message = fc.oneof(
 const messages = fc.array(message, { maxLength: 25 });
 
 
-test("widening gives pi's serializer the whole tool result up to the cap, and the cap's worth of a longer one", () => {
+/** What pi's serializer makes of a tool result, with its pieces joined again. */
+const seenOf = (value) => serialize(widenToolResults([result(value)])).split("\n\n[Tool result]: ").join("").replace(/^\[Tool result\]: /, "");
+
+test("widening gives pi's serializer the whole tool result up to the cap, and both ends of a longer one", () => {
   fc.assert(fc.property(longText, (value) => {
-    const pieces = widenToolResults([result(value)]);
-    const seen = serialize(pieces).split("\n\n[Tool result]: ").join("").replace(/^\[Tool result\]: /, "");
-    if (value.length <= TOOL_RESULT_CHARS) assert.equal(seen, value);
-    else assert.equal(seen, `${value.slice(0, TOOL_RESULT_CHARS)}\n[... ${value.length - TOOL_RESULT_CHARS} more characters truncated]`);
+    const seen = seenOf(value);
+    if (value.length <= TOOL_RESULT_CHARS) return void assert.equal(seen, value);
+    const [head, tail] = [value.slice(0, TOOL_RESULT_CHARS / 2), value.slice(-TOOL_RESULT_CHARS / 2)];
+    assert.equal(seen, `${head}\n[... ${value.length - TOOL_RESULT_CHARS} characters left out here ...]\n${tail}`);
   }), { numRuns: 200 });
 });
 
+test("the end of a long command output reaches the notes, and no cut stands inside a line", () => {
+  const lines = Array.from({ length: 1_200 }, (_, i) => `test ${i} ... ok (${i * 7} ms)`);
+  const log = [...lines, "error[E0308]: mismatched types", "test result: FAILED. 1199 passed; 1 failed", "[Full output: /tmp/pi-bash-1.log]"].join("\n");
+  assert.ok(log.length > TOOL_RESULT_CHARS);
+  const seen = seenOf(log);
+  for (const line of ["test 0 ... ok (0 ms)", "error[E0308]: mismatched types", "test result: FAILED. 1199 passed; 1 failed", "[Full output: /tmp/pi-bash-1.log]"]) assert.ok(seen.includes(line), line);
+  const whole = new Set(log.split("\n"));
+  const left = seen.split("\n").filter((line) => !whole.has(line));
+  assert.equal(left.length, 1);
+  assert.equal(Number(/^\[\.\.\. (\d+) characters left out here \.\.\.\]$/.exec(left[0])[1]) + seen.length - left[0].length - 1, log.length);
+  for (const piece of widenToolResults([result(log)]).map(resultText).slice(0, -1)) assert.ok(piece.endsWith("\n"));
+});
+
 test("no cut parts a character that takes two code units", () => {
-  for (const [before, after] of [[1_999, 3_000], [19_999, 5_000], [3_999, 0], [1_998, 3_000]]) {
+  for (const [before, after] of [[1_999, 3_000], [9_999, 15_000], [19_999, 9_999], [3_999, 0], [1_998, 3_000]]) {
     const value = `${"a".repeat(before)}😀${"b".repeat(after)}`;
     const pieces = widenToolResults([result(value)]).map(resultText);
     assert.ok(pieces.every((piece) => piece.isWellFormed() && piece.length <= 2_000));
     const joined = pieces.join("");
-    assert.ok(value.length <= TOOL_RESULT_CHARS ? joined === value : joined.startsWith("a".repeat(before)) && joined.includes("more characters truncated"));
+    assert.ok(value.length <= TOOL_RESULT_CHARS ? joined === value : joined.startsWith("a".repeat(9_999)) && joined.includes("characters left out here") && joined.isWellFormed());
   }
 });
 
@@ -91,9 +108,17 @@ test("sizes at the edge of a cap", () => {
   assert.equal(widenToolResults(one)[0], one[0]);
 });
 
-test("an image in a long tool result adds no text", () => {
-  const mixed = { ...result("q".repeat(3_000)), content: [{ type: "text", text: "q".repeat(1_500) }, { type: "image", data: "AAAA", mimeType: "image/png" }, { type: "text", text: "r".repeat(1_500) }] };
-  assert.equal(widenToolResults([mixed]).map(resultText).join(""), "q".repeat(1_500) + "r".repeat(1_500));
+test("an image of a tool or of the user leaves a line that names it", () => {
+  const image = { type: "image", data: "AAAA", mimeType: "image/png" };
+  const mark = "[An image stands here (image/png). Its content is not in this text.]";
+  const long = { ...result("x"), content: [{ type: "text", text: "q".repeat(1_500) }, image, { type: "text", text: "r".repeat(1_500) }] };
+  assert.equal(widenToolResults([long]).map(resultText).join(""), `${"q".repeat(1_500)}\n${mark}\n${"r".repeat(1_500)}`);
+  for (const message of [{ ...result("x"), content: [image] }, { ...user("x"), content: [{ type: "text", text: "see" }, image] }, { role: "custom", customType: "c", display: true, timestamp: 1, content: [image] }]) {
+    const copy = structuredClone(message);
+    assert.ok(serialize(widenToolResults([message])).includes(mark), message.role);
+    assert.ok(!serialize([message]).includes("image"), message.role);
+    assert.deepEqual(message, copy);
+  }
 });
 
 test("a group that ends exactly at the limit stays in the segment", () => {
@@ -121,6 +146,8 @@ test("file lists split from the end of a summary and nowhere else", () => {
 
 const options = (stream, more = {}) => ({ model: MODEL, effort: "high", maxChars: 40_000, timeLimitMs: 60_000, stream, ...more });
 const big = (label) => user(`${label} ${"x".repeat(150_000)}`);
+/** A window in which each `big` message needs a segment of its own, so that a span can make more than eight. */
+const NARROW = { ...MODEL, contextWindow: 130_000 };
 const labelOf = (prompt) => /\[User\]: ([A-Z]+) /.exec(prompt)?.[1];
 const isShort = (prompt) => prompt.startsWith("<checkpoint>");
 const HEADINGS = GROUPS.flatMap((group) => group.headings);
@@ -289,10 +316,61 @@ test("no notes at all inside the limit is a failure", async () => {
   await assert.rejects(foldCompaction(preparation([big("ONE"), big("TWO")]), options(stream, { timeLimitMs: 3_500 })), /time limit/);
 });
 
+/** Runs a compaction that shortens. EACH is told of each request to shorten, by its number among them, and gives a promise of its answer. */
+async function shortening(each) {
+  const sent = [];
+  const { stream } = scriptedStream(both);
+  const out = await foldCompaction(preparation([big("ONE"), big("TWO")]), options(async (model, context, given) => {
+    if (!isShort(promptOf(context))) return stream(model, context, given);
+    const request = { context, options: given, prompt: promptOf(context) };
+    await each(sent.push(request) - 1, request);
+    return stream(model, context, given);
+  }, { earlier: [old("A", 60_000)] }));
+  return { out, sent };
+}
+
+test("the requests to shorten share one system prompt that Bedrock caches, and one goes ahead of the other four", async () => {
+  let begun = false;
+  const { out, sent } = await shortening(async (n, { options }) => {
+    if (n > 0) return void assert.ok(begun, "it starts behind the first answer's first event");
+    await new Promise((done) => setTimeout(done, 40));
+    begun = true;
+    options.onProviderStreamEvent({}, MODEL);
+    await new Promise((done) => setTimeout(done, 40));
+  });
+  assert.deepEqual(out.details.parts[0], HEADINGS.map((heading) => `${heading}\n- shorter`).join("\n\n"));
+  assert.equal(sent.length, 5);
+  const payloads = await Promise.all(sent.map(({ context, options: { cacheRetention, sessionId, reasoning } }) => bedrockPayload(context, { cacheRetention, sessionId, reasoning })));
+  for (const { system, messages, toolConfig } of payloads) {
+    assert.deepEqual(system, payloads[0].system);
+    assert.ok(system[0].text.includes("- A Goal kept") && system[0].text.includes("- TWO Goal"));
+    assert.deepEqual(system[1], { cachePoint: { type: "default" } });
+    assert.equal(toolConfig, undefined);
+    assert.ok(JSON.stringify(messages).length < 5_000);
+  }
+  assert.equal(new Set(sent.map(({ options }) => options.sessionId)).size, 1);
+});
+
+test("where the first request to shorten does not begin, the others go without the cache", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    let open;
+    const run = shortening((n) => (n === 0 ? new Promise((done) => { open = done; }) : undefined));
+    while (!open) await new Promise((next) => setImmediate(next));
+    mock.timers.tick(15_000);
+    setTimeout(open, 1);
+    setImmediate(() => mock.timers.tick(1));
+    const { sent } = await run;
+    assert.deepEqual(sent.map(({ options }) => options.cacheRetention), ["short", "none", "none", "none", "none"]);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
 test("a stopped request to shorten ends the compaction, and a faulty one is made from the parts", async () => {
   const run = (error) => foldCompaction(preparation([big("ONE"), big("TWO")]), options(async (model, context, given) => {
     const { stream } = scriptedStream(both);
-    if (isShort(context.messages.filter((m) => m.role === "user").map((m) => m.content.map((b) => b.text).join("")).join(""))) throw error;
+    if (isShort(promptOf(context))) throw error;
     return stream(model, context, given);
   }, { earlier: [old("A", 60_000)] }));
   await assert.rejects(run(new Stopped("no")), Stopped);
@@ -327,7 +405,7 @@ test("a stop at the time limit ends the compaction, and nothing is shortened beh
 
 test("no request for notes starts behind their time", async () => {
   const { stream, requests } = scriptedStream((i, prompt, signal) => (isShort(prompt) ? both(i, prompt) : slow("## Goal\n- x")(i, prompt, signal)));
-  await foldCompaction(preparation(Array.from({ length: 20 }, () => big("A"))), options(stream, { timeLimitMs: 6_000 }));
+  await foldCompaction(preparation(Array.from({ length: 20 }, () => big("A"))), options(stream, { timeLimitMs: 6_000, model: NARROW }));
   assert.equal(requests.filter((r) => !isShort(r.prompt)).length, 8);
 });
 
@@ -335,6 +413,28 @@ test("notes that reach the output limit are asked for once more, at half the len
   const { stream, requests } = scriptedStream((i, prompt) => (i === 0 ? { stopReason: "length" } : both(i, prompt)));
   await foldCompaction(preparation([user("a")]), options(sender({ stream }), { maxChars: 6_000 }));
   assert.deepEqual(requests.map((r) => [Number(/Write no more than (\d+) words/.exec(r.prompt)[1]), r.options.reasoning]), [[1_000, "high"], [500, "low"]]);
+});
+
+test("a stretch that exceeds the context window goes out once more at half its size, with both ends of its long texts", async () => {
+  const full = { stopReason: "error", errorMessage: "prompt is too long: 260000 tokens > 200000 maximum" };
+  const window = { ...MODEL, contextWindow: 200_000 };
+  // One answer with fifteen calls is one group, and no cut parts it.
+  const calls = Array.from({ length: 15 }, (_, i) => `c${i}`);
+  const results = [assistant("", calls), ...calls.map((id) => result(`FIRST${id} ${"tool line\n".repeat(1_900)}LAST${id}`, id))];
+  const typed = [user(`GO ${"typed line\n".repeat(30_000)}THE END`)];
+  for (const [span, ends] of [[results, calls.flatMap((id) => [`FIRST${id}`, `LAST${id}`])], [typed, ["THE END"]]]) {
+    const { stream, requests } = scriptedStream((i, prompt) => (i === 0 ? full : both(i, prompt)));
+    const notes = [];
+    const out = await foldCompaction(preparation(span), options(sender({ stream }), { model: window, onNote: (note) => notes.push(note) }));
+    assert.equal(requests.length, 2);
+    assert.ok(requests[1].prompt.length < requests[0].prompt.length / 2 + 6_000, `${requests[0].prompt.length} ${requests[1].prompt.length}`);
+    for (const end of ends) assert.ok(requests[1].prompt.includes(end), end);
+    assert.equal(out.summary, NOTE(span === typed ? "GO" : "short"));
+    assert.equal(notes[0].key, keyOf(span, ""));
+  }
+  const { stream, requests } = scriptedStream(() => full);
+  await assert.rejects(foldCompaction(preparation(results), options(sender({ stream }), { model: window })), /too long/);
+  assert.equal(requests.length, 2);
 });
 
 test("a request to shorten gives its own sections alone, and one that leaves a section out is made from the parts", async () => {
@@ -436,9 +536,54 @@ test("every stretch with no notes is named", async () => {
 test("at most eight requests run at once", async () => {
   let running = 0, peak = 0;
   const { stream, requests } = scriptedStream(async (i, prompt) => { peak = Math.max(peak, ++running); await new Promise((done) => setTimeout(done, 5)); running--; return both(i, prompt); });
-  await foldCompaction(preparation(Array.from({ length: 20 }, () => big("A"))), options(stream));
+  await foldCompaction(preparation(Array.from({ length: 20 }, () => big("A"))), options(stream, { model: NARROW }));
   assert.equal(requests.length, 20);
   assert.equal(peak, 8);
+});
+
+test("a long span makes at most eight even segments, so its notes take one round", async () => {
+  // About 750,000 tokens of transcript: nine segments of 200,000 characters.
+  const span = Array.from({ length: 170 }, (_, i) => user(`${i} ${"x".repeat(10_000)}`));
+  const { stream, requests } = scriptedStream(both);
+  await foldCompaction(preparation(span), options(stream, { maxChars: 150_000 }));
+  assert.equal(segment(span, SEGMENT_CHARS).length, 9);
+  assert.equal(requests.length, 8);
+  const sizes = requests.map((r) => r.prompt.length);
+  assert.ok(Math.max(...sizes) - Math.min(...sizes.slice(0, -1)) <= 10_100, sizes.join(" "));
+  assert.ok(Math.max(...sizes) < 1.1 * (170 * 10_000) / 8 + 10_000);
+});
+
+test("a plan holds each message once and in order, takes a held note only for its own text, and keeps to its number of segments", () => {
+  const short = fc.array(message, { minLength: 1, maxLength: 25 });
+  fc.assert(fc.property(short, short, fc.integer({ min: 1, max: 6_000 }), fc.array(fc.boolean(), { maxLength: 25 }), (span, later, limit, keep) => {
+    const form = "f", given = { form, contextWindow: 0, most: 3, sizeOf: sizer() };
+    let at = 0;
+    const held = segment(span, limit).map((messages) => ({ at: (at += messages.length) - messages.length, count: messages.length, key: keyOf(messages, form), text: `note ${at}` })).filter((_, i) => keep[i]);
+    // The session has grown since, and the new messages begin with no tool result.
+    const grown = [...span, user("next"), ...later];
+    const parts = plan(grown, held, given);
+    assert.deepEqual(parts.flatMap(({ messages }) => messages), grown);
+    assert.deepEqual(parts.map((part) => part.at), parts.map((_, i) => parts.slice(0, i).reduce((sum, { messages }) => sum + messages.length, 0)));
+    assert.deepEqual(parts.filter((part) => part.held).map((part) => part.held), held.map(({ text }) => text));
+    const bare = parts.filter((part) => part.held === undefined);
+    const runs = bare.filter((part) => { const i = parts.indexOf(part); return i === 0 || parts[i - 1].held !== undefined; });
+    assert.ok(bare.length <= Math.max(3, runs.length), `${bare.length} segments`);
+    // Under another form, or behind a change of the text, no note is taken.
+    assert.ok(plan(grown, held, { ...given, form: "g" }).every((part) => part.held === undefined));
+    const other = grown.map((m) => (m.role === "user" ? user(`${m.content}!`) : m));
+    for (const part of plan(other, held, given)) if (part.held) assert.ok(part.messages.every((m) => m.role !== "user"));
+  }), { numRuns: 200 });
+});
+
+test("the length of the notes follows the length of their stretch", async () => {
+  const { stream, requests } = scriptedStream(both);
+  const held = [user(`HELD ${"x".repeat(100_000)}`)];
+  const note = { at: 0, count: 1, key: keyOf(held, ""), text: NOTE("HELD") };
+  // A long stretch, and behind a held note a short one.
+  await foldCompaction(preparation([...held, user("tail")]), options(stream, { held: [note], maxChars: 40_000 }));
+  const words = (prompt) => Number(/Write no more than (\d+) words/.exec(prompt)[1]);
+  assert.equal(requests.length, 1);
+  assert.ok(words(requests[0].prompt) >= 2_000 / 6 - 1 && words(requests[0].prompt) < 400, String(words(requests[0].prompt)));
 });
 
 test("every message of the span reaches exactly one request, whole up to the cap", async () => {
@@ -476,7 +621,7 @@ test("an empty span rejects", async () => {
 
 test("one failure aborts the requests that still run and starts no other", async () => {
   const { stream, requests } = scriptedStream((_, prompt) => (labelOf(prompt) === "BAD" ? { stopReason: "error", errorMessage: "ValidationException: bad request" } : new Promise(() => {})));
-  await assert.rejects(foldCompaction(preparation([big("BAD"), ...Array.from({ length: 12 }, () => big("OK"))]), options(stream)));
+  await assert.rejects(foldCompaction(preparation([big("BAD"), ...Array.from({ length: 12 }, () => big("OK"))]), options(stream, { model: NARROW })));
   await new Promise((done) => setTimeout(done, 10));
   assert.equal(requests.length, 8);
   assert.ok(requests.every((r) => r.options.signal.aborted));
@@ -510,6 +655,31 @@ test("file lists hold their limit and name how many are left out", () => {
   const text = fileLists({ readFiles: ["/a", "/b"], modifiedFiles: Array.from({ length: 100 }, (_, i) => `/file-${i}`) }, 400);
   assert.ok(text.length <= 400 + 60);
   assert.match(text, /<read-files>\n\[2 more\]\n<\/read-files>/);
+});
+
+test("a file list that is too long keeps the files that were touched last", async () => {
+  const call = (name, path) => ({ ...assistant(""), content: [{ type: "toolCall", id: "c", name, arguments: { path } }] });
+  const names = Array.from({ length: 60 }, (_, i) => `/src/${"abcdef"[i % 6]}-module-${i}.ts`);
+  // The first compaction reads each file once, and the first of them again at the end.
+  const touch = (paths) => paths.flatMap((path) => [call("read", path), result("ok")]);
+  const span = [user("go"), ...touch(names), ...touch(names.slice(0, 1))];
+  const first = await foldCompaction(preparation(span, { fileOps: files(names) }), options(scriptedStream(both).stream, { maxChars: 8_000 }));
+  assert.deepEqual(first.details.readFiles, [names[0], ...names.slice(1).reverse()]);
+  const listed = (summary) => /<read-files>\n([^<]*)\n\[(\d+) more\]\n<\/read-files>/.exec(summary).slice(1);
+  const [kept, left] = listed(first.summary);
+  assert.deepEqual(kept.split("\n"), first.details.readFiles.slice(0, 60 - Number(left)));
+  // Files of the next span stand ahead of them, also those of a script. A file that was changed is no read file any more.
+  const script = { ...result("done"), nestedCalls: { calls: [{ name: "read", arguments: { path: "/new.ts" } }] } };
+  const next = [user("go"), call("edit", names[5]), result("ok"), call("codemode", undefined), script];
+  const second = await foldCompaction(preparation(next, { fileOps: files(["/new.ts", ...first.details.readFiles], [names[5]]) }), options(scriptedStream(both).stream, { maxChars: 8_000 }));
+  assert.deepEqual(second.details.readFiles, ["/new.ts", ...first.details.readFiles.filter((name) => name !== names[5])]);
+  assert.deepEqual(second.details.modifiedFiles, [names[5]]);
+});
+
+test("a small reserve of pi does not bound the notes", async () => {
+  const { stream, requests } = scriptedStream(both);
+  await foldCompaction(preparation([user("a")], { settings: { enabled: true, reserveTokens: 1, keepRecentTokens: 1 } }), options(stream));
+  assert.equal(requests[0].options.maxTokens, undefined);
 });
 
 test("usage adds field by field and keeps the optional splits", () => {

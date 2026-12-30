@@ -16,13 +16,20 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest version that package.json allows, and the current one.
+        node: ["22.19.0", "24"]
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          # The eval takes version 0.3 out of the history.
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version: ${{ matrix.node }}
       - run: bash scripts/forbid-comment-markers.sh
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm test

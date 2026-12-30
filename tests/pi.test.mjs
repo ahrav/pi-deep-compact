@@ -31,8 +31,9 @@ async function compactWithPi(messages, { commands = [{ type: "compact" }], fail 
   const log = join(dir, "requests.jsonl");
   const file = session(dir, messages);
   // What a test lays into the directories, with the directory of the process and settings of the environment.
-  const { cwd = dir, env = {} } = prepare({ dir, agent }) ?? {};
-  const args = [PI, "--mode", "rpc", "--no-extensions", "-e", join(ROOT, "tests/scripted-provider.mjs"), ...(extension ? ["-e", ROOT] : []), "--session", file, "--model", "scripted/m", "--thinking", "low"];
+  const { cwd = dir, env = {}, ahead = [], behind = [] } = prepare({ dir, agent }) ?? {};
+  const loaded = [join(ROOT, "tests/scripted-provider.mjs"), ...ahead, ...(extension ? [ROOT] : []), ...behind];
+  const args = [PI, "--mode", "rpc", "--no-extensions", ...loaded.flatMap((path) => ["-e", path]), "--session", file, "--model", "scripted/m", "--thinking", "low"];
   const child = spawn(process.execPath, args, { cwd, env: { ...process.env, HOME: dir, PI_STOPS_STAY: "", FILTER_RECOVERY_ORDER: "", ...env, PI_CODING_AGENT_DIR: agent, SCRIPTED_LOG: log, SCRIPTED_FAIL: fail, SCRIPTED_ERROR: error, PI_OFFLINE: "1" }, stdio: ["pipe", "pipe", "pipe"] });
   let stderr = "";
   child.stderr.on("data", (d) => { stderr += d; });
@@ -95,10 +96,42 @@ test("a second compaction keeps the file lists and the text of the first", async
   assert.equal(last.summary.match(/<read-files>/g).length, 1);
 });
 
+test("past the limit five requests shorten the oldest part in a real pi, and each section comes from its own request", async () => {
+  const headings = ["## Goal", "## Next Steps", "## Constraints & Preferences", "## Progress", "## Key Decisions", "## Critical Context"];
+  const old = headings.map((heading) => `${heading}\n${"- an old line of the first compaction\n".repeat(900)}`).join("\n");
+  const compaction = { type: "compaction", summary: old, firstKeptEntryId: "e0000008", tokensBefore: 9, details: { readFiles: [], modifiedFiles: [], parts: [old] }, fromHook: true };
+  const { requests, compactions, responses } = await compactWithPi([...turns(3), compaction, ...turns(12)]);
+  assert.equal(responses[0].success, true, JSON.stringify(responses[0]));
+  const short = requests.filter((r) => r.prompt.includes("Other writers write"));
+  assert.equal(short.length, 5);
+  assert.equal(new Set(short.map((r) => r.prompt)).size, 5);
+  const [first, ...notes] = compactions.at(-1).details.parts;
+  assert.equal(notes.length, requests.length - 5);
+  assert.deepEqual(first.split("\n").filter((line) => line.startsWith("## ")), headings);
+  assert.equal(first.match(/^- SUMMARY/gm).length, headings.length, "each section is the model's, none is a cut of the old one");
+  assert.ok(compactions.at(-1).summary.length < old.length);
+});
+
+test("beside an eidnara that folds, no summary is paid for in either load order", async () => {
+  const standIn = `export default (pi) => {
+    pi.events.on("eidnara:folds", (ask) => { ask.yes = true; });
+    pi.on("session_before_compact", () => (process.env.EIDNARA_EVICTS ? { compaction: { summary: "ITS SUMMARY", firstKeptEntryId: "e0000028", tokensBefore: 1 } } : { cancel: true }));
+  };`;
+  for (const place of ["ahead", "behind"]) for (const evicts of ["", "1"]) {
+    const prepare = ({ dir }) => { const file = join(dir, "eidnara.mjs"); writeFileSync(file, standIn); return { [place]: [file], env: { EIDNARA_EVICTS: evicts } }; };
+    const { responses, requests, compactions } = await compactWithPi(turns(12), { prepare });
+    assert.equal(requests.length, 0, `${place} ${evicts}`);
+    assert.equal(responses[0].success, evicts === "1");
+    assert.deepEqual(compactions.map((entry) => entry.summary), evicts ? ["ITS SUMMARY"] : []);
+  }
+});
+
 test("one source that says so keeps a stopped summary at one send, and one that does not read does too", async () => {
   const other = mkdtempSync(join(tmpdir(), "deep-compact-other-"));
   const list = (agent, text) => writeFileSync(join(agent, "stops-stay-dirs.txt"), text);
+  const resend = (agent) => writeFileSync(join(agent, "deep-compact.json"), '{"resendStopped":true}');
   const sources = {
+    "no source at all": () => ({ cwd: other }),
     "the setting": () => ({ cwd: other, env: { PI_STOPS_STAY: "1" } }),
     "the session's directory, from a client elsewhere": ({ dir, agent }) => { list(agent, dir); return { cwd: other }; },
     "the process's directory, with a session from elsewhere": ({ agent }) => { list(agent, other); return { cwd: other }; },
@@ -106,13 +139,13 @@ test("one source that says so keeps a stopped summary at one send, and one that 
     "a line that is no whole path": ({ agent }) => list(agent, "work"),
   };
   for (const [source, prepare] of Object.entries(sources)) {
-    const { responses, requests, entries } = await compactWithPi(turns(8), { fail: "Keep the rules of the work complete.", error: "Provider stopped with: content_filtered", prepare, commands: [{ type: "compact" }, { type: "compact" }] });
+    const { responses, requests, entries } = await compactWithPi(turns(8), { fail: "Keep the rules of the work complete.", error: "Provider stopped with: content_filtered", prepare: (dirs) => { if (source !== "no source at all") resend(dirs.agent); return prepare(dirs); }, commands: [{ type: "compact" }, { type: "compact" }] });
     assert.deepEqual(responses.map((r) => r.success), [false, false], source);
     assert.match(responses[1].error, /not sent again/, source);
     assert.equal(requests.length, 1, source);
     assert.deepEqual(entries.filter((e) => e.customType === "compaction-cap").map((e) => e.data.stop), [true], source);
   }
-  const { requests } = await compactWithPi(turns(8), { fail: "Keep the rules of the work complete.", error: "Provider stopped with: content_filtered", prepare: ({ dir, agent }) => { list(agent, join(dir, "none")); return { cwd: other }; } });
+  const { requests } = await compactWithPi(turns(8), { fail: "Keep the rules of the work complete.", error: "Provider stopped with: content_filtered", prepare: ({ dir, agent }) => { resend(agent); list(agent, join(dir, "none")); return { cwd: other }; } });
   assert.equal(requests.length, 4);
   const refused = await compactWithPi(turns(8), { fail: "Keep the rules of the work complete.", error: "Provider stopped with: refusal", commands: [{ type: "compact" }, { type: "compact" }] });
   assert.equal(refused.requests.length, 1);

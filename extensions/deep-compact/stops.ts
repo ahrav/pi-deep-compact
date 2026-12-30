@@ -34,6 +34,9 @@ export class Barred extends Stopped {}
 /** The answer reached the model's output limit. */
 export class TooLong extends Error {}
 
+/** The request exceeds the context window of the model, so the same text goes to no model of that size again. */
+export class TooLarge extends Error {}
+
 /** The words of a provider's stop in an error text or in a raw stop reason. */
 const STOP = new RegExp(
   "stopped by the provider|content.{0,3}filter|usage[^a-z0-9]*polic|safeguard|" +
@@ -296,7 +299,20 @@ export interface SenderOptions {
   /** Asked at the same moments. It throws where the session may send no summary. */
   bar?: () => void;
   baseDelayMs?: number;
+  /**
+   * The agent sends requests of its own meanwhile. AWS_MAX_ATTEMPTS counts for the whole process, so the variable stays as it
+   * is, and a request to Bedrock ends at its first response with an error. The AWS client still repeats a call that brought
+   * no response at all.
+   */
+  beside?: boolean;
+  /** The request stands behind the conversation of the agent, so a short answer can be a turn of it. It is in doubt only where it declines. */
+  inTurn?: boolean;
 }
+
+/** What a model writes when it declines in words. */
+const DECLINES = /\b(?:can(?:'|’|no|)t|won(?:'|’)t|unable|not able|sorry|declin\w*|refuse\w*)\b/i;
+/** The api of pi's adapter that sends through the AWS client. */
+const AWS_API = "bedrock-converse-stream";
 
 /**
  * A stream function that gives the first good answer to a request. The words of the request stay as they are.
@@ -306,11 +322,12 @@ export interface SenderOptions {
  *   Where a model stopped it at each send and no other model answered, it is closed.
  * - An ordinary fault, such as a limit or a cut connection: up to three more times with a growing wait, then the next model.
  * - An answer that ends on its length: `TooLong`, so that the caller asks for less.
+ * - A request that exceeds the context window: the next model with room for it, then `TooLarge`, so that the caller sends less.
  * - Any other failure: the next model.
  *
  * Behind an abort the answer is what the model had written by then.
  */
-export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_000 }: SenderOptions): Stream {
+export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_000, beside = false, inTurn = false }: SenderOptions): Stream {
   let test: Promise<Reads> | undefined;
   const stays = () => (typeof stay === "function" ? stay() : stay);
   const stoppedBy = (answer: AssistantMessage, kind: Kind) => new Stopped(`the provider stopped the summary (${errorText(answer) ?? answer.rawStopReason ?? "the model declined"})`, kind);
@@ -326,6 +343,7 @@ export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_0
     const size = context.messages.reduce((sum, { content }) => sum + (typeof content === "string" ? content.length : content.reduce((n, part) => n + ("text" in part ? part.text.length : 0), 0)), 0);
     const roomy = next.filter((model) => (model.id !== first.id || model.provider !== first.provider) && (!model.contextWindow || size <= model.contextWindow * 1.2));
     let failure = new Error("no request was sent");
+    let large: TooLarge | undefined;
     /** The stop of a model that had all its sends. */
     let spent: AssistantMessage | undefined;
     let refused = false;
@@ -340,8 +358,9 @@ export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_0
       refused ||= refuses(event);
       return options?.onProviderStreamEvent?.(event as never, model as never);
     }, onPayload: async (payload: unknown, model: AnyModel) => {
-      const sent = (await options?.onPayload?.(payload, model)) ?? payload;
+      let sent: unknown;
       try {
+        sent = (await options?.onPayload?.(payload, model)) ?? payload;
         hold(reads);
       } catch (error) {
         denied = error;
@@ -362,18 +381,25 @@ export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_0
         const late = new Promise<never>((_, reject) => signal.addEventListener("abort", () => setTimeout(() => reject(new Error("the request did not end")), GRACE_MS).unref(), { once: true }));
         // A stream function that throws at once leaves nobody who waits for this one.
         late.catch(() => {});
-        const answer = await oneTry(() => {
-          running = stream(model, context, guarded);
+        const own = new AbortController();
+        const request = () => {
+          running = stream(model, context, !beside ? guarded : { ...guarded, signal: AbortSignal.any([signal, own.signal]), onResponse: async (response, of) => {
+            await options?.onResponse?.(response, of);
+            if (response.status >= 400 && of.api === AWS_API) own.abort();
+          } });
           return Promise.race([Promise.resolve(running).then((stream) => stream.result()), late]);
-        }).catch((error) => {
+        };
+        const ended = await (beside ? request() : oneTry(request)).catch((error) => {
           if (denied) throw denied;
           if (refused) throw new Stopped("the provider stopped the summary (a refusal in its stream)", "closed");
           hold(reads);
           throw error;
         });
         if (denied) throw denied;
+        // The abort was this sender's own, and the answer holds the error of the provider.
+        const answer = ended.stopReason === "aborted" && own.signal.aborted && !signal.aborted ? { ...ended, stopReason: "error" as const } : ended;
         const text = textOf(answer);
-        const stop = stopOf(answer, text, reads, refused);
+        const stop = stopOf(answer, inTurn && !DECLINES.test(text) ? "" : text, reads, refused);
         if (!stop && !signal.aborted && answer.stopReason === "stop" && text) return running;
         // A stop can come beside an abort, and it counts there too.
         ends.push({ answer, text, refused, stop });
@@ -386,11 +412,12 @@ export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_0
         }
         if (answer.stopReason === "length") throw new TooLong("the answer ended on length");
         failure = new Error(answer.errorMessage ?? (answer.stopReason === "stop" ? "the model returned an empty summary" : `the answer ended on ${answer.stopReason}`));
+        if (answer.stopReason === "error" && isContextOverflow(answer)) large ??= new TooLarge(failure.message);
         if (!isRetryableAssistantError(answer)) break;
         if (sent < SENDS) await pause(baseDelayMs * 2 ** (sent - 1), signal);
       }
     }
     // No later compaction sends the words again that a model stopped at each of its sends and no other model answered.
-    throw spent ? stoppedBy(spent, "closed") : failure;
+    throw spent ? stoppedBy(spent, "closed") : (large ?? failure);
   };
 }

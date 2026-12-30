@@ -13,7 +13,8 @@
   "scripts": {
     "test": "node --test tests/*.test.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "eval": "node evals/run.mjs"
+    "eval": "node evals/run.mjs",
+    "cache-probe": "node evals/cache-probe.mjs"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",

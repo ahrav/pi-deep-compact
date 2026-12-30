@@ -125,7 +125,9 @@ Put these in `~/.pi/agent/deep-compact.json`. Every field is optional.
   "model": "provider/model-id",
   "effort": "high",
   "maxChars": 150000,
-  "timeLimit": 240
+  "timeLimit": 240,
+  "resendStopped": false,
+  "ahead": true
 }
 ```
 
@@ -133,8 +135,14 @@ Put these in `~/.pi/agent/deep-compact.json`. Every field is optional.
 |---|---|---|
 | `model` | the session's model | The model that writes the summary |
 | `effort` | `high` | `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` |
-| `maxChars` | `150000` | Characters of the whole summary, file lists included. At least 4000 |
+| `maxChars` | `150000` | Characters of the whole summary, file lists included. At least 4000. A small window lowers it, see below |
 | `timeLimit` | `240` | Seconds that one compaction may take. At least 20 |
+| `resendStopped` | `false` | Send a request again that a content filter or a cyber policy alone stopped, see below |
+| `ahead` | `true` | Write the summary while the agent works, and put it in place at the end of a turn, see "Without a wait". Read when the extension loads |
+
+In a small window the summary takes at most half of what is free: the window of the session's model without pi's reserve and the
+messages that stay. With pi's own settings that is 99,520 characters at 128k tokens and 19,520 at 64k. From about 170k tokens on,
+`maxChars` alone counts. A model that states no window counts as one of 200k tokens.
 
 A slow model can reach the time limit. Claude Fable 5.2 wrote about 100 tokens a second here, and its summaries of 600,000
 tokens ended at the limit of 240 seconds each time, with some notes cut. Claude Opus 5.6 wrote about 150 and took at most
@@ -145,31 +153,72 @@ passed on to every request.
 
 ## How it works
 
-1. The messages to summarize are cut into segments of at most 200,000 characters, about 85k tokens. A tool result stays
-   with its call.
-2. Each segment goes to the model in a request of its own, up to eight at a time, with pi's summary prompt and added
-   instructions. They ask for every standing rule with its exact words and source, every decision and abandoned approach
-   with its reason, and every open item.
+1. The messages to summarize are cut into at most eight segments of even length, about 200,000 characters or 85k tokens each,
+   and longer ones where the span needs it. A tool result stays with its call. Only a writer whose window is too small for
+   such a segment gets more than eight.
+2. Each segment goes to the model in a request of its own, all at the same time, with pi's summary prompt and added
+   instructions. They ask for every standing rule with its exact words and source, every decision and abandoned approach with its
+   reason, and every open item. The length that a request may write follows the length of its segment.
 3. Up to 20,000 characters of each tool result reach the model. Pi's own compaction sends 2,000, so a rule further down a
-   brief or a skill file is lost there.
+   brief or a skill file is lost there. Of a longer result both ends stay, cut at line ends, since a log has its error at the
+   end. An image leaves a line that says where it stood.
 4. The notes on each segment stand whole, as the parts of the summary, oldest first. The parts of earlier compactions stay
    byte for byte while all parts fit into `maxChars`.
-5. Past that length, five requests at the same time shorten the oldest parts into one, each for its own sections. They leave
-   out what the new notes say again and what is done or replaced. The newest parts and the new notes stay as they are.
-6. The whole ends inside `timeLimit`. When it ends, the notes written by then count, and the summary names the messages that
+5. Past that length, five requests shorten the oldest parts into one, each for its own sections. They leave out what the new
+   notes say again and what is done or replaced. The newest parts and the new notes stay as they are. The text that the five
+   share is one system prompt in the provider's cache: the first request writes it there, and the other four start when its
+   answer begins. Where that takes longer than 15 seconds, they go as plain input.
+6. The summary ends with the files that were read and changed, the latest first. A list that takes more than its tenth of the
+   summary drops the files that were touched longest ago and counts them.
+7. The whole ends inside `timeLimit`. When it ends, the notes written by then count, and the summary names the messages that
    have none and the session's file that holds them. A shortening that is not finished keeps the newest lines of each section.
+
+## Without a wait
+
+The agent does not wait for its summary, unless `"ahead": false` stands in the settings:
+
+1. At 40,000 tokens ahead of pi's threshold, or a quarter of it on a small window, the notes on each stretch are written beside
+   the agent.
+2. The end of the next turn puts the finished summary in place. Everything behind its cut stays word for word.
+
+Where pi's own compaction comes first, it waits for the summary on its way. Where the conversation changed meanwhile, or more than
+40% of the threshold came behind the cut, it writes a new one and takes the notes that still fit. `/compact` does that too. An
+abort of the agent ends the work beside it.
+
+- **The provider's cache.** A request for notes repeats the agent's last request, with the same tools, prompt and thinking level,
+  and asks for the notes behind it. The extension compares the two payloads right before it sends. Where the request does not begin
+  with all of the agent's last one, or that one is older than four and a half minutes, the stretch goes out by itself as plain
+  input. The same happens where the provider reported no use of its cache for the agent's own turn, and where `model` names
+  another model than the session's. `effort` does not count for requests that read the
+  cache, since another thinking level would miss it.
+- **Cost.** A session that ends inside the last 40,000 tokens has paid for a summary that nobody reads. Its cost counts in the
+  session's total, under `deep-compact`.
+- **AWS retries.** Beside the agent, `AWS_MAX_ATTEMPTS` stays as it is, so the agent's own calls to Bedrock keep their retries. A
+  request for notes ends at its first response with an error instead. A connection that breaks with no response at all is still
+  repeated by the AWS client.
+- **Stops.** Every rule of the next section holds here as well.
+
+Check once that your provider serves these requests from its cache. This makes two short calls to the model, for a few cents:
+
+```bash
+npm run cache-probe -- --model amazon-bedrock/global.anthropic.claude-opus-5-6
+```
 
 ## When a request fails
 
 - **An ordinary fault**, such as a rate limit or a cut connection: the request goes out up to three more times, then to the
   next model.
-- **A provider's content filter or its cyber policy alone stops the request:** the same words go out up to three more times,
-  then to the next model. Where stops have to stay, the request is sent once. A request that a model stopped at each of its
-  sends, and that no other model answered, is closed.
+- **A segment exceeds the context window of the model,** such as many long tool results of one answer: it goes to the next
+  model with room for it. Where there is none, it goes out once more at half its size, with both ends of each long text.
+- **A provider's content filter or its cyber policy alone stops the request:** the request is sent once, and stops stay for
+  the session, see below. With `resendStopped` set to `true`, the same words go out up to three more times, then to the next
+  model. Repeated sends of flagged text can count against your account, so read the terms of your provider first. A request
+  that a model stopped at each of its sends, and that no other model answered, is closed.
 - **Any other stop** closes the request at its first send, under every setting: a refusal, a guardrail, a second reason beside
   the two, a refusal that the provider's stream alone names, or a reason that does not read.
 - **What may be a stop** is sent once too: a short answer with no heading, or words of a stop in which the test of
-  `model-fallback.ts` reads none. The same conversation is not sent again, and a later one that has grown is.
+  `model-fallback.ts` reads none. It counts as a stop where stops have to stay. Elsewhere the same conversation is not sent
+  again, and a later one that has grown is.
 - **Behind a stopped turn of the session itself** no compaction sends a request until a later turn has an answer: a summary
   would send the turn's text again. A fault, an abort or a full context is no answer. `/tree` back to before that turn, with
   no summary of the branch left behind, or a new session leads on. The stop is read from the session's record. One that may go out again counts here only where stops
@@ -177,6 +226,8 @@ passed on to every request.
 - **Behind a stop that closes or has to stay,** no later compaction of the session, its source or its forks sends a request. Go
   on in a new session. `~/.pi/agent/deep-compact-stops.txt` lists these sessions by the id of their first entry.
 - **Where stops have to stay:** one of these is enough, and each is asked again at every send.
+  - `resendStopped` is not `true` in `deep-compact.json`, or that file does not read. This is the default. Setting it to `true`
+    also lets a session go on that such a stop ended, unless the stop closed it.
   - `PI_STOPS_STAY` is set to anything but an empty value or `0`, now or when the extension loaded.
   - `~/.pi/agent/stops-stay-dirs.txt`, or the file of that name in the directory of `PI_CODING_AGENT_DIR`, names, one a
     line, the directory of the session, that of the pi process, or one above either. The two differ where pi resumes a
@@ -189,7 +240,8 @@ passed on to every request.
 - **The next models** are the words `provider/model` of `FILTER_RECOVERY_ORDER`, else the model ids in the JSON list
   `~/.pi/agent/extensions/model-ladder.json`. Without either, a request stays on its own model.
 - **When no model answers,** the compaction ends as failed, the session goes on with its messages, and pi writes no summary
-  of its own. The next automatic try comes when the context has grown by a tenth. `/compact` tries at once.
+  of its own. The next automatic try comes when the context has grown by a tenth. `/compact` tries at once. Notes that were
+  finished by then stay in the session's file, and the next try sends only the stretches that have none.
 - **When you cancel,** no summary is written. A stop that arrives with the cancel is still noted where stops have to stay.
 
 ## With other extensions
@@ -198,7 +250,17 @@ When two extensions supply a summary for the same compaction, pi takes the one t
 its own summary while it is active, as `pi-autoresearch` does, has to stand behind this one in the `packages` list of
 `~/.pi/agent/settings.json` to keep its summary.
 
-An extension that writes summaries of its own can ask whether this one is loaded, and then write none:
+Beside eidnara, one of the two writes. At each compaction this extension asks over pi's event bus whether eidnara folds, and
+then it sends no request and leaves the answer to eidnara. The versions of eidnara up to commit `5a9e4c6b5` do not answer the
+question yet. With those, set `compaction.enabled` to `false` in eidnara where this extension has to write.
+
+```ts
+const ask: { yes?: boolean; reason?: "manual" | "threshold" | "overflow"; ctx?: ExtensionContext } = { reason, ctx };
+pi.events.emit("eidnara:folds", ask);
+```
+
+An extension that writes summaries of its own can ask whether this one writes, and then write none. Where eidnara folds, the
+answer stays empty:
 
 ```ts
 const ask: { yes?: boolean } = {};
@@ -208,13 +270,43 @@ if (ask.yes) return;
 
 ## Measure it on your sessions
 
+See what a run would do and roughly cost first. This calls no model:
+
 ```bash
-npm run eval -- --sessions ~/.pi/agent/sessions --out ~/deep-compact-eval --count 5
+npm run eval -- --sessions ~/.pi/agent/sessions --out ~/deep-compact-eval --count 1 --plan
 ```
 
-The eval takes sessions that passed 600,000 tokens before their first compaction and compares pi with this extension as
-in the first test above. `--min-context`, `--writer`, `--agent`, and `--grader` change the sessions and the models. The
-output holds text of your sessions. One session cost about $40 in model calls in our runs.
+Without `--plan` the same command calls the models. A stopped run continues where it was. The output holds text of your sessions.
+
+The eval plays each session in ten stretches into real pi sessions, one for each arm, and compacts behind each stretch. After
+1, 3 and 10 compactions a model writes questions from the full history, a second model checks them, and the agent answers from
+what each arm left it, once without tools and once with them. With tools the agent can read its own session and nothing else.
+
+| Arm | What it is |
+|---|---|
+| `full`, `recent` | The whole history, and the kept messages with an empty summary |
+| `pi`, `v0.3`, `now` | Pi's own summary, version 0.3 of this extension, and this version with its defaults |
+| `waiting` | The defaults with `ahead` off, so that the agent waits for the summary |
+| `medium`, `cheap` | The arm `waiting` with effort `medium`, and with the writer that `--cheap provider/model` names |
+| `@REF`, `@REF:ahead`, `@REF:-ahead` | The extension as a commit has it, and with that switch on or off |
+| `pi-tuck`, `eidnara` | Other writers, with `--pi-tuck` or `--eidnara` and the path of the extension |
+
+The report gives answers by kind and by age, seconds of waiting, fresh, cached and written tokens, output, dollars, and the
+size of the context as the provider counts it. Its last lines compare each change with its base and, from three sessions on, say
+whether the loss stays within three points.
+
+- `--arms`, `--count`, `--compactions`, `--ask-after` and `--replicates` set the size of a run, and `--writer`, `--agent` and
+  `--grader` the models.
+- `--window` is the window that the arms believe in, 250,000 tokens by default. Ten compactions of a history that a model can
+  still read whole need a small one.
+- `--pace` is the longest time in seconds that the agent of `now` and `eidnara` works between two turns.
+
+pi-tuck is a package of its own:
+
+```bash
+npm install --prefix ~/pi-tuck --ignore-scripts pi-tuck@1.21.1
+npm run eval -- --pi-tuck ~/pi-tuck/node_modules/pi-tuck/dist/index.js --sessions ~/.pi/agent/sessions --out ~/deep-compact-eval --plan
+```
 
 ## Development
 

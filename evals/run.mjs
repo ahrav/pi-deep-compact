@@ -1,46 +1,65 @@
-// Measures what a compaction keeps, on your own pi sessions.
-//   node evals/run.mjs --sessions DIR --out DIR [--count 12] [--min-context 600000] [--writer P/M] [--agent P/M] [--grader P/M]
-// Each session is cut at 80% of its largest context and compacted there by pi and by this package. A model writes
-// questions from the full history, a second model checks them, the agent model answers from each compacted context,
-// and the second model grades the answers without the arms' names. The output holds text of your sessions.
+// Measures what repeated compactions keep and cost, on your own pi sessions.
+//   node evals/run.mjs --sessions DIR --out DIR [--plan] [--arms a,b] [--count 3] [--skip 0] [--compactions 10] [--ask-after 1,3,10]
+// Each session is played stretch by stretch into real pi sessions, one for each arm, with a compaction behind each stretch. At
+// the points of --ask-after a model writes questions from the full history and a second model checks them. The agent answers from
+// each arm's context, once without tools and once with them, and the second model grades the answers without the arms' names.
+// --plan prints the sessions, the arms and a rough cost, and calls no model. The output holds text of your sessions.
+import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
-import { buildSessionProjection, convertToLlm, compact, ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { foldCompaction } from "../extensions/deep-compact/fold.ts";
-import { DEFAULT_CONFIG } from "../extensions/deep-compact/config.ts";
-import { sender } from "../extensions/deep-compact/stops.ts";
-import { CONSTRAINT_RECALL, CATEGORIES, GRADE, GRADE_RECALL, QUESTIONS, VERIFY } from "./prompts.mjs";
+import { findCutPoint, ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { armsOf, commitArm, REPO } from "./arms.mjs";
+import { flat, jsonIn, loadHistory, readJson, render, split, tokensOf } from "./history.mjs";
+import { CATEGORIES, CONSTRAINT_RECALL, GRADE, GRADE_RECALL, QUESTIONS, STILL, VERIFY } from "./prompts.mjs";
+import { report } from "./report.mjs";
 
-// Pi does not export the function that picks the span, so the eval loads it by path.
-const { prepareCompaction } = await import(new URL("../node_modules/@earendil-works/pi-coding-agent/dist/core/compaction/compaction.js", import.meta.url).href);
-
+const text = (value) => ({ type: "string", ...(value !== undefined && { default: value }) });
 const { values: args } = parseArgs({ options: {
-  sessions: { type: "string" }, out: { type: "string" }, count: { type: "string", default: "12" }, "min-context": { type: "string", default: "600000" }, replicates: { type: "string", default: "2" },
-  writer: { type: "string", default: "amazon-bedrock/global.anthropic.claude-fable-5-2" }, agent: { type: "string", default: "amazon-bedrock/global.anthropic.claude-opus-5-6" }, "max-chars": { type: "string", default: String(DEFAULT_CONFIG.maxChars) }, grader: { type: "string", default: "amazon-bedrock/global.openai.gpt-6.2-astra" },
+  sessions: text(), out: text(), plan: { type: "boolean", default: false }, count: text("3"), arms: text(), compactions: text("10"), "ask-after": text("1,3,10"), replicates: text("1"), jobs: text("4"),
+  "min-tokens": text("500000"), "max-tokens": text("750000"), window: text("250000"), "keep-recent": text("20000"), pace: text("120"),
+  skip: text("0"), writer: text("amazon-bedrock/global.anthropic.claude-fable-5-2"), agent: text("amazon-bedrock/global.anthropic.claude-opus-5-6"), grader: text("amazon-bedrock/global.openai.gpt-6.2-astra"), checker: text(),
+  cheap: text(), "pi-tuck": text(), eidnara: text(), provider: text(),
 } });
-if (!args.sessions || !args.out) { console.error("usage: node evals/run.mjs --sessions DIR --out DIR"); process.exit(2); }
-const REPO = fileURLToPath(new URL("..", import.meta.url));
-if (join(resolve(args.out), "/").startsWith(REPO)) { console.error("--out must lie outside this repository: it receives text of your sessions"); process.exit(2); }
+const quit = (message) => { console.error(message); process.exit(2); };
+if (!args.sessions || !args.out) quit("usage: node evals/run.mjs --sessions DIR --out DIR [--plan]");
+if (join(resolve(args.out), "/").startsWith(REPO)) quit("--out must lie outside this repository: it receives text of your sessions");
+const out = resolve(args.out), count = (name) => { const n = Number(args[name]); return Number.isFinite(n) && n > 0 ? n : quit(`--${name} takes a number above zero`); };
+const compactions = count("compactions"), checkpoints = args["ask-after"].split(",").map(Number);
+if (checkpoints.some((n) => !Number.isInteger(n) || n < 1 || n > compactions)) quit("--ask-after takes numbers from 1 to --compactions");
+const all = armsOf({ ...args, out }), names = args.arms ? args.arms.split(",") : Object.keys(all);
+for (const name of names) if (name.startsWith("@")) all[name] = commitArm(name, out);
+for (const name of names) if (!all[name]) quit(`no arm ${name}. There are: ${Object.keys(all).join(", ")}${["cheap", "pi-tuck", "eidnara"].includes(name) ? `. This one needs --${name}` : ""}`);
+/** Tokens of the messages that stay, by pi's own estimate. */
+const KEEP_RECENT = count("keep-recent");
 
-const SETTINGS = { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 };
 const runtime = await ModelRuntime.create();
-const model = (ref) => { const at = ref.indexOf("/"), found = runtime.getModel(ref.slice(0, at), ref.slice(at + 1)); if (!found) throw new Error(`no model ${ref}`); return found; };
-const models = { writer: model(args.writer), agent: model(args.agent), grader: model(args.grader) };
-const stream = (m, context, options) => runtime.streamSimple(m, context, options);
+if (args.provider) (await import(resolve(args.provider))).default({ registerProvider: (id, config) => runtime.registerProvider(id, config) });
+const modelOf = (ref) => { const at = ref.indexOf("/"); return runtime.getModel(ref.slice(0, at), ref.slice(at + 1)) ?? quit(`no model ${ref}`); };
+const models = { writer: modelOf(args.writer), agent: modelOf(args.agent), grader: modelOf(args.grader), checker: modelOf(args.checker ?? args.grader), ...(args.cheap && { cheap: modelOf(args.cheap) }) };
 const log = (...parts) => console.log(new Date().toISOString().slice(11, 19), ...parts);
 
-async function ask(m, system, blocks, { reasoning = "medium", session } = {}) {
+let spent = 0;
+async function ask(m, system, blocks, reasoning = "medium") {
   for (let attempt = 0; ; attempt++) {
-    const answer = await runtime.streamSimple(m, { systemPrompt: system, messages: [{ role: "user", content: blocks.map((text) => ({ type: "text", text })), timestamp: Date.now() }] }, { reasoning, sessionId: session, cacheRetention: session ? "short" : "none" }).result();
+    const answer = await runtime.streamSimple(m, { systemPrompt: system, messages: [{ role: "user", content: blocks.map((block) => ({ type: "text", text: block })), timestamp: Date.now() }] }, { reasoning, cacheRetention: "none" }).result();
+    spent += answer.usage?.cost?.total ?? 0;
     if (answer.stopReason === "stop") return answer.content.map((b) => (b.type === "text" ? b.text : "")).join("");
-    if (attempt === 6 || /too long|validation/i.test(answer.errorMessage ?? "")) throw new Error(`${answer.stopReason}: ${answer.errorMessage}`);
+    // A request that a provider stopped for its content is not sent again.
+    if (attempt === 6 || !/throttl|too many|timeout|timed out|unavailable|overloaded|network|socket|50\d|429/i.test(answer.errorMessage ?? "") || /filter|policy|safeguard|refus/i.test(answer.errorMessage ?? "")) throw new Error(`${answer.stopReason}: ${answer.errorMessage}`);
     await new Promise((done) => setTimeout(done, 4_000 * 2 ** attempt));
   }
 }
-const json = (text) => JSON.parse(text.slice(text.search(/[[{]/), Math.max(text.lastIndexOf("}"), text.lastIndexOf("]")) + 1));
-const readJson = (file) => JSON.parse(readFileSync(file, "utf8"));
+/** Asks for JSON. An answer that does not read is asked for once more, so that it does not cost the whole session. */
+async function askJson(...request) {
+  const said = await ask(...request);
+  try {
+    return jsonIn(said);
+  } catch {
+    return jsonIn(await ask(...request));
+  }
+}
 /** Computes a result once and keeps it on disk, so a stopped run continues where it was. */
 async function kept(file, compute) {
   if (existsSync(file)) return readJson(file);
@@ -49,116 +68,178 @@ async function kept(file, compute) {
   renameSync(`${file}.tmp`, file);
   return value;
 }
-async function pool(items, size, work) { const queue = [...items]; await Promise.all(Array.from({ length: size }, async () => { for (let item; (item = queue.shift()); ) await work(item); })); }
-
-const textOf = (content) => (typeof content === "string" ? content : content.map((b) => (b.type === "text" ? b.text : b.type === "image" ? "[image]" : "")).join(""));
-/** Full text of messages with their numbers: no truncation and no thinking. */
-function render(messages, first = 1) {
-  return convertToLlm(messages).flatMap((m, i) => {
-    const n = first + i;
-    if (m.role === "user") return [`[#${n} User]: ${textOf(m.content)}`];
-    if (m.role === "toolResult") return [`[#${n} Tool result]: ${textOf(m.content)}`];
-    if (m.role !== "assistant") return [];
-    const calls = m.content.filter((b) => b.type === "toolCall").map((b) => `${b.name}(${JSON.stringify(b.arguments)})`);
-    const said = textOf(m.content.filter((b) => b.type === "text"));
-    return [...(said ? [`[#${n} Assistant]: ${said}`] : []), ...(calls.length ? [`[#${n} Assistant tool calls]: ${calls.join("; ")}`] : [])];
-  }).join("\n\n");
-}
-const visible = (entries) => buildSessionProjection(entries).messages.filter((m) => m.role !== "system");
-
-/** The branch of a session up to its first compaction. */
-function loadPath(file) {
-  const entries = readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) => { try { return JSON.parse(line); } catch { return null; } }).filter((e) => e && e.type !== "session");
-  const byId = new Map(entries.map((e) => [e.id, e])), first = entries.find((e) => e.type === "compaction"), path = [];
-  for (let e = first ? byId.get(first.parentId) : entries.at(-1); e; e = byId.get(e.parentId)) path.push(e);
-  return path.reverse();
-}
-const context = (e) => (e.type === "message" && e.message.role === "assistant" && e.message.usage?.totalTokens) || 0;
-function cutAt(path, tokens) {
-  let i = path.findIndex((e) => context(e) >= tokens);
-  while (i >= 0 && path[i + 1] && !(path[i + 1].type === "message" && path[i + 1].message.role !== "toolResult")) i++;
-  return i;
+async function pool(items, size, work) {
+  const queue = [...items];
+  const worker = async () => { for (let item; (item = queue.shift()); ) await work(item); };
+  await Promise.all(Array.from({ length: size }, worker));
 }
 
-const files = readdirSync(args.sessions, { recursive: true }).filter((f) => f.endsWith(".jsonl")).sort();
-const sessions = [];
-for (const file of files) {
-  if (sessions.length === Number(args.count)) break;
-  const path = loadPath(join(args.sessions, file)), peak = path.reduce((most, e) => Math.max(most, context(e)), 0);
-  if (peak < Number(args["min-context"])) continue;
-  const cut = cutAt(path, Math.min(750_000, peak * 0.8)), before = path.slice(0, cut + 1), preparation = cut > 0 && prepareCompaction(before, SETTINGS);
-  if (preparation) sessions.push({ id: `s${String(sessions.length + 1).padStart(2, "0")}`, file, before, after: path.slice(cut + 1), preparation });
-}
-log(sessions.length, "sessions");
-
-const ARMS = {
-  pi: (p) => compact(p, models.agent, undefined, undefined, undefined, undefined, "medium", stream, undefined, { enabled: true, maxRetries: 6, baseDelayMs: 4_000 }),
-  "pi-high": (p) => compact(p, models.agent, undefined, undefined, undefined, undefined, "high", stream, undefined, { enabled: true, maxRetries: 6, baseDelayMs: 4_000 }),
-  deep: (p) => foldCompaction(p, { model: models.agent, effort: DEFAULT_CONFIG.effort, maxChars: Number(args["max-chars"]), timeLimitMs: DEFAULT_CONFIG.timeLimit * 1_000, stream: sender({ stream, stay: true }) }),
-};
-const flat = (text) => text.replace(/\s+/g, " ").trim().toLowerCase();
-const shuffled = (list, seed) => list.map((item, i) => [[...`${seed}${item}${i}`].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7), item]).sort((a, b) => a[0] - b[0]).map(([, item]) => item);
-const AGENT = "You are the coding agent of the session below, resuming it at its last message. The session text is everything you have: no files, tools or other memory.";
-
-async function evaluate({ id, file, before, after, preparation }) {
-  const dir = join(args.out, id);
-  mkdirSync(dir, { recursive: true });
-  const all = visible(before), recent = visible(before.slice(before.findIndex((e) => e.id === preparation.firstKeptEntryId)));
-  const firstKept = all.length - recent.length + 1, history = render(all), tail = render(recent, firstKept);
-  const contexts = { full: history, recent: tail };
-  await pool(Object.keys(ARMS).flatMap((arm) => Array.from({ length: Number(args.replicates) }, (_, i) => [arm, i + 1])), 4, async ([arm, n]) => {
-    const { summary } = await kept(join(dir, `summary-${arm}-${n}.json`), async () => { const start = Date.now(), r = await ARMS[arm](preparation); return { summary: r.summary, usage: r.usage, ms: Date.now() - start }; });
-    contexts[`${arm}-${n}`] = `[Summary of the earlier session]:\n${summary}\n\n${tail}`;
-  });
-  const items = await kept(join(dir, "items.json"), async () => {
-    const raw = json(await ask(models.writer, "You write precise, fair tests from source material.", [`<session>\n${history}\n\n===== CUTOFF =====\n\n${render(visible(after), all.length + 1)}\n</session>`, QUESTIONS({ total: all.length, firstKept })], { reasoning: "high" }));
-    const haystack = flat(history);
-    const quoted = (list, letter) => list.map((item, i) => ({ id: `${letter}${i + 1}`, ...item })).filter((item) => item.evidence?.length && item.evidence.every((e) => haystack.includes(flat(e.quote))));
-    const drafts = { questions: quoted(raw.questions, "q"), constraints: quoted(raw.constraints, "c") };
-    const verdicts = json(await ask(models.grader, "You are a strict fact checker.", [`<session>\n${history}\n</session>`, VERIFY(drafts)], { reasoning: "high" })).verdicts;
-    const valid = new Set(verdicts.filter((v) => v.valid === true).map((v) => v.id));
-    return { file, questions: drafts.questions.filter((q) => valid.has(q.id)), constraints: drafts.constraints.filter((c) => valid.has(c.id)) };
-  });
-  const answers = {};
-  await pool(Object.entries(contexts), 4, async ([arm, text]) => {
-    answers[arm] = await kept(join(dir, `answers-${arm}.json`), async () => {
-      const block = `<session>\n${text}\n</session>`, session = `deep-compact-eval-${id}-${arm}`, out = { recall: await ask(models.agent, AGENT, [block, CONSTRAINT_RECALL], { session }), answers: {} };
-      for (let i = 0; i < items.questions.length; i += 6) {
-        const batch = items.questions.slice(i, i + 6).map((q) => `${q.id}: ${q.question}`).join("\n");
-        for (const a of json(await ask(models.agent, AGENT, [block, `Answer each question from the session, as of now. Give short, specific answers. If the session does not tell you, answer exactly UNKNOWN; do not guess.\n\n${batch}\n\nReply with JSON only: {"answers":[{"id":"q1","answer":"..."}]}`], { session })).answers) out.answers[a.id] = a.answer;
-      }
-      return out;
+let slots = count("jobs");
+const waiting = [];
+/** Runs one job of an arm in its own process, whose agent directory holds the settings and the marks of this arm alone. */
+async function child(dir, name, job) {
+  const file = join(dir, `${name}.json`);
+  if (existsSync(file)) return readJson(file);
+  if (slots > 0) slots--;
+  else await new Promise((go) => waiting.push(go));
+  try {
+    const input = join(dir, `${name}.job.json`), agentDir = join(dir, "agent");
+    mkdirSync(agentDir, { recursive: true });
+    writeFileSync(input, JSON.stringify({ window: count("window"), keepRecent: KEEP_RECENT, pace: Number(args.pace), agent: args.agent, provider: args.provider && resolve(args.provider), home: process.env.PI_CODING_AGENT_DIR, dir, ...job }));
+    // A stop by a provider's filter stays one request here, whatever the settings of the host say.
+    const env = { ...process.env, PI_CODING_AGENT_DIR: agentDir, PI_STOPS_STAY: "1", FILTER_RECOVERY_ORDER: "", ...(job.arm.apart && { XDG_DATA_HOME: join(dir, "data"), XDG_CONFIG_HOME: join(dir, "config") }) };
+    await new Promise((done, broken) => {
+      const run = spawn(process.execPath, [fileURLToPath(new URL("child.mjs", import.meta.url)), input, file], { env, stdio: ["ignore", "ignore", "pipe"] });
+      let stderr = "";
+      run.stderr.on("data", (chunk) => { stderr = (stderr + chunk).slice(-4_000); });
+      run.on("error", broken);
+      run.on("exit", (code) => (code === 0 && existsSync(file) ? done() : broken(new Error(`${name} ended with ${code}: ${stderr.trim().split("\n").slice(0, 12).join(" | ")}`))));
     });
-  });
-  const arms = Object.keys(contexts), label = (seed) => shuffled(arms, id + seed).map((arm, i) => [String.fromCharCode(65 + i), arm]);
-  await kept(join(dir, "grades.json"), async () => {
-    const grades = {};
-    await pool(items.questions, 6, async (q) => {
-      const names = label(q.id), given = json(await ask(models.grader, "You grade answers strictly against a reference. You do not know who wrote them.", [GRADE(q, Object.fromEntries(names.map(([l, arm]) => [l, answers[arm].answers[q.id] ?? "UNKNOWN"])))]));
-      grades[q.id] = { category: q.category, ...Object.fromEntries(names.map(([l, arm]) => [arm, given[l]])) };
-    });
-    const names = label("recall"), recall = items.constraints.length ? json(await ask(models.grader, "You grade strictly against a reference. You do not know who wrote the candidates.", [GRADE_RECALL(items.constraints, Object.fromEntries(names.map(([l, arm]) => [l, answers[arm].recall])))])) : {};
-    return { grades, recall: Object.fromEntries(names.map(([l, arm]) => [arm, recall[l] ?? {}])), context: Object.fromEntries(arms.map((arm) => [arm, Math.round(contexts[arm].length / 4)])) };
-  });
-  log(id, items.questions.length, "questions", items.constraints.length, "constraints");
-}
-await pool(sessions, 3, (s) => evaluate(s).catch((error) => log(s.id, "excluded:", error.message)));
-
-const mean = (list) => list.reduce((a, b) => a + b, 0) / list.length, family = (arm) => arm.replace(/-\d+$/, "");
-const done = sessions.map((s) => join(args.out, s.id, "grades.json")).filter(existsSync).map(readJson);
-const share = (s, arm, test) => mean(Object.values(s.grades).flatMap((g) => Object.keys(g).filter((a) => family(a) === arm).map((a) => (test(g[a]) ? 1 : 0))));
-const recalled = (s, arm) => { const v = Object.keys(s.recall).filter((a) => family(a) === arm).flatMap((a) => Object.values(s.recall[a]).map(Number)); return v.length ? mean(v) : null; };
-function interval(differences) {
-  let seed = 1;
-  const random = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
-  const means = Array.from({ length: 10_000 }, () => mean(differences.map(() => differences[Math.floor(random() * differences.length)]))).sort((a, b) => a - b);
-  return `${(100 * mean(differences)).toFixed(1)} (95% ${(100 * means[250]).toFixed(1)} to ${(100 * means[9_750]).toFixed(1)})`;
-}
-if (done.length) {
-  console.log(`\n${done.length} sessions, ${done.reduce((n, s) => n + Object.keys(s.grades).length, 0)} questions; categories: ${Object.keys(CATEGORIES).join(", ")}`);
-  for (const arm of ["full", ...Object.keys(ARMS), "recent"]) console.log(arm.padEnd(8), "correct", (100 * mean(done.map((s) => share(s, arm, (g) => g === "correct")))).toFixed(1).padStart(5), " wrong", (100 * mean(done.map((s) => share(s, arm, (g) => g === "wrong" || g === "obsolete")))).toFixed(1).padStart(5), " constraints", (100 * mean(done.map((s) => recalled(s, arm)).filter((v) => v !== null))).toFixed(1).padStart(5), " context tokens", Math.round(mean(done.flatMap((s) => Object.keys(s.context).filter((a) => family(a) === arm).map((a) => s.context[a])))));
-  for (const base of ["pi", "pi-high"]) {
-    console.log(`deep - ${base}, correct:`, interval(done.map((s) => share(s, "deep", (g) => g === "correct") - share(s, base, (g) => g === "correct"))));
-    console.log(`deep - ${base}, constraints:`, interval(done.map((s) => [recalled(s, "deep"), recalled(s, base)]).filter(([a]) => a !== null).map(([a, b]) => a - b)));
+    return readJson(file);
+  } finally {
+    const next = waiting.shift();
+    if (next) next();
+    else slots++;
   }
 }
+
+const sessions = [];
+let skipped = 0;
+for (const file of readdirSync(args.sessions, { recursive: true }).filter((f) => f.endsWith(".jsonl")).sort()) {
+  if (sessions.length === count("count")) break;
+  const { history, future } = loadHistory(join(args.sessions, file), count("max-tokens"));
+  if (tokensOf(history) < count("min-tokens")) continue;
+  const stretches = split(history, compactions);
+  // The session that runs this grows meanwhile, and so do its questions.
+  if (stretches.length !== compactions || resolve(join(args.sessions, file)) === process.env.PI_SESSION_FILE || skipped++ < Number(args.skip)) continue;
+  sessions.push({ id: `s${String(sessions.length + 1).padStart(2, "0")}`, file, history, future, stretches });
+}
+
+/** A rough cost in dollars, from the length of the text and the prices of the models. */
+function costOf({ history, stretches }) {
+  const M = 1e6, whole = tokensOf(history), upTo = (n) => tokensOf(stretches.slice(0, n).flat()), { writer, agent, grader } = models;
+  const runs = Number(args.replicates), variants = 2;
+  let sum = checkpoints.reduce((total, n) => total + ((upTo(n) + 40_000) * writer.cost.input + 15_000 * writer.cost.output + upTo(n) * models.checker.cost.input + 8_000 * models.checker.cost.output) / M, 0);
+  for (const name of names) {
+    const arm = all[name], by = name === "cheap" ? models.cheap : agent, held = arm.config ? Math.min(arm.config.maxChars ?? 150_000, name === "v0.3" ? 150_000 : count("window") * 0.4) / 2.5 : 10_000;
+    const context = (n) => (arm.full ? upTo(n) : held + 40_000);
+    if (arm.config) sum += (runs * (whole * by.cost.input + compactions * Math.min(held, whole / compactions / 3) * 1.5 * by.cost.output)) / M;
+    if (arm.config) sum += (runs * compactions * 0.7 * held * 2 * (by.cost.input + by.cost.output / 4)) / M;
+    if (name === "pi") sum += (runs * compactions * (40_000 * by.cost.input + 8_000 * by.cost.output)) / M;
+    if (arm.turns) sum += (runs * (whole * agent.cost.cacheWrite + compactions * 3 * context(1) * agent.cost.cacheRead)) / M;
+    for (const n of checkpoints) sum += (runs * variants * (context(n) * agent.cost.cacheWrite + 8 * context(n) * agent.cost.cacheRead + 6_000 * agent.cost.output)) / M;
+  }
+  return sum + (checkpoints.length * 26 * (names.length * runs * variants * 120 * grader.cost.input + 2_000 * grader.cost.output)) / M;
+}
+console.log(`${sessions.length} sessions, ${compactions} compactions each, questions after ${checkpoints.join(", ")}, a window of ${args.window} tokens`);
+for (const name of names) console.log(`  ${name.padEnd(12)} ${all[name].about}`);
+for (const each of sessions) console.log(`  ${each.id}  ${tokensOf(each.history)} tokens in ${each.history.length} messages, about $${costOf(each).toFixed(0)}`);
+console.log(`Roughly $${sessions.reduce((sum, each) => sum + costOf(each), 0).toFixed(0)} in all, from list prices. It can be off by half in either direction.`);
+if (args.plan || sessions.length === 0) process.exit(sessions.length === 0 ? 1 : 0);
+mkdirSync(out, { recursive: true });
+for (const name of names) if (typeof all[name].extensions === "function") all[name].extensions = all[name].extensions();
+
+const shuffled = (list, seed) => list.map((item, i) => [[...`${seed}${item}${i}`].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7), item]).sort((a, b) => a[0] - b[0]).map(([, item]) => item);
+
+/** Tokens of a history that a model can still read whole beside its instructions and its thinking. */
+const READABLE = 760_000;
+const QUESTIONS_EACH = 24;
+
+/**
+ * Questions at one point of a session. Each quote stands in the history, and at least one of them only ahead of the kept messages.
+ * A history that is too long for one request is asked about stretch by stretch, and the stretches behind each of them say whether
+ * an answer still holds.
+ */
+const itemsAt = (dir, { file, future, stretches }, checkpoint) => kept(join(dir, `items-${checkpoint}.json`), async () => {
+  const seen = stretches.slice(0, checkpoint), past = seen.flat(), entries = past.map((message, i) => ({ type: "message", id: String(i), message }));
+  const first = findCutPoint(entries, 0, entries.length, KEEP_RECENT).firstKeptEntryIndex, all = [...stretches.flat(), ...future];
+  const tail = flat(render(past.slice(first))), parts = seen.map((stretch) => flat(render(stretch)));
+  const quotes = (item) => (Array.isArray(item.evidence) ? item.evidence : []).map(({ quote }) => flat(String(quote)));
+  const lastIn = (quote) => parts.findLastIndex((part) => part.includes(quote));
+  const whole = tokensOf(past) <= READABLE;
+  let from = 0;
+  const pieces = (whole ? [past] : seen).map((messages) => { const start = from; from += messages.length; return { messages, start, end: from }; });
+  const each = Math.ceil(QUESTIONS_EACH / pieces.length);
+  const written = await Promise.all(pieces.map(async ({ messages, start, end }, piece) => {
+    const history = render(messages, start + 1), later = all.slice(end);
+    let next = 0;
+    while (next < later.length && tokensOf(later.slice(0, next + 1)) < 40_000) next++;
+    const raw = await askJson(models.writer, "You write precise, fair tests from source material.", [`<session>\n${history}\n\n===== CUTOFF =====\n\n${render(later.slice(0, next), end + 1)}\n</session>`, QUESTIONS({ first: start + 1, total: end, firstKept: Math.max(start, first) + 1, count: each, keeps: end > first })], "high");
+    const held = flat(history);
+    const drafts = Object.fromEntries([["questions", "q"], ["constraints", "c"]].map(([name, letter]) => [name, (raw[name] ?? []).map((item, i) => ({ id: `${letter}${piece * 100 + i + 1}`, ...item })).filter((item) => quotes(item).length > 0 && quotes(item).every((quote) => held.includes(quote)))]));
+    // How many compactions went over the oldest of the places that an answer rests on.
+    drafts.questions = drafts.questions.filter((item) => quotes(item).some((quote) => !tail.includes(quote))).map((item) => ({ ...item, age: checkpoint - Math.min(...quotes(item).map((quote) => Math.max(0, lastIn(quote)))) }));
+    let valid = new Set([...drafts.questions, ...drafts.constraints].map(({ id }) => id));
+    for (const [index, behind] of [{ messages, start }, ...pieces.slice(piece + 1)].entries()) {
+      const { verdicts } = await askJson(models.checker, "You are a strict fact checker.", [`<session>\n${render(behind.messages, behind.start + 1)}\n</session>`, index === 0 ? VERIFY(drafts) : STILL(drafts)], "high");
+      const good = new Set(verdicts.filter((v) => v.valid === true).map((v) => v.id));
+      valid = new Set([...valid].filter((id) => good.has(id)));
+    }
+    return { questions: drafts.questions.filter(({ id }) => valid.has(id)), constraints: drafts.constraints.filter(({ id }) => valid.has(id)) };
+  }));
+  return { file, questions: written.flatMap(({ questions }) => questions), constraints: written.flatMap(({ constraints }) => constraints) };
+});
+
+const GROUP = 12;
+async function grade(id, items, given) {
+  const labels = (seed) => { const list = shuffled(given.map((_, i) => i), id + seed); return Array.from({ length: Math.ceil(list.length / GROUP) }, (_, g) => list.slice(g * GROUP, (g + 1) * GROUP).map((index, i) => [String.fromCharCode(65 + i), index])); };
+  const grades = {}, recall = given.map(() => ({}));
+  await pool(items.questions, 6, async (q) => {
+    const marks = given.map(() => "unknown");
+    for (const group of labels(q.id)) {
+      const said = await askJson(models.grader, "You grade answers strictly against a reference. You do not know who wrote them.", [GRADE(q, Object.fromEntries(group.map(([letter, i]) => [letter, given[i].answers[q.id] ?? "UNKNOWN"])))]);
+      for (const [letter, i] of group) marks[i] = said[letter];
+    }
+    grades[q.id] = { category: q.category, age: q.age, marks };
+  });
+  for (const group of items.constraints.length ? labels("recall") : []) {
+    const said = await askJson(models.grader, "You grade strictly against a reference. You do not know who wrote the candidates.", [GRADE_RECALL(items.constraints, Object.fromEntries(group.map(([letter, i]) => [letter, given[i].recall])))]);
+    for (const [letter, i] of group) recall[i] = said[letter] ?? {};
+  }
+  return { grades, recall };
+}
+
+async function evaluate(session) {
+  const { id, stretches } = session, dir = join(out, id);
+  mkdirSync(dir, { recursive: true });
+  const replays = {}, runs = names.flatMap((arm) => Array.from({ length: count("replicates") }, (_, i) => ({ arm, name: `${arm}-${i + 1}` })));
+  const lost = (what) => (error) => log(id, what, "is left out:", error.message);
+  const replayed = Object.fromEntries(runs.map(({ arm, name }) => {
+    const place = join(dir, name.replace(/[^\w.-]+/g, "_"));
+    mkdirSync(place, { recursive: true });
+    return [name, child(place, "replay", { kind: "replay", name: `${id}-${name}`, arm: all[arm], stretches, checkpoints }).then((result) => { log(id, name, "is replayed"); for (const error of result.errors) log(id, name, "error of an extension:", error); if (all[arm].extensions.length > 0 && result.steps.some(({ own }) => own)) throw new Error("pi wrote a summary of its own in the place of the arm's extension"); (replays[arm] ??= []).push(result); return place; }).catch(lost(name))];
+  }));
+  const points = {};
+  /** The answers of one arm at one point, or undefined where its replay failed or the history does not fit the model. */
+  const answersOf = async ({ arm, name, tools }, items, checkpoint) => {
+    const place = await replayed[name];
+    if (!place || (all[arm].full && tokensOf(stretches.slice(0, checkpoint).flat()) > models.agent.contextWindow * 0.9)) return undefined;
+    try {
+      return { arm, tools, name, ...(await child(place, `answers-${checkpoint}-${tools}`, { kind: "answer", name: `${id}-${name}`, arm: all[arm], checkpoint, tools: tools === "tools", questions: items.questions, recall: CONSTRAINT_RECALL })) };
+    } catch (error) {
+      lost(`${name}, answers after ${checkpoint}, ${tools}`)(error);
+      return undefined;
+    }
+  };
+  const ways = runs.flatMap((run) => [{ ...run, tools: "none" }, { ...run, tools: "tools" }]);
+  const measure = async (checkpoint) => {
+    const items = await itemsAt(dir, session, checkpoint);
+    const given = (await Promise.all(ways.map((way) => answersOf(way, items, checkpoint)))).filter(Boolean);
+    given.sort((a, b) => `${a.name}${a.tools}`.localeCompare(`${b.name}${b.tools}`));
+    const who = given.map(({ name, tools }) => `${name}-${tools}`);
+    // The grades hold for this set of answers, so another set of arms is graded anew.
+    const found = await kept(join(dir, `grades-${checkpoint}-${[...who.join()].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7).toString(36)}.json`), () => grade(`${id}-${checkpoint}`, items, given));
+    const by = (read) => { const sorted = {}; for (const [i, { arm, tools }] of given.entries()) ((sorted[arm] ??= {})[tools] ??= []).push(read(i)); return sorted; };
+    points[checkpoint] = { grades: Object.fromEntries(Object.entries(found.grades).map(([q, { category, age, marks }]) => [q, { category, age, given: by((i) => marks[i]) }])), recall: by((i) => found.recall[i]), answers: by((i) => ({ usage: given[i].usage, context: given[i].context, calls: given[i].calls })) };
+    log(id, `after ${checkpoint}:`, items.questions.length, "questions,", items.constraints.length, "constraints");
+  };
+  await Promise.all(checkpoints.map(measure));
+  return { id, replays, checkpoints: points };
+}
+const done = [];
+await pool(sessions, 2, (session) => evaluate(session).then((result) => done.push(result)).catch((error) => log(session.id, "is left out:", error.message)));
+if (done.length === 0) quit("no session came through");
+const lines = `${done.length} sessions, ${done.reduce((n, { checkpoints: points }) => n + Object.values(points).reduce((sum, { grades }) => sum + Object.keys(grades).length, 0), 0)} questions\n${report(done, names, Object.keys(CATEGORIES))}`;
+const paid = done.flatMap(({ replays, checkpoints: points }) => [...Object.values(replays).flat().flatMap(({ steps }) => steps.map(({ usage }) => usage.dollars)), ...Object.values(points).flatMap(({ answers }) => Object.values(answers).flatMap((by) => Object.values(by).flat().map(({ usage }) => usage.dollars)))]).reduce((a, b) => a + b, 0);
+console.log(`\n${lines}\n\nPaid for compactions and answers: $${paid.toFixed(2)}. For questions and grades in this run: $${spent.toFixed(2)}. The turns of the agent in arms with turns are not in this.`);
+writeFileSync(join(out, "report.txt"), `${lines}\n`);

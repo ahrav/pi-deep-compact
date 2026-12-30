@@ -4,15 +4,22 @@
  * does, and the session goes on with its messages.
  */
 import { join } from "node:path";
-import { type CompactionEntry, type ExtensionAPI, type ExtensionContext, getAgentDir, type SessionBeforeCompactEvent, type SessionEntry } from "@earendil-works/pi-coding-agent";
-import { type Config, DEFAULT_CONFIG, readConfig } from "./config.ts";
-import { type Compaction, type Details, foldCompaction, joinParts, type Preparation, splitFileLists } from "./fold.ts";
-import { Barred, followers, isListed, type Kind, list, Stopped, sender, stopsStay, turnStopped } from "./stops.ts";
+import { type CompactionEntry, type ExtensionAPI, type ExtensionContext, getAgentDir, type SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
+import { workAhead } from "./ahead.ts";
+import { type Config, DEFAULT_CONFIG, LEAST_CHARS, readConfig } from "./config.ts";
+import { type Compaction, type Details, type FoldOptions, foldCompaction, joinParts, type Preparation, splitFileLists } from "./fold.ts";
+import { type Gate, heldOn, openGate } from "./gate.ts";
+import { followers, sender } from "./stops.ts";
 
 const STATUS_KEY = "deep-compact";
-/** The entry that a failure leaves in the session. An older bounded writer of summaries left the same one. */
-const ENTRY = "compaction-cap";
-type Failure = { stop: boolean; kind?: Kind; tokens: number };
+/** Characters of a summary for each token that it takes, as measured on coding sessions. */
+const TOKEN_CHARS = 2.5;
+/** Pi counts the messages that stay with 4 characters for a token, and a provider counts this many times as much. */
+const KEPT_TOKENS = 1.6;
+/** The share of the free part of the window that a summary may take. The rest is for the work up to the next compaction. */
+const SUMMARY_SHARE = 0.5;
+/** The window of a model that states none, such as a virtual one. */
+const UNKNOWN_WINDOW = 200_000;
 
 const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter((item) => typeof item === "string") : []);
 
@@ -47,52 +54,40 @@ const failed = (text: string) => ({
   } as Compaction,
 });
 
+/** What goes over pi's event bus. A listener sets `yes` before it returns. */
+type Ask = { yes?: boolean; reason?: SessionBeforeCompactEvent["reason"]; ctx?: ExtensionContext };
+
 export default function deepCompact(pi: ExtensionAPI): void {
-  // Another writer of summaries asks here whether this one is loaded, and then writes none.
-  pi.events.on("deep-compact:writes", (ask) => {
-    (ask as { yes?: boolean }).yes = true;
+  /**
+   * True where eidnara answers this compaction itself, with a summary of its own or a cancel. Of the two, eidnara goes
+   * first: it folds turns ahead of a compaction, and a second summary would stand beside its text. With no `ctx` the
+   * question is about the process.
+   */
+  const eidnaraFolds = ({ reason, ctx }: Ask): boolean => {
+    const ask: Ask = { ...(reason && { reason }), ...(ctx && { ctx }) };
+    pi.events.emit("eidnara:folds", ask);
+    return ask.yes === true;
+  };
+  // Another writer of summaries asks here whether this one writes, and then writes none.
+  pi.events.on("deep-compact:writes", (asked) => {
+    const ask = asked as Ask;
+    if (!eidnaraFolds(ask)) ask.yes = true;
   });
 
-  const write = async (event: SessionBeforeCompactEvent, ctx: ExtensionContext) => {
-    const { branchEntries, preparation: { tokensBefore } } = event;
-    const agentDir = getAgentDir();
-    // Asked again at each send, and the first yes holds for the whole compaction. A reload meanwhile takes `ctx` away, and the session stays the same.
-    const session = { cwd: ctx.cwd, sessionManager: ctx.sessionManager };
-    let held = false;
-    const stays = () => (held ||= stopsStay(session));
-    const marks = (entries: readonly SessionEntry[]) => entries.flatMap((entry) => (entry.type === "custom" && entry.customType === ENTRY ? [(entry.data ?? {}) as Partial<Failure>] : []));
-    // A stop holds for every branch and every fork, so a move to another one does not send the request again.
-    const origin = branchEntries[0]?.id;
-    // A closed stop holds under every setting, any other one where stops stay.
-    const barred = () => {
-      const closed = !stays();
-      return marks(session.sessionManager.getEntries()).some((mark) => mark.stop && (mark.kind === "closed" || !closed)) || isListed(agentDir, origin, closed);
-    };
-    const BARRED = "the provider stopped a summary of this session, and it is not sent again. Go on in a new session.";
-    if (barred()) return failed(BARRED);
-    const turn = await turnStopped(branchEntries, stays);
-    const turnBars = () => turn === "closed" || (turn !== undefined && stays());
-    const TURN = "the provider stopped a turn that no answer follows, and a summary would send its text again. Go back to before that turn with /tree and take no summary there, or go on in a new session.";
-    if (turnBars()) return failed(TURN);
-    const since = branchEntries.slice(branchEntries.findLastIndex((entry) => entry.type === "compaction") + 1);
-    const last = marks(since).at(-1);
-    // A move in the tree leads back to the same conversation past the mark, and its size tells it there.
-    const doubted = marks(session.sessionManager.getEntries()).some((mark) => mark.kind === "doubt" && mark.tokens === tokensBefore);
-    if (doubted || (last?.kind === "doubt" && tokensBefore <= (last.tokens ?? 0))) return failed("the last summary may have been stopped by the provider, and the same conversation is not sent again. A later one that has grown is.");
-    const next = (last?.tokens ?? 0) * 1.1;
-    if (event.reason === "threshold" && tokensBefore < next) return failed(`the last summary failed. The next try comes at ${Math.ceil(next)} tokens of context, or by /compact.`);
-
-    // The status line of a session that was reloaded meanwhile throws, and the summary still counts.
-    const status = (text: string | undefined) => {
-      try {
-        ctx.ui.setStatus(STATUS_KEY, text);
-      } catch {}
-    };
-    const registry = ctx.modelRegistry;
-    const warn = (message: string) => ctx.ui.notify(`deep-compact: ${message}`, "warning");
+  const settingsFile = () => join(getAgentDir(), "deep-compact.json");
+  /**
+   * The length of the whole summary. The session's model reads it, so the window of that model counts and not the writer's. What
+   * pi keeps free and the messages that stay are no room for it. A summary that takes all the rest makes pi compact at each turn.
+   */
+  const limitOf = ({ maxChars }: Config, ctx: ExtensionContext, { reserveTokens, keepRecentTokens }: Preparation["settings"]): number => {
+    const free = (ctx.model?.contextWindow || UNKNOWN_WINDOW) - reserveTokens - keepRecentTokens * KEPT_TOKENS;
+    return Math.min(maxChars, Math.max(LEAST_CHARS, Math.floor(free * SUMMARY_SHARE * TOKEN_CHARS)));
+  };
+  /** The settings and the model that writes. `warn` hears of what does not read. */
+  const setUp = (ctx: ExtensionContext, warn: (message: string) => void = () => {}) => {
     let config: Config = DEFAULT_CONFIG;
     try {
-      config = readConfig(join(agentDir, "deep-compact.json"));
+      config = readConfig(settingsFile());
     } catch (error) {
       warn(`deep-compact.json is not usable (${error instanceof Error ? error.message : error}). Using the defaults.`);
     }
@@ -102,47 +97,69 @@ export default function deepCompact(pi: ExtensionAPI): void {
       if (configured) model = configured;
       else warn(`model ${config.model.provider}/${config.model.id} is not available. Using the session's model.`);
     }
-    if (!model) return;
-    try {
-      const { preparation, earlier } = readEarlier(event);
-      const compaction = await foldCompaction(preparation, {
-        model,
-        effort: config.effort,
-        maxChars: config.maxChars,
-        timeLimitMs: config.timeLimit * 1_000,
-        ...(event.customInstructions ? { focus: event.customInstructions } : {}),
-        earlier,
-        sessionFile: ctx.sessionManager.getSessionFile() ?? "",
-        stream: sender({
-          stream: (requested, context, options) => registry.streamSimple(requested, context, options),
-          next: followers(agentDir, ctx.modelRegistry.getAvailable()),
-          stay: stays,
-          // The word, or the mark of a fork, can come during this compaction.
-          bar: () => {
-            if (barred()) throw new Barred(BARRED);
-            if (turnBars()) throw new Barred(TURN);
-          },
-        }),
-        signal: event.signal,
-        onProgress: (done, count) => status(`noted ${done} of ${count} stretches`),
-      });
-      return { compaction };
-    } catch (error) {
-      const stop = error instanceof Stopped;
-      // A cancelled compaction leaves no mark, except for a stop that must stay.
-      if (!(error instanceof Barred) && (!event.signal.aborted || (stop && (error.kind !== "again" || stays())))) {
-        try {
-          if (stop) list(agentDir, origin, error.kind === "closed");
-        } catch {
-          // The entry below holds the stop for this session.
-        }
-        try {
-          pi.appendEntry(ENTRY, { stop, ...(stop && { kind: error.kind }), tokens: tokensBefore } satisfies Failure);
-        } catch {
-          // The end below stands where the session takes no entry.
-        }
+    return { config, model };
+  };
+
+  /**
+   * Writes the summary of a span. A session with no model is left to pi. `beside` stands for a summary that is written while
+   * the agent works.
+   */
+  const compose = async ({ preparation: given, branchEntries }: Pick<SessionBeforeCompactEvent, "preparation" | "branchEntries">, ctx: ExtensionContext, gate: Gate, more: Partial<FoldOptions>, beside = false): Promise<Compaction | undefined> => {
+    const registry = ctx.modelRegistry;
+    const { config, model } = setUp(ctx, beside ? undefined : (message) => ctx.ui.notify(`deep-compact: ${message}`, "warning"));
+    if (!model) return undefined;
+    const { preparation, earlier } = readEarlier({ preparation: given, branchEntries });
+    return foldCompaction(preparation, {
+      model,
+      effort: config.effort,
+      maxChars: limitOf(config, ctx, preparation.settings),
+      timeLimitMs: config.timeLimit * 1_000,
+      earlier,
+      sessionFile: ctx.sessionManager.getSessionFile() ?? "",
+      stream: sender({ stream: (requested, context, options) => registry.streamSimple(requested, context, options), next: followers(getAgentDir(), registry.getAvailable()), stay: gate.stay, bar: gate.bar, beside }),
+      ...more,
+    });
+  };
+
+  // These handlers run at every turn, so they are there only where the settings ask for them at the load.
+  let ahead: ReturnType<typeof workAhead> | undefined;
+  try {
+    if (readConfig(settingsFile()).ahead) ahead = workAhead(pi, { elsewhere: (ctx) => eidnaraFolds({ ctx }), writer: (ctx) => setUp(ctx).model, compose });
+  } catch {
+    // The first compaction warns of a file that does not read.
+  }
+
+  const write = async (event: SessionBeforeCompactEvent, ctx: ExtensionContext) => {
+    // No answer from here leaves the one of eidnara standing, whichever of the two pi asks first.
+    if (eidnaraFolds({ reason: event.reason, ctx })) return;
+    const { branchEntries, signal, customInstructions: focus } = event;
+    const status = (text: string | undefined) => {
+      try {
+        ctx.ui.setStatus(STATUS_KEY, text);
+      } catch {
+        // The status line of a session that was reloaded meanwhile throws, and the summary still counts.
       }
-      if (event.signal.aborted) return { cancel: true };
+    };
+    if (ahead) {
+      let waits = false;
+      const compaction = await ahead.take(event, () => {
+        waits = true;
+        status("waiting for the summary that is on its way");
+      });
+      if (waits) status(undefined);
+      if (signal.aborted) return { cancel: true };
+      if (compaction) return { compaction };
+    }
+    const gate = await openGate(pi, ctx, branchEntries, { tokens: event.preparation.tokensBefore, patient: event.reason === "threshold" });
+    if (gate.refusal !== undefined) return failed(gate.refusal);
+    // The next try takes the notes that this one finishes, and those that it took itself.
+    const notes = heldOn(branchEntries);
+    try {
+      const compaction = await compose(event, ctx, gate, { ...(focus ? { focus } : {}), held: [...notes, ...(ahead?.notes() ?? [])], onNote: (note) => notes.push(note), signal, onProgress: (done, count) => status(`noted ${done} of ${count} stretches`) });
+      return compaction && { compaction };
+    } catch (error) {
+      gate.leave(error, { cancelled: signal.aborted, notes });
+      if (signal.aborted) return { cancel: true };
       return failed(error instanceof Error ? error.message : String(error));
     } finally {
       status(undefined);
