@@ -8,15 +8,26 @@ Put these in `~/.pi/agent/deep-compact.json`. Every field is optional.
 | `effort` | `high` | `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` |
 | `maxChars` | `150000` | Characters of the whole summary, file lists included. At least 4000 |
 | `timeLimit` | `240` | Seconds that one compaction may take. At least 20 |
-| `ahead` | `true` | Write the summary while the agent works. Run `/reload` after a change |
+| `ahead` | `false` | Write the summary [while the agent works](#writing-ahead). Run `/reload` after a change |
 | `resendStopped` | `false` | Send a request again that only a content filter or a cyber policy stopped. See [failures](failures.md#provider-stops) |
 
 Pi's own `compaction.reserveTokens` and `compaction.keepRecentTokens` still decide when to compact and which messages stay. Text
 after `/compact` goes to every request.
 
+## Writing ahead
+
+With `"ahead": true` the summary is written while the agent works, so the agent does not wait for it. The requests read the
+conversation from the provider's cache, which about halves the cost.
+
+It is off by default since 30 December 2026. If a provider stops a turn of the agent while notes are on their way, up to one more
+request for each segment can go out behind that stop, and the summary can still go in. Each of them carries the text that was
+stopped, and a provider can count that against your account. A `/compact` in the moment in which that work begins can also send
+the same segments twice. With `ahead` off, the extension looks for such a stop before it sends anything, and the agent waits
+meanwhile.
+
 ## Which model and effort apply
 
-Requests that reuse the agent's cache need the session's model and thinking level. `effort` applies to all other requests. If
+With `ahead`, the requests that reuse the agent's cache need the session's model and thinking level. `effort` applies to all other requests. If
 `model` names another model, all requests for notes are sent at the full input price.
 
 ## Small windows

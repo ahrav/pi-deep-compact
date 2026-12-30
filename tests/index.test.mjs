@@ -24,9 +24,29 @@ function setup(answers, { model = MODEL, models = {}, cwd = agentDir } = {}) {
 }
 
 test("it registers the compaction hook, and beside it only what the work ahead needs", () => {
-  assert.deepEqual(Object.keys(setup([]).handlers).sort(), ["agent_settled", "before_provider_request", "session_before_compact", "session_compact", "session_shutdown", "session_tree", "turn_end"]);
-  writeFileSync(join(agentDir, "deep-compact.json"), '{"ahead":false}');
-  assert.deepEqual(Object.keys(setup([]).handlers), ["session_before_compact"]);
+  assert.deepEqual(Object.keys(setup([]).handlers), ["provider_stream_event", "session_before_compact"]);
+  writeFileSync(join(agentDir, "deep-compact.json"), '{"ahead":true}');
+  assert.deepEqual(Object.keys(setup([]).handlers).sort(), ["agent_settled", "before_provider_request", "provider_stream_event", "session_before_compact", "session_compact", "session_shutdown", "session_tree", "turn_end"]);
+});
+
+test("a refusal in the agent's stream leaves one mark in the session, in each form that OpenAI gives it", () => {
+  const part = { type: "refusal", refusal: "no" };
+  for (const refusal of [
+    { type: "response.refusal.delta", delta: "no" }, { type: "response.content_part.added", part }, { type: "response.output_item.done", item: { content: [part] } },
+    { type: "response.completed", response: { output: [{ type: "reasoning" }, { type: "message", content: [{ type: "output_text", text: "well" }, part] }] } },
+    { choices: [{ delta: { refusal: "no" } }] },
+  ]) {
+    const s = setup([]);
+    s.ctx.sessionManager.getLeafEntry = () => s.entries.at(-1);
+    const says = (data) => s.handlers.provider_stream_event({ data }, s.ctx);
+    for (const other of [undefined, {}, { type: "response.output_text.delta", delta: "I refuse" }, { type: "response.completed", response: { output: [{ content: [{ type: "output_text", text: "done" }] }] } }, { choices: [{ delta: { content: "no", refusal: null } }] }]) says(other);
+    assert.deepEqual(s.entries, []);
+    // The entry of another extension is no mark.
+    s.entries.push({ type: "custom", customType: "another" });
+    says(refusal);
+    says(refusal);
+    assert.deepEqual(s.entries.map(({ customType }) => customType), ["another", "deep-compact-refused"]);
+  }
 });
 
 test("a compaction returns the summary and clears the status", async () => {
@@ -393,6 +413,21 @@ test("behind a stopped turn no summary goes out, under each reason of a compacti
   assert.equal(await run([refusal, filtered]), "none");
   assert.equal(await run([turn({ stopReason: "aborted", rawStopReason: "refusal" })]), "none");
   assert.equal(await run([answer, fault]), SUMMARY);
+  // A provider can report success and give no answer. A call of a tool is one.
+  for (const content of [[], [{ type: "text", text: " " }, { type: "thinking", thinking: "well" }]]) {
+    assert.equal(await run([refusal, turn({ rawStopReason: "completed", content })]), "none");
+    assert.equal(await run([answer, turn({ rawStopReason: "completed", content })]), SUMMARY);
+  }
+  assert.equal(await run([refusal, turn({ stopReason: "toolUse", content: [{ type: "toolCall", id: "t", name: "bash", arguments: {} }] })]), SUMMARY);
+  // The text that came ahead of a fault or of an abort is no answer either.
+  for (const stopReason of ["error", "aborted"]) assert.equal(await run([refusal, turn({ stopReason, content: [{ type: "text", text: "half of it" }], ...(stopReason === "error" && { errorMessage: "terminated" }) })]), "none");
+  // The mark of a refusal in the stream stands ahead of the turn that pi keeps as a good answer, and it counts for that turn alone.
+  const mark = { type: "custom", customType: "deep-compact-refused" }, asked = { type: "message", message: { role: "user", content: "go on" } };
+  assert.equal(await run([answer, asked, mark, answer]), "none");
+  assert.equal(await run([answer, asked, mark]), "none");
+  assert.equal(await run([answer, asked, mark, fault, asked, fault]), "none");
+  assert.equal(await run([answer, asked, mark, answer, asked, answer]), SUMMARY);
+  assert.equal(await run([asked, { ...mark, customType: "another" }, answer]), SUMMARY);
   assert.equal(await run([refusal, turn({ stopReason: "length" })]), "none");
   assert.equal(await run([answer, turn({ stopReason: "length" })]), SUMMARY);
   assert.equal(await run([refusal, turn({ stopReason: "length", content: [{ type: "text", text: "cut" }] })]), SUMMARY);

@@ -9,7 +9,7 @@ import { workAhead } from "./ahead.ts";
 import { type Config, DEFAULT_CONFIG, LEAST_CHARS, readConfig } from "./config.ts";
 import { type Compaction, type Details, type FoldOptions, foldCompaction, joinParts, type Preparation, splitFileLists } from "./fold.ts";
 import { type Gate, heldOn, openGate } from "./gate.ts";
-import { followers, sender } from "./stops.ts";
+import { followers, REFUSED, refuses, sender } from "./stops.ts";
 
 const STATUS_KEY = "deep-compact";
 /** Characters of a summary for each token that it takes, as measured on coding sessions. */
@@ -120,6 +120,14 @@ export default function deepCompact(pi: ExtensionAPI): void {
       ...more,
     });
   };
+
+  // pi keeps a refusal in the agent's stream as an answer that ended well, so its mark goes into the session as it arrives.
+  // pi waits for this handler ahead of the answer's end.
+  pi.on("provider_stream_event", ({ data }, ctx) => {
+    if (!refuses(data)) return;
+    const last = ctx.sessionManager.getLeafEntry();
+    if (last?.type !== "custom" || last.customType !== REFUSED) pi.appendEntry(REFUSED);
+  });
 
   // These handlers run at every turn, so they are there only where the settings ask for them at the load.
   let ahead: ReturnType<typeof workAhead> | undefined;

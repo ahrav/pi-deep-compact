@@ -26,14 +26,21 @@ session.
 These count as a stop:
 
 - a content filter, a cyber policy, a refusal, or a guardrail
-- a short answer without a heading, or an error that may be a stop
+- a short answer without a heading, or an error that may be a stop. The model can also write such a text for no such reason, and
+  then the session and its forks get no further summary either
 - an error that `stopped(message)` in `~/.pi/agent/extensions/model-fallback.ts` recognizes. If that file exists and fails to
   load, every error counts as a stop
 
-If a provider stopped a turn of the agent, compaction pauses until a later turn has an answer. To continue, go back to before that
-turn with `/tree` and take no branch summary, or start a new session.
+If a provider stopped a turn of the agent, compaction pauses until a later turn has an answer. An empty answer, or one with thinking
+alone, is none. To continue, go back to before that turn with `/tree` and take no branch summary, or start a new session. Where
+[repeated sends](#allow-repeated-sends) are allowed, a turn that a content filter or a cyber policy alone stopped pauses nothing.
 
-`~/.pi/agent/deep-compact-stops.txt` lists the stopped sessions by the id of their first entry.
+OpenAI can refuse a turn in words, and pi keeps them as a normal answer. The extension reads the refusal in the stream and leaves
+the entry `deep-compact-refused` in the session, so that such a turn counts as stopped too. A refusal from before this version,
+or from a time when the extension was not loaded, has no such entry.
+
+`~/.pi/agent/deep-compact-stops.txt` lists the stopped sessions by the id of their first entry. A second line has the id with
+`closed` for a certain stop that never goes out again, or with `doubt` for one that is not certain.
 
 ### Allow repeated sends
 
