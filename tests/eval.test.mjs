@@ -1,0 +1,137 @@
+// Runs evals/run.mjs from end to end with a scripted provider, and checks how it reads sessions and prints results.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { assistant, result, user } from "./support.mjs";
+import { loadHistory, render, split, tokensOf } from "../evals/history.mjs";
+import { interval, report } from "../evals/report.mjs";
+
+const ROOT = resolve(fileURLToPath(import.meta.url), "../..");
+
+/** A session file. Each message hangs on the one before it. */
+function write(dir, name, entries) {
+  mkdirSync(dir, { recursive: true });
+  const lines = entries.map((entry, i) => ({ timestamp: new Date(1_750_000_000_000 + i * 60_000).toISOString(), ...entry, id: `e${i}`, parentId: i > 0 ? `e${i - 1}` : null }));
+  writeFileSync(join(dir, name), [{ type: "session", version: 3, id: name, timestamp: lines[0].timestamp, cwd: "/w" }, ...lines].map((line) => JSON.stringify(line)).join("\n"));
+  return join(dir, name);
+}
+const says = (message) => ({ type: "message", message });
+
+test("a session reads as one history across its compactions, with no image, thinking, usage or failed answer", () => {
+  const dir = mkdtempSync(join(tmpdir(), "deep-compact-eval-"));
+  const failed = { ...assistant("half an ans", ["gone"]), stopReason: "error" };
+  const thinks = assistant("done"); thinks.content.unshift({ type: "thinking", thinking: "hm" });
+  const file = write(dir, "a.jsonl", [says(user("one")), says(assistant("", ["c1"])), says(result("out", "c1")), says(failed), says(result("orphan", "gone")), { type: "compaction", summary: "SUM", firstKeptEntryId: "e0", tokensBefore: 9 }, says({ ...user("x"), content: [{ type: "image", data: "AAAA", mimeType: "image/png" }] }), says(thinks), says(user("last"))]);
+  const { history, future } = loadHistory(file, 1_000);
+  assert.deepEqual(future, []);
+  assert.equal(render(history), '[#1 User]: one\n\n[#2 Assistant tool calls]: bash({"command":"c1"})\n\n[#3 Tool result]: out\n\n[#4 User]: [image]\n\n[#5 Assistant]: done\n\n[#6 User]: last');
+  assert.ok(history.filter(({ role }) => role === "assistant").every(({ usage }) => usage.totalTokens === 0));
+  const cut = loadHistory(file, tokensOf(history.slice(0, 2)) + 1);
+  // A result that has no room takes its call along.
+  assert.deepEqual([cut.history.length, cut.future.length], [1, 5]);
+});
+
+test("a history is cut into even stretches, and a tool result stays with its call", () => {
+  const messages = Array.from({ length: 40 }, (_, i) => [user("u".repeat(500)), assistant("", [`c${i}`]), result("r".repeat(500), `c${i}`)]).flat();
+  const parts = split(messages, 10);
+  assert.equal(parts.length, 10);
+  assert.deepEqual(parts.flat(), messages);
+  assert.ok(parts.every(([first]) => first.role !== "toolResult"));
+  const sizes = parts.map(tokensOf);
+  assert.ok(Math.max(...sizes) < 1.5 * Math.min(...sizes), sizes.join(" "));
+});
+
+test("the interval of a difference holds its mean, and is a point where all sessions agree", () => {
+  assert.deepEqual(interval([4, 4, 4]), [4, 4, 4]);
+  const [middle, low, high] = interval([1, 5, 9, 3]);
+  assert.ok(low < middle && middle < high && middle === 4.5);
+});
+
+test("a change gets a verdict from three sessions on", () => {
+  /** A session in which `now` waits 9 seconds for each compaction and `ahead` none, with SHARE of ten answers right for the latter. */
+  const session = (share) => {
+    const step = (wait) => [{ steps: [{ step: 1, wait, summary: 9, usage: { input: 1, cacheRead: 0, cacheWrite: 0, output: 1, dollars: 1, inputDollars: 1 } }] }];
+    const grades = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`q${i}`, { category: "decision", age: 1, given: { now: { none: ["correct"] }, ahead: { none: [i < share ? "correct" : "unknown"] } } }]));
+    return { replays: { now: step(9), ahead: step(0) }, checkpoints: { 1: { grades, recall: {}, answers: {} } } };
+  };
+  const lines = (shares) => report(shares.map(session), ["now", "ahead"], ["decision"]);
+  assert.match(lines([10]), /ahead against now: seconds of waiting -9\.0 .*: 1 of the 3 sessions that a verdict needs/);
+  assert.match(lines([10, 10, 10]), /seconds of waiting -9\.0 \(-9\.0 to -9\.0\): better\n[\s\S]*answered fully 0\.0 .*: kept within 3 points/);
+  assert.match(lines([5, 5, 5]), /answered fully -50\.0 .*: WORSE by more than 3 points/);
+  assert.match(lines([10, 10, 5]), /answered fully -16\.7 .*: not settled, take more sessions/);
+});
+
+/** A session of `rounds` rounds with a fact in each, one rule at its start and one in the middle. */
+function longSession(dir, rounds, size = 1) {
+  const kinds = ["decision", "failed_approach", "open_item", "detail", "constraint", "lifted", "state"];
+  return write(dir, "long.jsonl", Array.from({ length: rounds }, (_, i) => [
+    says(user(`ROUND ${i + 1}\n${i === 0 ? "SET no-push: Never push to main.\n" : i === rounds / 2 ? "SET no-deps: Add no dependency.\n" : ""}FACT ${kinds[i % kinds.length]} f${i} is v${i}.\n${"words of the user ".repeat(150 * size)}`)),
+    says(assistant("I look.", [`c${i}`])), says(result(`row of output ${i}\n`.repeat(150 * size), `c${i}`)), says(assistant(`Done with ${i}.`)),
+  ]).flat());
+}
+const run = (args, dir) => spawnSync(process.execPath, [join(ROOT, "evals/run.mjs"), "--provider", join(ROOT, "tests/scripted-provider.mjs"), "--writer", "scripted/m", "--agent", "scripted/m", "--grader", "scripted/m", "--sessions", join(dir, "sessions"), "--min-tokens", "50000", "--count", "1", ...args], {
+  encoding: "utf8", env: { ...process.env, HOME: dir, PI_CODING_AGENT_DIR: join(dir, "agent"), SCRIPTED_WRITER: "1", SCRIPTED_EVAL: "1", SCRIPTED_WINDOW: "400000", PI_OFFLINE: "1" },
+});
+
+test("a history that no model reads whole is asked about stretch by stretch, and a commit is an arm", () => {
+  const dir = mkdtempSync(join(tmpdir(), "deep-compact-eval-"));
+  // Two stretches of 400,000 tokens. The checker of the scripted provider reads each of them.
+  longSession(join(dir, "sessions"), 80, 24);
+  const { status, stdout, stderr } = run(["--arms", "v0.3,@c7321b9,@HEAD:ahead", "--out", join(dir, "out"), "--compactions", "2", "--ask-after", "1,2", "--min-tokens", "790000", "--max-tokens", "2000000", "--window", "1000000", "--pace", "0.2"], dir);
+  assert.equal(status, 0, stdout + stderr);
+  assert.doesNotMatch(stdout, /left out|error of an extension/);
+  const items = JSON.parse(readFileSync(join(dir, "out/s01/items-2.json"), "utf8"));
+  const ids = items.questions.map(({ id }) => Number(id.slice(1)));
+  assert.ok(ids.some((id) => id < 100) && ids.some((id) => id > 100) && new Set(ids).size === ids.length);
+  assert.ok(items.questions.every(({ id, age }) => age === (Number(id.slice(1)) < 100 ? 2 : 1)));
+  // The same commit gives the same answers under both of its names.
+  const row = (arm) => stdout.split("\n").find((line) => line.startsWith(`${arm} `)).trim().split(/\s{2,}/).slice(1);
+  assert.deepEqual(row("v0.3"), row("@c7321b9"));
+  assert.equal(JSON.parse(readFileSync(join(dir, "out/s01/_HEAD_ahead-1/replay.json"), "utf8")).steps.length, 2);
+});
+
+test("the eval plays a session through ten compactions in each arm and prints answers, waiting, tokens and dollars", () => {
+  const dir = mkdtempSync(join(tmpdir(), "deep-compact-eval-"));
+  longSession(join(dir, "sessions"), 80);
+  const arms = "full,recent,pi,v0.3,now,ahead,pi-tuck";
+  // A stand-in for another writer that uses no model.
+  // Like pi-tuck it steps aside where the settings turn compaction off.
+  writeFileSync(join(dir, "tuck.mjs"), 'export default (pi) => pi.on("session_before_compact", ({ preparation }) => preparation.settings.enabled && ({ compaction: { summary: "TUCKED FACT decision f0 is v0.", firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: 1 } }));');
+  const args = ["--arms", arms, "--pi-tuck", join(dir, "tuck.mjs"), "--out", join(dir, "out"), "--window", "60000", "--keep-recent", "1000", "--pace", "0.2", "--jobs", "6"];
+  const plan = run([...args, "--plan"], dir);
+  assert.equal(plan.status, 0, plan.stderr);
+  assert.match(plan.stdout, /1 sessions, 10 compactions each, questions after 1, 3, 10/);
+  assert.match(plan.stdout, /Roughly \$0 in all/);
+  assert.ok(!readdirSync(dir).includes("out"));
+
+  const { status, stdout, stderr } = run(args, dir);
+  assert.equal(status, 0, stdout + stderr);
+  assert.doesNotMatch(stdout, /left out|error of an extension/);
+  const replay = (arm) => JSON.parse(readFileSync(join(dir, "out/s01", `${arm}-1`, "replay.json"), "utf8")).steps;
+  for (const arm of ["recent", "pi", "v0.3", "now", "pi-tuck"]) assert.deepEqual(replay(arm).map(({ by, count, failure }) => [by, count, failure]), Array(10).fill(["command", 1, undefined]), arm);
+  assert.ok(replay("full").every(({ count }) => count === 0));
+  // Beside the agent the summary is there at the end of a turn, and nobody waits.
+  assert.ok(replay("ahead").filter(({ by, wait }) => by === "end of a turn" && wait === 0).length >= 8, JSON.stringify(replay("ahead").map(({ by, wait }) => [by, wait])));
+  const row = (title, arm) => { const lines = stdout.slice(stdout.indexOf(title)).split("\n"); return lines.find((line) => line.startsWith(`${arm} `)).trim().split(/\s{2,}/).slice(1); };
+  const answers = (arm) => row("Answers, in %", arm);
+  assert.equal(answers("full")[0], "100");
+  assert.ok(Number(answers("recent")[0]) < 30 && Number(answers("now")[0]) > Number(answers("recent")[0]));
+  assert.ok(Number(answers("pi-tuck")[0]) < 50);
+  assert.match(stdout, /5 and more/);
+  assert.ok(Number(row("What one compaction costs", "now")[1]) > 0 && Number(row("What one compaction costs", "pi-tuck")[5]) === 0);
+  assert.ok(Number(row("What the agent reads", "full")[3]) > Number(row("What the agent reads", "now")[3]));
+  assert.match(stdout, /ahead against now: seconds of waiting -/);
+  assert.match(readFileSync(join(dir, "out/report.txt"), "utf8"), /1 sessions, \d+ questions/);
+  // An arm whose extension leaves the summary to pi is left out, since its numbers would be pi's.
+  writeFileSync(join(dir, "silent.mjs"), "export default () => {};");
+  const silent = run(["--arms", "pi,pi-tuck", "--pi-tuck", join(dir, "silent.mjs"), "--out", join(dir, "silent"), "--window", "60000", "--keep-recent", "1000"], dir);
+  assert.match(silent.stdout, /pi-tuck-1 is left out: pi wrote a summary of its own/);
+  // A second run takes everything from the disk.
+  const again = run(args, dir);
+  assert.equal(again.status, 0, again.stderr);
+  assert.match(again.stdout, /For questions and grades in this run: \$0\.00/);
+});
