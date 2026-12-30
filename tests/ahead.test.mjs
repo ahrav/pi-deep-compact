@@ -175,14 +175,96 @@ test("where the cache does not hold the conversation, a stretch goes out by itse
   assert.equal(forced.requests[0].context.messages[0].content, "ANOTHER PROMPT");
 });
 
-test("an answer that goes on with the work is no note, and it is no stop either", async () => {
-  for (const turn of ["Continuing with the next file now.", { stopReason: "toolUse", content: [{ type: "toolCall", id: "t", name: "bash", arguments: {} }] }]) {
-    const w = world({}, (_, request) => (isLive(request) ? turn : answer(_, request)));
+test("an answer that calls a tool goes on with the work: it is no note, and it is no stop either", async () => {
+  const turn = { stopReason: "toolUse", content: [{ type: "toolCall", id: "t", name: "bash", arguments: {} }] };
+  const w = world({}, (_, request) => (isLive(request) ? turn : answer(_, request)));
+  await fill(w, SHORT);
+  assert.deepEqual(w.requests.map(isLive), [true, false]);
+  assert.deepEqual((await w.turn(round("D"), 335_000)).entries[0].details.parts, [NOTE("A")]);
+  assert.deepEqual(w.customs("compaction-cap"), []);
+});
+
+test("a short answer with no heading may decline in any words, so its stretch is sent once and the session stops asking", async () => {
+  for (const text of ["This falls outside what I am permitted to help with.", "I must stop here. This request is not something I will assist with.", "Continuing with the next file now."]) {
+    const w = world({}, () => text);
     await fill(w, SHORT);
-    assert.deepEqual(w.requests.map(isLive), [true, false]);
-    assert.deepEqual((await w.turn(round("D"), 335_000)).entries[0].details.parts, [NOTE("A")]);
-    assert.deepEqual(w.customs("compaction-cap"), []);
+    await w.turn(round("D"), 335_000);
+    assert.deepEqual(w.requests.map(isLive), [true], text);
+    assert.deepEqual(w.customs("compaction-cap").map(({ stop, kind }) => [stop, kind]), [[true, "doubt"]]);
+    const { compaction } = await w.compact();
+    assert.throws(() => compaction.summary, /is not sent again/);
+    assert.equal(w.requests.length, 1);
   }
+});
+
+const STOPPED = { ...assistant(""), stopReason: "error", errorMessage: "Provider stopped with: content_filtered", rawStopReason: "content_filtered" };
+
+test("behind a turn that the provider stopped, the work beside the agent sends nothing more and puts nothing in place", async () => {
+  // How the requests end that were out as the turn stopped. Each of these sent its stretch once more by itself.
+  const faults = [/stopped a turn that no answer follows/, []];
+  for (const [late, [says, marks]] of [
+    [{ stopReason: "error", errorMessage: "ValidationException: bad request" }, faults], [`## Goal\n${"x".repeat(20)}`, faults], [NOTE("late"), faults],
+    // A short text may be a stop of its own, so it closes the summaries of the session.
+    ["Going on with the next file.", [/is not sent again/, [[true, "doubt"]]]],
+  ]) {
+    const open = [];
+    const w = world({}, (_, request) => new Promise((done) => open.push(() => done(isLive(request) ? late : answer(_, request)))));
+    await fill(w);
+    assert.deepEqual(w.requests.map(isLive), [true, true, true]);
+    await w.turn([STOPPED], 326_000, { outcome: "error" });
+    open.splice(0).forEach((end) => end());
+    await settle();
+    await w.turn([user("go on"), STOPPED], 327_000, { outcome: "error" });
+    assert.equal(w.requests.length, 3);
+    const { compaction } = await w.compact();
+    assert.throws(() => compaction.summary, says);
+    assert.equal(w.requests.length, 3);
+    assert.deepEqual(w.customs("compaction-cap").map(({ stop, kind }) => [stop, kind]), marks);
+  }
+});
+
+test("a stopped turn bars a request that is about to go out, ahead of the end of that turn", async () => {
+  const open = [];
+  const w = world({}, (_, request) => new Promise((done) => open.push(() => done(isLive(request) ? { stopReason: "error", errorMessage: "ValidationException: bad request" } : answer(_, request)))));
+  await fill(w);
+  // The session holds the stopped message, and the event of the turn's end has not come yet.
+  w.manager.appendMessage(STOPPED);
+  open.splice(0).forEach((end) => end());
+  await settle();
+  assert.equal(w.requests.length, 3);
+});
+
+test("the end of a turn that the provider stopped ends the requests that are out", async () => {
+  const signals = [];
+  const w = world({}, (_index, _request, signal) => { signals.push(signal); return new Promise(() => {}); });
+  await fill(w);
+  assert.deepEqual(signals.map(({ aborted }) => aborted), [false, false, false]);
+  await w.turn([STOPPED], 326_000, { outcome: "error" });
+  assert.deepEqual(signals.map(({ aborted }) => aborted), [true, true, true]);
+});
+
+test("a summary that is ready as the provider stops a turn is not put in place, and its cost is recorded", async () => {
+  for (const next of ["turn", "compaction"]) {
+    const w = world({}, answer);
+    await fill(w, SHORT);
+    const sent = w.requests.length;
+    assert.ok(sent > 0);
+    if (next === "turn") assert.equal(await w.turn([user("D"), STOPPED], 335_000, { outcome: "error" }), undefined);
+    else for (const message of [user("D"), STOPPED]) w.manager.appendMessage(message);
+    const { compaction } = await w.compact();
+    assert.throws(() => compaction.summary, /stopped a turn that no answer follows/, next);
+    assert.equal(w.requests.length, sent);
+    assert.equal(w.paid.length, 1);
+  }
+});
+
+test("an answer behind a stopped turn lets the work begin again", async () => {
+  const w = world({}, answer);
+  await fill(w, SHORT.slice(0, 2), 60_000);
+  await w.turn([user("C"), STOPPED], 325_000, { outcome: "error" });
+  assert.equal(w.requests.length, 0);
+  await w.turn(round("D"), 326_000);
+  assert.ok(w.requests.length > 0);
 });
 
 test("a stop beside the agent leaves its mark, and nothing of the session goes out behind it", async () => {

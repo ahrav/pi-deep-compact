@@ -2,6 +2,8 @@
 // appends the request to SCRIPTED_LOG. A request whose prompt holds SCRIPTED_FAIL ends with an error. With
 // SCRIPTED_WRITER it takes notes by rule: it fills the length that it is given. With SCRIPTED_EVAL it also plays the models of
 // evals/run.mjs, see `evaluate`. With SCRIPTED_WINDOW its usage follows the size of the request, so that pi compacts by itself.
+// The provider stops a turn of the agent whose last message holds SCRIPTED_STOP. With SCRIPTED_LATE each note that stands
+// behind the agent's conversation ends on an ordinary fault, that many milliseconds after its request.
 import { appendFileSync } from "node:fs";
 import { createAssistantMessageEventStream, getCurrentTools } from "@earendil-works/pi-ai";
 
@@ -95,13 +97,18 @@ export default function (pi) {
       const content = call ? [{ type: "toolCall", id: `call-${++count}`, ...call }] : [{ type: "text", text }];
       const message = { role: "assistant", content, api: "scripted", provider: "scripted", model: model.id, usage, stopReason: fail ? "error" : call ? "toolUse" : "stop", timestamp: Date.now(), ...(fail ? { errorMessage: bare ? "Validation error: The toolConfig field must be defined when using toolUse and toolResult content blocks." : process.env.SCRIPTED_ERROR || "ValidationException: scripted refusal" } : {}) };
       const stream = createAssistantMessageEventStream();
+      const failed = (errorMessage, more = {}) => ({ ...message, content: [], stopReason: "error", errorMessage, ...more });
       const run = async () => {
-        let end = message;
+        let end = kind === "agent" && process.env.SCRIPTED_STOP && last.includes(process.env.SCRIPTED_STOP) ? failed("Provider stopped with: content_filtered", { rawStopReason: "content_filtered" }) : message;
         try {
           await options?.onPayload?.({ system, messages: context.messages.filter((m) => m.role !== "system").map((m) => ({ role: m.role, content: m.content })) }, model);
           if (process.env.SCRIPTED_LOG) appendFileSync(process.env.SCRIPTED_LOG, `${JSON.stringify({ kind, size, prompt: process.env.SCRIPTED_WRITER ? last.slice(-200) : prompt, system: process.env.SCRIPTED_WRITER ? "" : system, reasoning: options?.reasoning })}\n`);
         } catch (error) {
-          end = { ...message, content: [], stopReason: "error", errorMessage: error.message };
+          end = failed(error.message);
+        }
+        if (process.env.SCRIPTED_LATE && kind === "live") {
+          await new Promise((next) => setTimeout(next, Number(process.env.SCRIPTED_LATE)));
+          end = failed("ValidationException: bad request");
         }
         stream.push({ type: "start", partial: end });
         stream.push(end.stopReason === "error" ? { type: "error", reason: "error", error: end } : { type: "done", reason: end.stopReason, message: end });

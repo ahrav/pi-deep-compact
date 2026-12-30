@@ -92,6 +92,7 @@ interface Job {
   threshold: number;
   of: { provider: string; model: string };
   stop: AbortController;
+  gate: Gate;
   result: Promise<Compaction | undefined>;
   /** The summary, from the moment it is ready. */
   ready?: Compaction;
@@ -125,6 +126,13 @@ export function workAhead(pi: ExtensionAPI, host: Host) {
     era++;
     drop();
   };
+  /** Ends the work where the provider stopped the last turn or a summary of the session: the requests that are out, and a summary that is ready. */
+  const ended = (own: Job): boolean => {
+    if (own.gate.barred() === undefined) return false;
+    paid(own.of, own.ready);
+    stop();
+    return true;
+  };
   /** The next stretch of the session has notes and failures of its own. */
   const reset = () => {
     stop();
@@ -142,7 +150,7 @@ export function workAhead(pi: ExtensionAPI, host: Host) {
     const sessionId = ctx.sessionManager.getSessionId();
     const registry = ctx.modelRegistry;
     const thinkingBudgets = settings.getThinkingBudgets();
-    const send = sender({ stream: (requested, context, options) => registry.streamSimple(requested, context, options), stay: gate.stay, bar: gate.bar, beside: true, inTurn: true });
+    const send = sender({ stream: (requested, context, options) => registry.streamSimple(requested, context, options), stay: gate.stay, bar: gate.bar, beside: true });
     // An extension can replace the prompt for a run. The session keeps the one from before, and the payload tells which was sent.
     const head = getCurrentSystemMessage(said);
     const replaced: Words[] = [{ role: "system", content: forced, ...(head?.toolsAdded && { toolsAdded: head.toolsAdded }), timestamp: head?.timestamp ?? 0 }, ...said.filter(({ role }) => role !== "system")];
@@ -184,9 +192,11 @@ export function workAhead(pi: ExtensionAPI, host: Host) {
     const model = host.writer(ctx);
     const span = spanOf(event.context.contextEntries, keepRecentTokens);
     if (!model || !span || span.messages.length === 0) return;
-    const branch: SessionEntry[] = ctx.sessionManager.getBranch();
+    // A reload meanwhile takes `ctx` away, and the session stays the same.
+    const { sessionManager } = ctx;
+    const branch: SessionEntry[] = sessionManager.getBranch();
     const now = era;
-    const gate = await openGate(pi, ctx, branch, { tokens, patient: true });
+    const gate = await openGate(pi, ctx, branch, { tokens, patient: true, turns: () => sessionManager.getBranch() });
     if (gate.refusal !== undefined || now !== era) return;
 
     const summary = event.context.contextEntries.find(({ sourceEntry, messages }) => sourceEntry.type === "compaction" && messages.length > 0)?.sourceEntry;
@@ -199,7 +209,7 @@ export function workAhead(pi: ExtensionAPI, host: Host) {
     // A note that comes behind the next compaction goes into this list and not into the new one.
     const found = notes;
     const own: Job = {
-      firstKeptEntryId: span.firstKeptEntryId, key: keyOf(span.messages, ""), threshold, of: { provider: model.provider, model: model.id }, stop: controller,
+      firstKeptEntryId: span.firstKeptEntryId, key: keyOf(span.messages, ""), threshold, of: { provider: model.provider, model: model.id }, stop: controller, gate,
       result: host.compose({ preparation, branchEntries: branch }, ctx, gate, { live, held: [...heldOn(branch), ...found], onNote: (note) => found.push(note), signal: controller.signal }, true).then(
         (out) => {
           // One that is not wanted any more has its cost all the same.
@@ -224,6 +234,7 @@ export function workAhead(pi: ExtensionAPI, host: Host) {
 
   const onTurnEnd = (event: TurnEndEvent, ctx: ExtensionContext) => {
     if (event.outcome === "aborted") return stop();
+    if (job && ended(job)) return undefined;
     if (event.outcome !== "completed" || host.elsewhere(ctx)) return undefined;
     const usage: ContextUsage | undefined = ctx.getContextUsage();
     if (!usage?.tokens || !ctx.model) return undefined;
@@ -270,6 +281,7 @@ export function workAhead(pi: ExtensionAPI, host: Host) {
         drop();
         return undefined;
       }
+      if (ended(own)) return undefined;
       if (!own.ready) onWait();
       const gone = new Promise<undefined>((resolve) => signal.addEventListener("abort", () => resolve(undefined), { once: true }));
       const out = signal.aborted ? undefined : await Promise.race([own.result, gone]);

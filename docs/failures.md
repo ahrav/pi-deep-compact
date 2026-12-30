@@ -30,7 +30,8 @@ These count as a stop:
 - an error that `stopped(message)` in `~/.pi/agent/extensions/model-fallback.ts` recognizes. If that file exists and fails to
   load, every error counts as a stop
 
-If a provider stopped a turn of the agent, compaction pauses until a later turn has an answer. To continue, go back to before that
+If a provider stopped a turn of the agent, compaction pauses until a later turn has an answer. A summary that is being written at
+that moment ends, and one that is ready is not used. To continue, go back to before that
 turn with `/tree` and take no branch summary, or start a new session.
 
 `~/.pi/agent/deep-compact-stops.txt` lists the stopped sessions by the id of their first entry.

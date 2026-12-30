@@ -78,7 +78,7 @@ const LOAD_MS = 10_000;
  * file or that test STOP stands alone. Where the file does not load or its test throws, nobody can say what an error
  * was, so each one counts as a stop where stops stay.
  */
-async function wider(agentDir: string, stays: () => boolean): Promise<Reads> {
+export async function wider(agentDir: string, stays: () => boolean): Promise<Reads> {
   const file = join(agentDir, "extensions/model-fallback.ts");
   const doubt: Reads = ({ stopReason }) => (stopReason === "error" && stays() ? "doubt" : undefined);
   if (!existsSync(file)) return () => undefined;
@@ -134,9 +134,8 @@ function stopOf(answer: AssistantMessage, text: string, reads: Reads, refused: b
  * A fault, an abort or a full context behind the stop is no answer, so the turns before it are read too.
  * A doubt that the host's own test reads as a stop is `closed`, and counts under every setting.
  */
-export async function turnStopped(entries: readonly { type: string; message?: unknown }[], stays: () => boolean): Promise<Kind | undefined> {
+export function turnStopped(entries: readonly { type: string; message?: unknown }[], reads: Reads): Kind | undefined {
   const turns = entries.flatMap(({ type, message }) => (type === "message" && (message as AssistantMessage).role === "assistant" ? [message as AssistantMessage] : []));
-  const reads = await wider(getAgentDir(), stays);
   let found: Kind | undefined;
   for (const turn of turns.reverse()) {
     if (turn.stopReason === "error" && isContextOverflow(turn)) continue;
@@ -305,12 +304,8 @@ export interface SenderOptions {
    * no response at all.
    */
   beside?: boolean;
-  /** The request stands behind the conversation of the agent, so a short answer can be a turn of it. It is in doubt only where it declines. */
-  inTurn?: boolean;
 }
 
-/** What a model writes when it declines in words. */
-const DECLINES = /\b(?:can(?:'|’|no|)t|won(?:'|’)t|unable|not able|sorry|declin\w*|refuse\w*)\b/i;
 /** The api of pi's adapter that sends through the AWS client. */
 const AWS_API = "bedrock-converse-stream";
 
@@ -327,7 +322,7 @@ const AWS_API = "bedrock-converse-stream";
  *
  * Behind an abort the answer is what the model had written by then.
  */
-export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_000, beside = false, inTurn = false }: SenderOptions): Stream {
+export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_000, beside = false }: SenderOptions): Stream {
   let test: Promise<Reads> | undefined;
   const stays = () => (typeof stay === "function" ? stay() : stay);
   const stoppedBy = (answer: AssistantMessage, kind: Kind) => new Stopped(`the provider stopped the summary (${errorText(answer) ?? answer.rawStopReason ?? "the model declined"})`, kind);
@@ -399,7 +394,7 @@ export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_0
         // The abort was this sender's own, and the answer holds the error of the provider.
         const answer = ended.stopReason === "aborted" && own.signal.aborted && !signal.aborted ? { ...ended, stopReason: "error" as const } : ended;
         const text = textOf(answer);
-        const stop = stopOf(answer, inTurn && !DECLINES.test(text) ? "" : text, reads, refused);
+        const stop = stopOf(answer, text, reads, refused);
         if (!stop && !signal.aborted && answer.stopReason === "stop" && text) return running;
         // A stop can come beside an abort, and it counts there too.
         ends.push({ answer, text, refused, stop });

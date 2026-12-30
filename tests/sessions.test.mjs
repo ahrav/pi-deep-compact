@@ -74,3 +74,14 @@ test("pi compacts by itself ten times and more, and the summary is there without
   assert.ok(Math.max(...requests.filter(({ kind }) => kind === "agent").map(({ size }) => size)) < 160_000);
   assert.ok(compactions.every(({ fromHook, tokensBefore }) => fromHook && tokensBefore < 160_000), compactions.map(({ tokensBefore }) => tokensBefore).join(" "));
 });
+
+test("behind a turn that the provider stopped a real pi sends no note, and it puts no summary in place", async () => {
+  // Past 120,000 tokens the notes begin. They are still out as the provider stops the turn behind that, and they end on a fault.
+  const commands = [...Array.from({ length: 8 }, (_, i) => say(i + 1, "go on", 60_000)), ...[9, 10, 11].map((round) => say(round, "STOP HERE", 23)), { type: "compact" }];
+  const { failed, compactions, requests } = await session(commands, { config: {}, settings: { compaction: { reserveTokens: 40_000 } }, env: { SCRIPTED_PACE: "300", SCRIPTED_LATE: "450", SCRIPTED_STOP: "STOP HERE" } });
+  const stopped = requests.findIndex(({ kind, prompt }) => kind === "agent" && prompt.includes("STOP HERE"));
+  assert.ok(requests.slice(0, stopped).some(({ kind }) => kind === "live"), "the notes were out ahead of the stop");
+  assert.deepEqual(requests.slice(stopped).map(({ kind }) => kind), ["agent", "agent", "agent"]);
+  assert.match(failed.join(), /stopped a turn that no answer follows/);
+  assert.equal(compactions.length, 0);
+});
