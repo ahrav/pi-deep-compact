@@ -9,6 +9,7 @@ and the next try asks only for the missing ones. Pi tries again when the context
 | A segment is too long for the model | Tries the next model with room. If there is none, sends the segment once more at half its size |
 | A provider stops the request because of its content | Sends it once. See [provider stops](#provider-stops) |
 | You cancel | Writes no summary |
+| Two compactions are asked for in the same instant | The first one writes. The other one ends with an error and sends nothing |
 
 A failure while the agent works is tried once more. After that, pi's own compaction time decides.
 

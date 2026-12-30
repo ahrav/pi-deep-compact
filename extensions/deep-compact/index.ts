@@ -138,8 +138,6 @@ export default function deepCompact(pi: ExtensionAPI): void {
   }
 
   const write = async (event: SessionBeforeCompactEvent, ctx: ExtensionContext) => {
-    // No answer from here leaves the one of eidnara standing, whichever of the two pi asks first.
-    if (eidnaraFolds({ reason: event.reason, ctx })) return;
     const { branchEntries, signal, customInstructions: focus } = event;
     const status = (text: string | undefined) => {
       try {
@@ -173,12 +171,39 @@ export default function deepCompact(pi: ExtensionAPI): void {
       status(undefined);
     }
   };
+  /** The compaction that is being written, from pi's question to the answer. */
+  let running: { ended: Promise<void>; stop: AbortController } | undefined;
+  /**
+   * Behind the compaction that is at work a second one writes nothing: it would send the same messages, also those that a
+   * provider stopped meanwhile. pi lets both through where they are asked for in the same instant. It has one controller for the
+   * two, so an abort reaches the later one alone, and the one that ends first takes that controller from the other.
+   */
+  const behind = async ({ ended, stop }: NonNullable<typeof running>, signal: AbortSignal) => {
+    const abort = () => stop.abort();
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    await ended;
+    signal.removeEventListener("abort", abort);
+    return signal.aborted ? { cancel: true } : failed("another compaction of this session was at work, so this one wrote nothing.");
+  };
   // A throw here would let pi write a summary of its own.
   pi.on("session_before_compact", async (event, ctx) => {
+    const stop = new AbortController();
+    const signal = AbortSignal.any([event.signal, stop.signal]);
+    let end: (() => void) | undefined;
     try {
-      return await write(event, ctx);
+      // No answer from here leaves the one of eidnara standing, whichever of the two pi asks first.
+      if (eidnaraFolds({ reason: event.reason, ctx })) return;
+      if (running) return await behind(running, event.signal);
+      running = { ended: new Promise((resolve) => { end = resolve; }), stop };
+      return await write({ ...event, signal }, ctx);
     } catch (error) {
       return event.signal.aborted ? { cancel: true } : failed(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (end) {
+        running = undefined;
+        end();
+      }
     }
   });
 }

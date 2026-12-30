@@ -345,6 +345,59 @@ test("a list of stopped sessions that does not read for a while bars the send an
   assert.match(fails(await s.run({ ...at(1_000), branchEntries })), /not sent again/);
 });
 
+test("a second compaction sends nothing while the first one is at work, and ends behind it", async () => {
+  for (const [end, first] of [[SUMMARY, ({ compaction }) => assert.equal(compaction.summary, SUMMARY)], [stopped, (out) => assert.match(fails(out), /provider stopped the summary/)]]) {
+    let open;
+    const s = setup((n) => (n === 0 ? new Promise((done) => { open = () => done(end); }) : SUMMARY));
+    const order = [];
+    const one = s.run().then((out) => { order.push("first"); return out; });
+    const others = [1, 2].map(() => s.run().then((out) => { order.push("other"); return out; }));
+    while (!open) await new Promise((next) => setImmediate(next));
+    assert.equal(s.requests.length, 1);
+    open();
+    first(await one);
+    for (const other of others) assert.match(fails(await other), /another compaction of this session was at work/);
+    assert.deepEqual(order, ["first", "other", "other"]);
+    assert.equal(s.requests.length, 1);
+  }
+});
+
+test("behind the end of a compaction, or its failure, the next one writes again", async () => {
+  const s = setup([{ stopReason: "error", errorMessage: "ValidationException: bad request" }, SUMMARY]);
+  fails(await s.run());
+  assert.equal((await s.run()).compaction.summary, SUMMARY);
+  assert.equal(s.requests.length, 2);
+});
+
+test("an abort that reaches the second compaction alone ends the first one too", async () => {
+  const s = setup(() => new Promise(() => {}));
+  const abort = new AbortController();
+  const both = [s.run(), s.run({ signal: abort.signal })];
+  while (s.requests.length === 0) await new Promise((next) => setImmediate(next));
+  abort.abort();
+  assert.deepEqual(await Promise.all(both), [{ cancel: true }, { cancel: true }]);
+  assert.equal(s.requests.length, 1);
+  assert.ok(s.requests[0].options.signal.aborted);
+  // One that comes with its abort does the same.
+  const late = setup(() => new Promise(() => {}));
+  assert.deepEqual(await Promise.all([late.run(), late.run({ signal: AbortSignal.abort() })]), [{ cancel: true }, { cancel: true }]);
+});
+
+test("a compaction that eidnara answers is left to it beside one that is at work here, and lets no other one in", async () => {
+  let open;
+  const s = setup(() => new Promise((done) => { open = () => done(SUMMARY); }));
+  s.asks["eidnara:folds"] = (ask) => { ask.yes = ask.reason === "threshold"; };
+  const first = s.run();
+  while (!open) await new Promise((next) => setImmediate(next));
+  assert.equal(await s.run({ reason: "threshold" }), undefined);
+  const third = s.run();
+  await new Promise((next) => setImmediate(next));
+  open();
+  assert.equal((await first).compaction.summary, SUMMARY);
+  assert.match(fails(await third), /another compaction of this session was at work/);
+  assert.equal(s.requests.length, 1);
+});
+
 test("a cancel in the wait behind a stop leaves the mark once stops stay", async () => {
   resend();
   const controller = new AbortController();
