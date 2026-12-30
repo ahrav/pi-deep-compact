@@ -4,10 +4,11 @@
 // questions from the full history, a second model checks them, the agent model answers from each compacted context,
 // and the second model grades the answers without the arms' names. The output holds text of your sessions.
 import { AsyncLocalStorage } from "node:async_hooks";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
+import { isContextOverflow } from "@earendil-works/pi-ai";
 import { buildSessionProjection, convertToLlm, compact, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { foldCompaction } from "../extensions/deep-compact/fold.ts";
 import { DEFAULT_CONFIG } from "../extensions/deep-compact/config.ts";
@@ -32,23 +33,34 @@ const models = { writer: model(args.writer), agent: model(args.agent), grader: m
 
 // The AWS client repeats a call that ends with a server error, a provider's refusal in such words too.
 process.env.AWS_MAX_ATTEMPTS = "1";
-const REFUSED = "refusal: a provider stopped a request, so this run sends nothing more";
-let refused = false;
-/** The session whose requests go out. */
+/** The session files of which a provider refused a request. No later run with this --out sends a request of one. */
+const REFUSED = join(args.out, "refused.txt");
 const current = new AsyncLocalStorage();
-/** Sends each request of the eval. A refusal is an error, also where pi hands it on as an answer, and no request goes out behind it. */
+/** Ends the process, so that no request goes out behind the refusal: none that is waiting, and no repeat by pi. */
+function endRun(file, doubt) {
+  let next = doubt ? "It may have been a fault, so the next run tries this session again." : "The next run leaves this session out and goes on with the others.";
+  try {
+    if (!doubt) appendFileSync(REFUSED, `${file}\n`);
+  } catch (error) {
+    next = `${REFUSED} could not be written (${error.message}). Take this session out of --sessions, or the next run sends the request again.`;
+  }
+  console.error(`A provider refused a request of ${file}, and the run ends here. ${next}`);
+  process.exit(3);
+}
+/** The kind of a provider's stop. The test of the extension passes over an answer that names the context window too. */
+const stopOf = async (answer) => (await turnStopped([{ type: "message", message: answer }], () => false)) ?? (isContextOverflow(answer) && /content.?filter|polic|safeguard|refus/i.test(answer.errorMessage) ? "closed" : undefined);
+// The first call loads a file of the host. No refusal has to wait for that.
+await stopOf({ role: "assistant", content: [], stopReason: "error", errorMessage: "none" });
+/** Sends each request of the eval, those of pi's own summaries too. */
 const stream = (m, context, options = {}) => {
-  let own = false;
-  const raw = refused ? undefined : runtime.streamSimple(m, context, { ...options, onProviderStreamEvent: (event, model) => { own ||= refuses(event); return options.onProviderStreamEvent?.(event, model); } });
-  const result = async () => {
-    const answer = await raw?.result();
-    if (answer && !own && !(await turnStopped([{ type: "message", message: answer }], () => false))) return answer;
-    // The next run leaves this session out.
-    if (answer) writeFileSync(join(args.out, current.getStore(), "refused"), "");
-    refused = true;
-    return { role: "assistant", content: [], stopReason: "error", errorMessage: REFUSED };
+  const file = current.getStore();
+  const raw = runtime.streamSimple(m, context, { ...options, onProviderStreamEvent: (event, model) => (refuses(event) ? endRun(file) : options.onProviderStreamEvent?.(event, model)) });
+  const result = raw.result.bind(raw);
+  raw.result = async () => {
+    const answer = await result(), stop = await stopOf(answer);
+    return stop ? endRun(file, stop === "doubt") : answer;
   };
-  return { async *[Symbol.asyncIterator]() { if (raw) yield* raw; }, result };
+  return raw;
 };
 const log = (...parts) => console.log(new Date().toISOString().slice(11, 19), ...parts);
 
@@ -56,7 +68,7 @@ async function ask(m, system, blocks, { reasoning = "medium", session } = {}) {
   for (let attempt = 0; ; attempt++) {
     const answer = await stream(m, { systemPrompt: system, messages: [{ role: "user", content: blocks.map((text) => ({ type: "text", text })), timestamp: Date.now() }] }, { reasoning, sessionId: session, cacheRetention: session ? "short" : "none" }).result();
     if (answer.stopReason === "stop") return answer.content.map((b) => (b.type === "text" ? b.text : "")).join("");
-    if (attempt === 6 || answer.errorMessage === REFUSED || /too long|validation/i.test(answer.errorMessage ?? "")) throw new Error(`${answer.stopReason}: ${answer.errorMessage}`);
+    if (attempt === 6 || /too long|validation/i.test(answer.errorMessage ?? "")) throw new Error(`${answer.stopReason}: ${answer.errorMessage}`);
     await new Promise((done) => setTimeout(done, 4_000 * 2 ** attempt));
   }
 }
@@ -124,7 +136,7 @@ const AGENT = "You are the coding agent of the session below, resuming it at its
 async function evaluate({ id, file, before, after, preparation }) {
   const dir = join(args.out, id);
   mkdirSync(dir, { recursive: true });
-  if (existsSync(join(dir, "refused"))) throw new Error("a provider refused a request of this session in an earlier run");
+  if (existsSync(REFUSED) && readFileSync(REFUSED, "utf8").split("\n").includes(basename(file))) throw new Error("a provider refused a request of this session in an earlier run");
   const all = visible(before), recent = visible(before.slice(before.findIndex((e) => e.id === preparation.firstKeptEntryId)));
   const firstKept = all.length - recent.length + 1, history = render(all), tail = render(recent, firstKept);
   const contexts = { full: history, recent: tail };
@@ -164,7 +176,7 @@ async function evaluate({ id, file, before, after, preparation }) {
   });
   log(id, items.questions.length, "questions", items.constraints.length, "constraints");
 }
-await pool(sessions, 3, (s) => current.run(s.id, () => evaluate(s)).catch((error) => log(s.id, "excluded:", error.message)));
+await pool(sessions, 3, (s) => current.run(basename(s.file), () => evaluate(s)).catch((error) => log(s.id, "excluded:", error.message)));
 
 const mean = (list) => list.reduce((a, b) => a + b, 0) / list.length, family = (arm) => arm.replace(/-\d+$/, "");
 const done = sessions.map((s) => join(args.out, s.id, "grades.json")).filter(existsSync).map(readJson);

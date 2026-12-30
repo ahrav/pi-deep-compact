@@ -60,8 +60,9 @@ The eval takes sessions that passed 600,000 tokens before their first compaction
 in the first test above. `--min-context`, `--writer`, `--agent`, and `--grader` change the sessions and the models. The
 output holds text of your sessions. One session cost about $40 in model calls in our runs.
 
-Behind a refusal by a provider the run sends nothing more. The next run leaves the session of that request out and goes on with the
-others.
+If a provider refuses a request, the run ends at once with status 3 and prints no figures. Start it again: it leaves the session of that
+request out and goes on with the others. An error that may be a refusal, such as a rate limit that says `blocked`, ends the run too, and
+the next one tries that session again.
 
 The eval compacts each session once. The test under [Writing ahead](#writing-ahead) used another program, which replays several
 compactions. It is not finished and stands on the branch `the-eval-over-several-compactions`.
