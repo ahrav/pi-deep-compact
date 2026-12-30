@@ -74,3 +74,15 @@ test("pi compacts by itself ten times and more, and the summary is there without
   assert.ok(Math.max(...requests.filter(({ kind }) => kind === "agent").map(({ size }) => size)) < 160_000);
   assert.ok(compactions.every(({ fromHook, tokensBefore }) => fromHook && tokensBefore < 160_000), compactions.map(({ tokensBefore }) => tokensBefore).join(" "));
 });
+
+test("a refusal that pi keeps as a good answer lets no summary out, and a later answer does", async () => {
+  const ask = (rounds) => session([...Array.from({ length: 3 }, (_, i) => say(i + 1, "go on", 60_000)), say(4, "REFUSE HERE", 23), ...rounds, { type: "compact" }], { config: {}, settings: { compaction: { keepRecentTokens: 1 } }, env: { SCRIPTED_REFUSAL: "REFUSE HERE" } });
+  const stopped = await ask([]);
+  assert.match(stopped.failed.join(), /stopped a turn that no answer follows/);
+  assert.deepEqual(stopped.requests.map(({ kind }) => kind), ["agent", "agent", "agent", "agent"]);
+  assert.equal(stopped.compactions.length, 0);
+  assert.equal(stopped.entries.filter(({ customType }) => customType === "deep-compact-refused").length, 1);
+  const answered = await ask([say(5, "go on", 23)]);
+  assert.deepEqual(answered.failed, []);
+  assert.equal(answered.compactions.length, 1);
+});

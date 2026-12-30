@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -75,7 +75,7 @@ const NOTE = (label) => `## Goal\n- notes on ${label}\n\n## Progress\n- done`;
 const answer = (_, request) => NOTE(stretchOf(request));
 
 test("with the switch off no handler runs at a turn", () => {
-  assert.deepEqual(Object.keys(world({ ahead: false }, answer).handlers), ["session_before_compact"]);
+  assert.deepEqual(Object.keys(world({ ahead: false }, answer).handlers), ["provider_stream_event", "session_before_compact"]);
 });
 
 /** Plays rounds up to LAST tokens. The threshold is 360,000 tokens, and the work begins 40,000 ahead of it. */
@@ -175,13 +175,27 @@ test("where the cache does not hold the conversation, a stretch goes out by itse
   assert.equal(forced.requests[0].context.messages[0].content, "ANOTHER PROMPT");
 });
 
-test("an answer that goes on with the work is no note, and it is no stop either", async () => {
-  for (const turn of ["Continuing with the next file now.", { stopReason: "toolUse", content: [{ type: "toolCall", id: "t", name: "bash", arguments: {} }] }]) {
-    const w = world({}, (_, request) => (isLive(request) ? turn : answer(_, request)));
+test("an answer that calls a tool goes on with the work: it is no note, and it is no stop either", async () => {
+  const turn = { stopReason: "toolUse", content: [{ type: "toolCall", id: "t", name: "bash", arguments: {} }] };
+  const w = world({}, (_, request) => (isLive(request) ? turn : answer(_, request)));
+  await fill(w, SHORT);
+  assert.deepEqual(w.requests.map(isLive), [true, false]);
+  assert.deepEqual((await w.turn(round("D"), 335_000)).entries[0].details.parts, [NOTE("A")]);
+  assert.deepEqual(w.customs("compaction-cap"), []);
+});
+
+test("a short answer with no heading may decline in any words, so its stretch is sent once and the session stops asking", async () => {
+  for (const text of ["This falls outside what I am permitted to help with.", "I must stop here. This request is not something I will assist with.", "Continuing with the next file now."]) {
+    const w = world({}, () => text);
     await fill(w, SHORT);
-    assert.deepEqual(w.requests.map(isLive), [true, false]);
-    assert.deepEqual((await w.turn(round("D"), 335_000)).entries[0].details.parts, [NOTE("A")]);
-    assert.deepEqual(w.customs("compaction-cap"), []);
+    await w.turn(round("D"), 335_000);
+    assert.deepEqual(w.requests.map(isLive), [true], text);
+    assert.deepEqual(w.customs("compaction-cap").map(({ stop, kind }) => [stop, kind]), [[true, "doubt"]]);
+    const { compaction } = await w.compact();
+    assert.throws(() => compaction.summary, /is not sent again/);
+    assert.equal(w.requests.length, 1);
+    const id = w.manager.getBranch()[0].id;
+    assert.equal(readFileSync(join(process.env.PI_CODING_AGENT_DIR, "deep-compact-stops.txt"), "utf8"), `${id}\n${id} doubt\n`);
   }
 });
 

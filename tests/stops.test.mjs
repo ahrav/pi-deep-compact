@@ -460,8 +460,10 @@ test("the list of stopped sessions", () => {
   list(agent, "a"); list(agent, "b"); list(agent, undefined);
   assert.deepEqual(["a", "b", "c", "", undefined].map((id) => isListed(agent, id)).slice(0, 3), [true, true, false]);
   assert.equal(isListed(agent, undefined), false);
-  list(agent, "d", true);
+  list(agent, "d", "closed");
   assert.deepEqual([isListed(agent, "d"), isListed(agent, "d", true), isListed(agent, "a", true), isListed(agent, "c", true), isListed(agent, undefined, true)], [true, true, false, false, false]);
+  list(agent, "e", "doubt");
+  assert.deepEqual([isListed(agent, "e"), isListed(agent, "e", true)], [true, false]);
   const broken = dir();
   mkdirSync(join(broken, "deep-compact-stops.txt"));
   assert.equal(isListed(broken, "a"), true);

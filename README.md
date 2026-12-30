@@ -1,7 +1,7 @@
 # pi-deep-compact
 
 Compaction for [pi](https://pi.dev) that remembers more of a long session: your rules, the decisions and their reasons, what was
-tried, and what is still open. It writes the summary while the agent works, so you can keep going.
+tried, and what is still open.
 
 ## Install
 
@@ -23,8 +23,9 @@ An agent answered 1,011 questions about 46 real sessions from its context alone.
 limit, which cost about one point in a second test. An agent with tools looks up much of what a summary lacks, so finished work
 comes out about the same with both.
 
-Writing the summary ahead of time cut the wait from 92 seconds to zero and the cost from $3.72 to $1.71 for each compaction, with
-the same recall. That test used five sessions, compacted near 600,000 tokens with Claude Opus 5.6.
+The agent waits while the summary is written. In a test of version 0.3 on five sessions, compacted near 600,000 tokens with Claude
+Opus 5.6, that took 92 seconds on average and $3.72 for each compaction. The setting `ahead` cut it to zero seconds and $1.71 with
+about the same recall. It is off by default, since it can miss [a provider's stop](docs/settings.md#writing-ahead).
 
 [Methods and limits of these tests](docs/evaluation.md)
 
@@ -36,22 +37,21 @@ Every setting is optional. To change one, create `~/.pi/agent/deep-compact.json`
 {
   "model": "provider/model-id",
   "maxChars": 150000,
-  "ahead": true
+  "ahead": false
 }
 ```
 
 - `model` writes the summary. The default is the session's model, which also gives the cheapest requests.
 - `maxChars` limits the length of the summary.
-- `ahead` writes the summary before pi needs it. With `false`, the agent waits for it.
+- `ahead` writes the summary while the agent works. Read [what it can miss](docs/settings.md#writing-ahead) before you turn it on.
 
 [All settings](docs/settings.md)
 
 ## How it works
 
-1. Shortly before pi would compact, the extension splits the older messages into segments and takes notes on all of them at once.
-2. The requests reuse the conversation in the provider's cache, which keeps them cheap.
-3. The notes become the summary. Earlier notes stay word for word until the summary is full, and then the oldest are shortened.
-4. Recent messages stay in the context as they are.
+1. When pi compacts, the extension splits the older messages into segments and takes notes on all of them at once.
+2. The notes become the summary. Earlier notes stay word for word until the summary is full, and then the oldest are shortened.
+3. Recent messages stay in the context as they are.
 
 ## Learn more
 

@@ -75,7 +75,7 @@ export async function openGate(pi: ExtensionAPI, ctx: ExtensionContext, branch: 
       const stop = error instanceof Stopped;
       if (error instanceof Barred || (cancelled && !(stop && (error.kind !== "again" || stay())))) return;
       try {
-        if (stop) list(agentDir, origin, error.kind === "closed");
+        if (stop) list(agentDir, origin, error.kind);
       } catch {
         // The entry below holds the stop for this session.
       }

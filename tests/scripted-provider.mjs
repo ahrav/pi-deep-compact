@@ -2,6 +2,8 @@
 // appends the request to SCRIPTED_LOG. A request whose prompt holds SCRIPTED_FAIL ends with an error. With
 // SCRIPTED_WRITER it takes notes by rule: it fills the length that it is given. With SCRIPTED_EVAL it also plays the models of
 // evals/run.mjs, see `evaluate`. With SCRIPTED_WINDOW its usage follows the size of the request, so that pi compacts by itself.
+// The provider refuses a turn of the agent whose last message holds SCRIPTED_REFUSAL as the API of OpenAI can: an event of the
+// stream says so, and the words come as the text of an answer that ended well.
 import { appendFileSync } from "node:fs";
 import { createAssistantMessageEventStream, getCurrentTools } from "@earendil-works/pi-ai";
 
@@ -102,6 +104,11 @@ export default function (pi) {
           if (process.env.SCRIPTED_LOG) appendFileSync(process.env.SCRIPTED_LOG, `${JSON.stringify({ kind, size, prompt: process.env.SCRIPTED_WRITER ? last.slice(-200) : prompt, system: process.env.SCRIPTED_WRITER ? "" : system, reasoning: options?.reasoning })}\n`);
         } catch (error) {
           end = { ...message, content: [], stopReason: "error", errorMessage: error.message };
+        }
+        if (kind === "agent" && process.env.SCRIPTED_REFUSAL && last.includes(process.env.SCRIPTED_REFUSAL)) {
+          const words = "I cannot help with this example.";
+          await options?.onProviderStreamEvent?.({ type: "response.refusal.delta", delta: words }, model);
+          end = { ...message, content: [{ type: "text", text: words }], rawStopReason: "completed" };
         }
         stream.push({ type: "start", partial: end });
         stream.push(end.stopReason === "error" ? { type: "error", reason: "error", error: end } : { type: "done", reason: end.stopReason, message: end });

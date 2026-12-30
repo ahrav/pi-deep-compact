@@ -18,6 +18,8 @@
 
 ## Writing ahead
 
+This part applies with [`"ahead": true`](settings.md#writing-ahead).
+
 1. The work begins 40,000 tokens before pi's threshold, or a quarter of the threshold before it in a small window.
 2. The finished summary goes in at the end of a turn. All messages after its cut stay word for word.
 
@@ -32,7 +34,7 @@ Aborting the agent also stops this work.
 
 ## Cache
 
-A request for notes repeats the agent's last request and adds the instructions at the end. The provider can then serve almost all
+With `ahead`, a request for notes repeats the agent's last request and adds the instructions at the end. The provider can then serve almost all
 of it from its cache. The extension uses this form when all of these hold:
 
 - The new request begins with the agent's complete last request.
@@ -40,7 +42,7 @@ of it from its cache. The extension uses this form when all of these hold:
 - The provider reported cache use for it.
 - The session's model writes the summary.
 
-Otherwise each segment is sent by itself at the full input price.
+Otherwise, and without `ahead`, each segment is sent by itself at the full input price.
 
 To check your provider, clone this repository and run the probe. It makes two short model calls and costs from a few cents up to
 about 40 cents:
