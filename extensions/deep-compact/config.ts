@@ -13,12 +13,16 @@ export interface Config {
   timeLimit: number;
   /** A request that a content filter or a cyber policy alone stopped may go out again. */
   resendStopped: boolean;
+  /** The summary is written while the agent works, and the end of a turn puts it in place. */
+  ahead: boolean;
 }
 
 /** The switches of the config. Each is off unless the file says `true`. */
-const SWITCHES = ["resendStopped"] as const;
+const SWITCHES = ["resendStopped", "ahead"] as const;
 
-export const DEFAULT_CONFIG: Config = { effort: "high", maxChars: 150_000, timeLimit: 240, resendStopped: false };
+export const DEFAULT_CONFIG: Config = { effort: "high", maxChars: 150_000, timeLimit: 240, resendStopped: false, ahead: false };
+/** The shortest summary that still has room for its sections and its file lists. */
+export const LEAST_CHARS = 4_000;
 
 /** Parses the text of deep-compact.json. Throws an error that names the wrong field. */
 export function parseConfig(text: string): Config {
@@ -38,7 +42,7 @@ export function parseConfig(text: string): Config {
     if (typeof given !== "number" || !Number.isInteger(given) || given < least) throw new Error(`"${name}" must be a whole number of at least ${least}`);
     config[name] = given;
   };
-  number("maxChars", maxChars, 4_000);
+  number("maxChars", maxChars, LEAST_CHARS);
   number("timeLimit", timeLimit, 20);
   for (const name of SWITCHES) {
     const given = rest[name] ?? false;

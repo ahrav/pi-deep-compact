@@ -7,7 +7,7 @@ import { DEFAULT_CONFIG, parseConfig, readConfig, resends } from "../extensions/
 
 test("an absent file and an empty object give the defaults", () => {
   assert.deepEqual(readConfig(join(tmpdir(), "no-such-deep-compact.json")), DEFAULT_CONFIG);
-  assert.deepEqual(parseConfig("{}"), { effort: "high", maxChars: 150_000, timeLimit: 240, resendStopped: false });
+  assert.deepEqual(parseConfig("{}"), { effort: "high", maxChars: 150_000, timeLimit: 240, resendStopped: false, ahead: false });
 });
 
 test("a model id keeps the slashes after its provider", () => {

@@ -147,7 +147,11 @@ export interface FoldOptions {
   /** Gets each note as it is finished, also where the compaction fails later. */
   onNote?: (note: Note) => void;
   onProgress?: (done: number, count: number) => void;
+  /** Asks for the notes on a stretch behind the agent's own conversation, which the provider's cache holds. Undefined where that brings none. */
+  live?: Live | undefined;
 }
+
+export type Live = (stretch: readonly Message[], instructions: string, signal: AbortSignal) => Promise<{ text: string; usage?: Usage } | undefined>;
 
 const time = (message: Message | undefined) => (message?.timestamp ? new Date(message.timestamp).toISOString().slice(0, 16) : "unknown");
 
@@ -202,9 +206,10 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
   };
 
   const lines = focus ? `\nThe user also asks: ${focus}` : "";
+  const instructionsFor = (limit: number) => `${NOTES(wordsFor(limit))}${lines}`;
   const summarizeAt = (level: CompactArgs[6], part: readonly Message[], until: number, limit: number) =>
     ask(until, async (signal) => {
-      const instructions = `${NOTES(wordsFor(limit))}${lines}`;
+      const instructions = instructionsFor(limit);
       const result = await compact(
         { ...preparation, messagesToSummarize: [...part], turnPrefixMessages: [], isSplitTurn: false, previousSummary: undefined, fileOps: noFiles() },
         model, undefined, undefined, instructions, signal, level, options.stream, undefined, { enabled: false, maxRetries: 0, baseDelayMs: 0 },
@@ -216,6 +221,15 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
    * text that exceeds the context window gets one more try at half its size.
    */
   const summarize = async ({ messages: stretch, size }: Stretch, until: number, limit: number) => {
+    if (options.live) {
+      const { live } = options;
+      // A stop ends the compaction inside `ask`. After any other failure the stretch goes out by itself.
+      const answer = await ask(until, async (signal) => (await live(stretch, instructionsFor(limit), signal)) ?? { text: "" }).catch((error: unknown) => {
+        if (error instanceof Stopped || hard.aborted) throw error;
+        return { text: "", cut: false };
+      });
+      if (answer.text || answer.cut) return answer;
+    }
     let part = widenToolResults(stretch);
     let level = effort;
     let length = limit;
@@ -359,6 +373,14 @@ function filesOf({ read, written, edited }: FileOps, messages: readonly Message[
 }
 
 type Call = { name: string; arguments?: Record<string, unknown> };
+/** The files that messages read and changed, as pi collects them for a compaction. */
+export function fileOpsOf(messages: readonly Message[]): FileOps {
+  const { read, written, edited } = noFiles();
+  const sets = new Map([["read", read], ["write", written], ["edit", edited]]);
+  for (const { name, arguments: given } of messages.flatMap(callsOf)) if (typeof given?.path === "string") sets.get(name)?.add(given.path);
+  return { read, written, edited };
+}
+
 /** The tool calls of a message, and those that a script made, which pi keeps on the script's result. */
 function callsOf(message: Message): Call[] {
   if (message.role === "assistant") return message.content.filter((block) => block.type === "toolCall");

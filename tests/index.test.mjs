@@ -264,12 +264,13 @@ test("the settings bound the summary, and the next one keeps it as its first par
   assert.ok(two.summary.length <= 5_000 && two.details.parts.length === 2 && two.summary.includes(SUMMARY));
 });
 
-test("the summary takes at most 0.4 characters for each token of the session's window, whoever writes it", async () => {
+test("the summary takes at most half of what the window has free, whoever writes it", async () => {
   writeFileSync(join(agentDir, "deep-compact.json"), '{"model":"q/wide"}');
   const models = { "q/wide": { ...MODEL, provider: "q", id: "wide", contextWindow: 1_000_000 } };
-  for (const [contextWindow, most] of [[64_000, 25_600], [128_000, 51_200], [0, 80_000], [1_000_000, 150_000]]) {
+  // Pi's own settings, and those that compact a window of a million tokens at 600,000. A window of 40,000 has nothing free.
+  for (const [contextWindow, reserveTokens, most] of [[40_000, 16_384, 4_000], [64_000, 16_384, 19_520], [128_000, 16_384, 99_520], [0, 16_384, 150_000], [200_000, 16_384, 150_000], [1_000_000, 400_000, 150_000]]) {
     const s = setup([`## Goal\n${"- a line\n".repeat(40_000)}`], { model: { ...MODEL, contextWindow }, models });
-    const { summary } = (await s.run()).compaction;
+    const { summary } = (await s.run({ preparation: preparation([user("a")], { settings: { enabled: true, reserveTokens, keepRecentTokens: 20_000 } }) })).compaction;
     assert.ok(summary.length <= most && summary.length > most * 0.9, `${contextWindow}: ${summary.length}`);
   }
 });
