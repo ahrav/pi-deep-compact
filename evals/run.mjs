@@ -14,6 +14,7 @@ import { armsOf, commitArm, REPO } from "./arms.mjs";
 import { flat, jsonIn, loadHistory, readJson, render, split, tokensOf } from "./history.mjs";
 import { CATEGORIES, CONSTRAINT_RECALL, GRADE, GRADE_RECALL, QUESTIONS, STILL, VERIFY } from "./prompts.mjs";
 import { missing, report } from "./report.mjs";
+import { refuses } from "../extensions/deep-compact/stops.ts";
 
 const text = (value) => ({ type: "string", ...(value !== undefined && { default: value }) });
 const { values: args } = parseArgs({ options: {
@@ -43,8 +44,11 @@ const log = (...parts) => console.log(new Date().toISOString().slice(11, 19), ..
 let spent = 0;
 async function ask(m, system, blocks, reasoning = "medium") {
   for (let attempt = 0; ; attempt++) {
-    const answer = await runtime.streamSimple(m, { systemPrompt: system, messages: [{ role: "user", content: blocks.map((block) => ({ type: "text", text: block })), timestamp: Date.now() }] }, { reasoning, cacheRetention: "none" }).result();
+    let refused = false;
+    const answer = await runtime.streamSimple(m, { systemPrompt: system, messages: [{ role: "user", content: blocks.map((block) => ({ type: "text", text: block })), timestamp: Date.now() }] }, { reasoning, cacheRetention: "none", onProviderStreamEvent: (event) => { refused ||= refuses(event); } }).result();
     spent += answer.usage?.cost?.total ?? 0;
+    // A refusal can end as an answer in words, and no request goes out again behind one.
+    if (refused) throw new Error("the provider refused the request");
     if (answer.stopReason === "stop") return answer.content.map((b) => (b.type === "text" ? b.text : "")).join("");
     // A request that a provider stopped for its content is not sent again.
     if (attempt === 6 || !/throttl|too many|timeout|timed out|unavailable|overloaded|network|socket|50\d|429/i.test(answer.errorMessage ?? "") || /filter|policy|safeguard|refus/i.test(answer.errorMessage ?? "")) throw new Error(`${answer.stopReason}: ${answer.errorMessage}`);
@@ -211,10 +215,22 @@ async function evaluate(session) {
   const replayed = Object.fromEntries(runs.map(({ arm, name }) => {
     const place = join(dir, name.replace(/[^\w.-]+/g, "_"));
     mkdirSync(place, { recursive: true });
-    return [name, child(place, "replay", { kind: "replay", name: `${id}-${name}`, arm: all[arm], stretches, checkpoints }).then((result) => { log(id, name, "is replayed"); for (const error of result.errors) { log(id, name, "error of an extension:", error); wrong.push(`${id} ${name}: ${error}`); } if (all[arm].extensions.length > 0 && result.steps.some(({ own }) => own)) throw new Error("pi wrote a summary of its own in the place of the arm's extension"); (replays[arm] ??= []).push(result);
+    return [name, child(place, "replay", { kind: "replay", name: `${id}-${name}`, arm: all[arm], stretches, checkpoints }).then((result) => {
+      log(id, name, "is replayed");
+      for (const error of result.errors) {
+        log(id, name, "error of an extension:", error);
+        wrong.push(`${id} ${name}: ${error}`);
+      }
       const gap = missing(result);
-      if (gap) lost(`${name}, from stretch ${gap.step} on`)(new Error(gap.by === "failed turn" ? gap.failure : `no compaction: ${gap.failure ?? "pi told no reason"}`));
-      return { place, until: gap?.step ?? Infinity };
+      const until = gap?.step ?? Infinity;
+      if (all[arm].extensions.length > 0 && result.steps.some(({ step, own }) => step < until && own))
+        throw new Error("pi wrote a summary of its own in the place of the arm's extension");
+      (replays[arm] ??= []).push(result);
+      if (gap) {
+        const reason = gap.by === "failed turn" ? gap.failure : `${gap.count > 0 ? "compaction failed" : "no compaction"}: ${gap.failure ?? "pi told no reason"}`;
+        lost(`${name}, from stretch ${gap.step} on`)(new Error(reason));
+      }
+      return { place, until };
     }).catch(lost(name))];
   }));
   const points = {};
@@ -260,7 +276,7 @@ const done = [];
 const listed = (title, list) => (list.length > 0 ? `\n\n${title}:\n${list.toSorted().map((line) => `  ${line}`).join("\n")}` : "");
 await pool(sessions, 2, (session) => evaluate(session).then((result) => done.push(result)).catch((error) => { log(session.id, "is left out:", error.message); left.push(`${session.id}: ${error.message}`); }));
 if (done.length === 0) quit("no session came through");
-const lines = `${done.length} sessions, ${done.reduce((n, { checkpoints: points }) => n + Object.values(points).reduce((sum, { grades }) => sum + Object.values(grades).filter(({ given }) => Object.keys(given).length > 0).length, 0), 0)} questions\n${report(done, names, Object.keys(CATEGORIES))}${listed("Left out, so the averages of these arms cover less", left)}${listed("Errors of extensions, whose results are in the tables", wrong)}`;
+const lines = `${done.length} sessions, ${done.reduce((n, { checkpoints: points }) => n + Object.values(points).reduce((sum, { grades }) => sum + Object.values(grades).filter(({ given }) => Object.keys(given).length > 0).length, 0), 0)} questions\n${report(done, names, Object.keys(CATEGORIES))}${listed("Left out, so the averages of these arms cover less", left)}${listed("Errors of extensions", wrong)}`;
 const paid = done.flatMap(({ replays, checkpoints: points }) => [...Object.values(replays).flat().flatMap(({ steps }) => steps.map(({ usage }) => usage.dollars)), ...Object.values(points).flatMap(({ answers }) => Object.values(answers).flatMap((by) => Object.values(by).flat().map(({ usage }) => usage.dollars)))]).reduce((a, b) => a + b, 0);
-console.log(`\n${lines}\n\nPaid for compactions and answers: $${paid.toFixed(2)}. For questions and grades in this run: $${spent.toFixed(2)}. The turns of the agent in arms with turns are not in this.`);
+console.log(`\n${lines}\n\nPaid for compactions and answers in the sessions above: $${paid.toFixed(2)}. For questions and grades in this run: $${spent.toFixed(2)}. The turns of the agent in arms with turns are not in this.`);
 writeFileSync(join(out, "report.txt"), `${lines}\n`);

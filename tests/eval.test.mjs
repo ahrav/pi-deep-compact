@@ -87,6 +87,36 @@ test("two arms are compared on the points and stretches that both have", () => {
   assert.deepEqual([cost("waiting").at(-1), cost("now").at(-1)], ["0.0", "1.0"]);
 });
 
+test("losing one repeat at the harder point does not improve either comparison", () => {
+  const usage = { input: 1, cacheRead: 0, cacheWrite: 0, output: 1, dollars: 1, inputDollars: 1 };
+  const step = (step, wait, count = 1) => ({ step, wait, count, usage, summary: 1, by: "command" });
+  const full = { steps: [step(1, 9), step(2, 90)] }, short = { steps: [step(1, 9), step(2, 90, 0)] };
+  const point = (mark, count) => ({ answers: {}, recall: {}, grades: { q: { category: "decision", age: 1, given: { waiting: { none: [mark, mark] }, now: { none: Array(count).fill(mark) } } } } });
+  const session = {
+    replays: { waiting: [full, full], now: [full, short] },
+    checkpoints: { 1: point("correct", 2), 2: point("wrong", 1) },
+  };
+  const text = report([session, session, session], ["waiting", "now"], ["decision"]);
+  assert.match(text, /now against waiting: seconds of waiting 0\.0 \(0\.0 to 0\.0\): no gain shown/);
+  assert.match(text, /now against waiting: answered fully 0\.0 \(0\.0 to 0\.0\)/);
+  assert.match(text, /\nnow +67 /);
+});
+
+test("the rules are compared at the last point alone, and answers with tools by themselves", () => {
+  const mark = (category, before, now, tools = "correct") => ({ category, age: 1, given: { "v0.3": { none: [before], tools: ["correct"] }, now: { none: [now], tools: [tools] } } });
+  const session = {
+    replays: {},
+    checkpoints: {
+      1: { answers: {}, recall: {}, grades: { c1: mark("constraint", "wrong", "correct"), d1: mark("decision", "wrong", "correct") } },
+      2: { answers: {}, recall: {}, grades: { c1: mark("constraint", "correct", "correct"), d1: mark("decision", "correct", "wrong", "wrong") } },
+    },
+  };
+  const text = report([session, session, session], ["v0.3", "now"], ["constraint", "decision"]);
+  assert.match(text, /now against v0\.3: answered fully \+25\.0 /);
+  assert.match(text, /now against v0\.3: answered fully with tools -25\.0 /);
+  assert.match(text, /now against v0\.3: rules after the last compaction 0\.0 /);
+});
+
 /** A session of `rounds` rounds with a fact in each, one rule at its start and one in the middle. */
 function longSession(dir, rounds, size = 1) {
   const kinds = ["decision", "failed_approach", "open_item", "detail", "constraint", "lifted", "state"];
@@ -135,6 +165,62 @@ test("a history that no longer fits the model is left out of the full arm, and o
 
 const SHORT = ["--compactions", "2", "--ask-after", "1,2,2", "--window", "60000", "--keep-recent", "1000", "--pace", "0.2"];
 
+test("a failed automatic compaction is not retried by hand, and a refusal is not a reply", () => {
+  const dir = mkdtempSync(join(tmpdir(), "deep-compact-eval-"));
+  longSession(join(dir, "sessions"), 80);
+  writeFileSync(join(dir, "flaky.mjs"), `let count = 0;
+export default (pi) => pi.on("session_before_compact", ({ preparation }) => ({ compaction: {
+  get summary() { if (++count === 1) throw new Error("the first threshold writer failed"); return "TUCKED"; },
+  firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore,
+} }));`);
+  const args = ["--arms", "recent,eidnara", "--eidnara", join(dir, "flaky.mjs"), ...SHORT];
+  const check = (out, reason, more = {}) => {
+    const result = run([...args, "--out", join(dir, out)], dir, "400000", more);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, reason);
+    const place = join(dir, out, "s01/eidnara-1");
+    const { steps } = JSON.parse(readFileSync(join(place, "replay.json"), "utf8"));
+    assert.equal(steps.length, 1);
+    assert.equal(steps[0].count, 0);
+    assert.ok(!readdirSync(place).some((name) => /^(after|answers)-/.test(name)));
+  };
+  check("failed", /eidnara-1, from stretch 1 on is left out: no compaction: Auto-compaction failed: the first threshold writer failed/);
+  check("refused", /eidnara-1, from stretch 1 on is left out: turn 1 of \d+ failed: provider refused/, { SCRIPTED_REFUSAL: "Reply with the word OK" });
+});
+
+test("an extension may cancel at the threshold and write for the command", () => {
+  const dir = mkdtempSync(join(tmpdir(), "deep-compact-eval-"));
+  longSession(join(dir, "sessions"), 80);
+  writeFileSync(join(dir, "later.mjs"), `export default (pi) => pi.on("session_before_compact", ({ reason, preparation }) => reason === "manual"
+    ? { compaction: { summary: "FOLDED", firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore } } : { cancel: true });`);
+  const ran = run(["--arms", "recent,eidnara", "--eidnara", join(dir, "later.mjs"), "--out", join(dir, "out"), ...SHORT], dir);
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.doesNotMatch(ran.stdout, /left out/i);
+  const { steps } = JSON.parse(readFileSync(join(dir, "out/s01/eidnara-1/replay.json"), "utf8"));
+  assert.deepEqual(steps.map(({ by, count, failure }) => [by, count, failure]), [["command", 1, undefined], ["command", 1, undefined]]);
+});
+
+test("an old replay keeps only the prefix, even if a later cached compaction fell back to pi", () => {
+  const dir = mkdtempSync(join(tmpdir(), "deep-compact-eval-"));
+  longSession(join(dir, "sessions"), 80);
+  writeFileSync(join(dir, "tuck.mjs"), 'export default (pi) => pi.on("session_before_compact", ({ preparation }) => ({ compaction: { summary: "TUCKED", firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore } }));');
+  const args = ["--arms", "recent,pi-tuck", "--pi-tuck", join(dir, "tuck.mjs"), "--out", join(dir, "out"), "--compactions", "3", "--ask-after", "1,2,3", "--window", "60000", "--keep-recent", "1000"];
+  const first = run(args, dir);
+  assert.equal(first.status, 0, first.stderr);
+  // The former version went on behind a failure in stretch 2, also where a second try there brought a summary.
+  const file = join(dir, "out/s01/pi-tuck-1/replay.json"), replay = JSON.parse(readFileSync(file, "utf8"));
+  Object.assign(replay.steps[1], { failure: "old writer error" });
+  replay.steps[2].own = true;
+  writeFileSync(file, JSON.stringify(replay));
+  const again = run(args, dir);
+  assert.equal(again.status, 0, again.stderr);
+  const report = readFileSync(join(dir, "out/report.txt"), "utf8");
+  assert.match(report, /pi-tuck-1, from stretch 2 on: compaction failed: old writer error/);
+  const row = report.split("\n").find((line) => line.startsWith("pi-tuck ")).trim().split(/\s{2,}/);
+  assert.notEqual(row[4], "-");
+  assert.deepEqual(row.slice(5, 7), ["-", "-"]);
+});
+
 test("a compaction that fails ends the replay there: its point gets no answers, and the report names it", () => {
   const dir = mkdtempSync(join(tmpdir(), "deep-compact-eval-"));
   longSession(join(dir, "sessions"), 80);
@@ -154,6 +240,44 @@ export default (pi) => {
   assert.deepEqual([row("Answers, in %", "pi-tuck")[4], row("Answers, in %", "recent")[4] !== "-"], ["-", true]);
   assert.match(report, /Left out.*:\n {2}s01 pi-tuck-1, from stretch 2 on: no compaction: .*the writer is gone/);
   assert.match(report, /Errors of extensions.*:\n {2}s01 pi-tuck-1, answers after 1, none: .*before_agent_start: .*no memory here/);
+});
+
+test("an answer child must not grade the last assistant message of the replay", () => {
+  const dir = mkdtempSync(join(tmpdir(), "deep-compact-eval-"));
+  const stale = JSON.stringify({ answers: [{ id: "q1", answer: "v0" }] });
+  write(join(dir, "sessions"), "long.jsonl", Array.from({ length: 41 }, (_, i) => [
+    says(user(`${i === 0 ? "FACT decision f0 is v0.\n" : ""}${"words of the user ".repeat(150)}`)),
+    says(assistant("I look.", [`c${i}`])), says(result(`row of output ${i}\n`.repeat(150), `c${i}`)), says(assistant(stale)),
+  ]).flat());
+  const mute = join(dir, "mute.mjs");
+  writeFileSync(mute, `export default (pi) => {
+  pi.on("input", () => ({ action: "handled" }));
+  pi.on("session_before_compact", ({ preparation }) => ({ compaction: { summary: "TUCKED", firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore } }));
+};`);
+  const ran = run(["--arms", "pi-tuck", "--pi-tuck", mute, "--out", join(dir, "out"), "--compactions", "1", "--ask-after", "1", "--window", "60000", "--keep-recent", "1000"], dir);
+  assert.equal(ran.status, 2, ran.stdout + ran.stderr);
+  assert.match(ran.stdout, /pi-tuck-1, answers after 1, none is left out: .*no answer/);
+  assert.ok(!readdirSync(join(dir, "out")).includes("report.txt"));
+});
+
+test("a refused answer does not prompt for JSON again", () => {
+  const dir = mkdtempSync(join(tmpdir(), "deep-compact-eval-"));
+  longSession(join(dir, "sessions"), 40);
+  const requests = join(dir, "requests.jsonl");
+  const ran = run(["--arms", "full", "--compactions", "1", "--ask-after", "1", "--out", join(dir, "out"), "--window", "60000", "--keep-recent", "1000"], dir, "400000", { SCRIPTED_REFUSAL: "answer each question", SCRIPTED_LOG: requests });
+  assert.equal(ran.status, 2, ran.stdout + ran.stderr);
+  assert.equal(readFileSync(requests, "utf8").split("\n").filter((line) => line.includes("Reply with the JSON only.")).length, 0);
+  assert.match(ran.stdout, /full-1, answers after 1, none is left out: .*provider refused/);
+});
+
+test("a refusal of the model that writes the questions is not asked for again", () => {
+  const dir = mkdtempSync(join(tmpdir(), "deep-compact-eval-"));
+  longSession(join(dir, "sessions"), 40);
+  const requests = join(dir, "requests.jsonl");
+  const ran = run(["--arms", "full", "--compactions", "1", "--ask-after", "1", "--out", join(dir, "out"), "--window", "60000", "--keep-recent", "1000"], dir, "400000", { SCRIPTED_REFUSAL: "===== CUTOFF =====", SCRIPTED_LOG: requests });
+  assert.equal(ran.status, 2, ran.stdout + ran.stderr);
+  assert.match(ran.stdout, /s01 is left out: the provider refused the request/);
+  assert.equal(readFileSync(requests, "utf8").trim().split("\n").length, 1);
 });
 
 test("a turn of the agent that fails ends the replay there, and an eval with no answer at all ends with an error", () => {

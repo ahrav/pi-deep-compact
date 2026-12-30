@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { jsonIn, readJson, split, tokensOf } from "./history.mjs";
+import { refuses } from "../extensions/deep-compact/stops.ts";
 
 const [, , jobFile, resultFile] = process.argv;
 const job = readJson(jobFile);
@@ -36,7 +37,10 @@ const model = job.arm.full ? known : { ...known, contextWindow: Math.min(known.c
 const errors = [];
 
 /** The agent may read its own session and nothing else: the disk holds the answers, and later states of the work. */
-const guard = (dir, allowed) => (pi) => {
+const guard = (dir, allowed, onRefusal) => (pi) => {
+  if (onRefusal) pi.on("provider_stream_event", ({ data }) => {
+    if (refuses(data)) onRefusal();
+  });
   let calls = 0;
   pi.on("tool_call", ({ input }) => {
     if (!allowed) return { block: true, reason: "There are no tools here. Answer from what you have." };
@@ -46,9 +50,9 @@ const guard = (dir, allowed) => (pi) => {
   });
 };
 
-async function open(file, dir, { tools }) {
+async function open(file, dir, { tools, onRefusal }) {
   const settingsManager = SettingsManager.create(dir, agentDir);
-  const loader = new DefaultResourceLoader({ cwd: dir, agentDir, settingsManager, additionalExtensionPaths: job.arm.extensions, extensionFactories: [{ name: "guard", factory: guard(dir, tools) }], noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true });
+  const loader = new DefaultResourceLoader({ cwd: dir, agentDir, settingsManager, additionalExtensionPaths: job.arm.extensions, extensionFactories: [{ name: "guard", factory: guard(dir, tools, onRefusal) }], noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true });
   await loader.reload();
   const sessionManager = SessionManager.open(file, dir, dir);
   const { session, extensionsResult } = await createAgentSession({ cwd: dir, agentDir, modelRuntime: runtime, model, thinkingLevel: "medium", sessionManager, settingsManager, resourceLoader: loader });
@@ -77,13 +81,18 @@ async function replay() {
   rmSync(place, { recursive: true, force: true });
   mkdirSync(place, { recursive: true });
   writeFileSync(file, `${JSON.stringify({ type: "session", version: 3, id, timestamp: new Date().toISOString(), cwd: place })}\n`);
-  const { session, sessionManager, settingsManager } = await open(file, place, { tools: true });
+  let refused = false;
+  const { session, sessionManager, settingsManager } = await open(file, place, { tools: true, onRefusal: () => { refused = true; } });
   const steps = [];
   let started = 0, waited = 0, failure, said;
   session.subscribe((event) => {
     if (event.type === "message_end" && event.message.role === "assistant") said = event.message;
     if (event.type === "compaction_start") started = Date.now();
-    if (event.type === "compaction_end") { waited += Date.now() - started; if (event.errorMessage) failure = event.errorMessage; }
+    if (event.type === "compaction_end") {
+      waited += Date.now() - started;
+      // A cancel is no failure: an extension that folds the session itself answers so, and the command asks it once more.
+      if (event.errorMessage) failure ??= event.errorMessage;
+    }
   });
   const lastUse = () => { const m = session.messages.at(-1); return m?.role === "assistant" && m.stopReason === "stop" ? m.usage.input + m.usage.cacheRead + m.usage.cacheWrite + m.usage.output : 0; };
   const setThreshold = (tokens) => {
@@ -92,7 +101,7 @@ async function replay() {
     settingsManager.applyOverrides({ compaction: settings.compaction });
   };
   let sent = 0;
-  // Behind a stretch with no compaction the session no longer has as many of them as its place says, so the replay ends there.
+  // Behind a failure the session no longer has as many compactions as its place says, so the replay ends there.
   stretches: for (const [index, stretch] of stretches.entries()) {
     const from = sessionManager.getEntries().length;
     const behind = () => sessionManager.getEntries().slice(from).filter(({ type }) => type === "compaction");
@@ -111,10 +120,18 @@ async function replay() {
       // Nothing is written on the far part of the way, so there is nothing to wait for.
       if (sent++ > 0 && turn >= far.length) await sleep(Math.min(Math.max(gap, 0), pace * 1_000));
       said = undefined;
-      await session.prompt("Reply with the word OK and nothing else. Call no tool.");
-      await session.waitForIdle?.();
-      if (said?.stopReason !== "stop") {
-        failure = `turn ${turn + 1} of ${text.length} failed: ${said?.errorMessage ?? said?.stopReason ?? "no answer"}`;
+      let reason;
+      try {
+        await session.prompt("Reply with the word OK and nothing else. Call no tool.");
+        await session.waitForIdle?.();
+      } catch (error) {
+        reason = error instanceof Error ? error.message : String(error);
+      }
+      if (refused) reason = "provider refused the turn";
+      else if (said?.stopReason !== "stop") reason ??= said?.errorMessage ?? said?.stopReason ?? "no answer";
+      else if (!said.content.some((part) => part.type === "text" && part.text.trim())) reason ??= "no answer text";
+      if (reason !== undefined) {
+        failure = `turn ${turn + 1} of ${text.length} failed: ${reason}`;
         steps.push({ step: index + 1, by: "failed turn", wait: waited / 1_000, usage: paid(), summary: 0, count: 0, failure });
         break stretches;
       }
@@ -123,20 +140,21 @@ async function replay() {
       const counted = lastUse();
       if (turn <= far.length && counted > 0 && behind().length === 0) setThreshold(counted + tokensOf(text.slice(turn + 1).flat()) * (counted / Math.max(1, now())));
     }
-    let by = behind().length > 0 ? (waited > 0 ? "threshold" : "end of a turn") : undefined;
+    let by = failure !== undefined ? "threshold" : behind().length > 0 ? (waited > 0 ? "threshold" : "end of a turn") : undefined;
     if (!by && !job.arm.full) {
       by = "command";
       const start = Date.now();
       try {
         await session.compact();
       } catch (error) {
-        failure = error instanceof Error ? error.message : String(error);
+        failure ??= error instanceof Error ? error.message : String(error);
       }
       waited = Date.now() - start;
     }
     const compaction = behind().at(-1);
-    steps.push({ step: index + 1, by, wait: waited / 1_000, usage: paid(), summary: compaction?.summary.length ?? 0, count: behind().length, own: compaction ? compaction.fromHook !== true : undefined, ...(failure && { failure }) });
-    if (!job.arm.full && !compaction) break;
+    steps.push({ step: index + 1, by, wait: waited / 1_000, usage: paid(), summary: compaction?.summary.length ?? 0, count: behind().length, own: compaction ? compaction.fromHook !== true : undefined, failure });
+    // pi names a reason wherever the command brings no compaction.
+    if (failure !== undefined) break;
     if (checkpoints.includes(index + 1)) copyFileSync(file, join(dir, `after-${index + 1}.jsonl`));
   }
   await close(session);
@@ -154,17 +172,26 @@ async function answer() {
     rmSync(place, { recursive: true, force: true });
     mkdirSync(place, { recursive: true });
     writeFileSync(file, readFileSync(source, "utf8").replaceAll(former, JSON.stringify(file).slice(1, -1)));
-    const { session } = await open(file, place, { tools });
+    let refused = false;
+    const { session } = await open(file, place, { tools, onRefusal: () => { refused = true; } });
     try {
+      let last;
+      session.subscribe((event) => {
+        if (event.type === "message_end" && event.message.role === "assistant") last = event.message;
+      });
       const known = session.messages.length;
       for (let attempt = 0; ; attempt++) {
+        last = undefined;
         await session.prompt(attempt === 0 ? prompt : "Reply with the JSON only.");
         await session.waitForIdle?.();
-        const last = session.messages.at(-1);
-        if (last?.role !== "assistant" || last.stopReason !== "stop") throw new Error(`${last?.stopReason}: ${last?.errorMessage}`);
+        if (refused) throw new Error("provider refused the turn");
+        if (!last) throw new Error("no answer");
+        if (last.stopReason !== "stop") throw new Error(last.errorMessage ?? last.stopReason);
+        const text = last.content.map((b) => (b.type === "text" ? b.text : "")).join("");
+        if (!text.trim()) throw new Error("no answer text");
         const said = session.messages.slice(known).filter(({ role }) => role === "assistant");
         try {
-          read(last.content.map((b) => (b.type === "text" ? b.text : "")).join(""));
+          read(text);
         } catch (error) {
           if (attempt === 0) continue;
           throw error;
