@@ -97,6 +97,16 @@ test("a history that no model reads whole is asked about stretch by stretch, and
   assert.ok(place("_HEAD_ahead-1") < place("v0.3-1") + 60_000, `${place("_HEAD_ahead-1")} against ${place("v0.3-1")}`);
 });
 
+test("a history that no longer fits the model is left out of the full arm, and one line says where and why", () => {
+  const dir = mkdtempSync(join(tmpdir(), "deep-compact-eval-"));
+  longSession(join(dir, "sessions"), 80);
+  const { status, stdout, stderr } = run(["--arms", "full,recent", "--out", join(dir, "out"), "--compactions", "2", "--ask-after", "1,2", "--window", "60000", "--keep-recent", "1000", "--pace", "0.2"], dir, "150000");
+  assert.equal(status, 0, stdout + stderr);
+  const lines = stdout.split("\n").filter((line) => line.includes("left out"));
+  assert.equal(lines.length, 1, stdout);
+  assert.match(lines[0], /s01 full-1, answers after 2 is left out: the history has \d+ tokens, and at most \d+ fit the model/);
+});
+
 test("the eval plays a session through ten compactions in each arm and prints answers, waiting, tokens and dollars", () => {
   const dir = mkdtempSync(join(tmpdir(), "deep-compact-eval-"));
   longSession(join(dir, "sessions"), 80);
