@@ -49,7 +49,7 @@ Tests fail when one of these breaks.
 - With `ahead`, a request goes behind the agent's conversation only where its payload begins with all of the agent's last one, and where the provider's cache served or took that one. A summary that is ready stands only for the messages it was written from. A fault beside the agent leaves no mark, and an abort of the agent ends all work beside it.
 - This extension is the one writer. A failure ends the compaction as pi's own failure does and leaves one entry, `compaction-cap`. The next automatic try comes at a tenth more context.
 - A cancelled compaction returns `{ cancel: true }`.
-- One compaction of a session writes at a time. pi can ask for a second one in the same instant. It sends nothing, and it ends behind the first, since pi has one controller for both.
+- Of two compactions that reach this extension at once, one writes. The other one sends nothing, also where it was prepared ahead of the first summary and arrives behind it. It ends once pi has taken the result of the first, since pi has one controller for both. A compaction that eidnara answers is left to it.
 - An empty answer is a failure.
 
 ## Writing

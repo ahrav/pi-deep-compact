@@ -12,12 +12,15 @@ const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const PI = join(ROOT, "node_modules/@earendil-works/pi-coding-agent/dist/cli.js");
 const lines = (path) => readFileSync(path, "utf8").trim().split("\n").map((line) => JSON.parse(line));
 
-/** Three turns of the agent, and then two compactions at once. */
-async function twice(t, env) {
+/** Three turns of the agent, and then two compactions at once. `before` and `after` are extensions that pi asks ahead of this one and behind it. */
+async function twice(t, env, { before, after } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "deep-compact-twice-")), agent = join(dir, "agent"), log = join(dir, "requests.jsonl"), sessions = join(dir, "sessions");
   mkdirSync(agent);
   writeFileSync(join(agent, "settings.json"), JSON.stringify({ cacheWarming: "off", compaction: { enabled: false, keepRecentTokens: 1 } }));
-  const child = spawn(process.execPath, [PI, "--mode", "rpc", "--session-dir", sessions, "--no-extensions", "-e", join(ROOT, "tests/scripted-provider.mjs"), "-e", ROOT, "--model", "scripted/m"], {
+  const other = join(dir, "other.mjs");
+  if (before || after) writeFileSync(other, before ?? after);
+  const extensions = [join(ROOT, "tests/scripted-provider.mjs"), ...(before ? [other] : []), ROOT, ...(after ? [other] : [])];
+  const child = spawn(process.execPath, [PI, "--mode", "rpc", "--session-dir", sessions, "--no-extensions", ...extensions.flatMap((path) => ["-e", path]), "--model", "scripted/m"], {
     cwd: dir, env: { ...process.env, HOME: dir, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", PI_STOPS_STAY: "", FILTER_RECOVERY_ORDER: "", SCRIPTED_LOG: log, ...env }, stdio: ["pipe", "pipe", "inherit"],
   });
   t.after(() => child.kill());
@@ -40,17 +43,30 @@ async function twice(t, env) {
   return { ...responses, notes: lines(log).filter(({ kind }) => kind === "notes"), compactions: lines(join(sessions, file)).filter(({ type }) => type === "compaction") };
 }
 
+const STOPPED = { SCRIPTED_FAIL: "Keep the rules of the work complete.", SCRIPTED_ERROR: "Provider stopped with: content_filtered" };
+
 test("of two compactions at once one sends a note that the provider stops, and the first command says so", { timeout: 20_000 }, async (t) => {
-  const { first, second, notes, compactions } = await twice(t, { SCRIPTED_FAIL: "Keep the rules of the work complete.", SCRIPTED_ERROR: "Provider stopped with: content_filtered" });
-  assert.equal(notes.length, 1);
-  assert.match(first.error, /provider stopped the summary/);
-  assert.equal(second.success, false);
-  assert.equal(compactions.length, 0);
+  // The other extension takes a while for the first one alone, so pi has the answer to the second one early.
+  const slow = `export default (pi) => {
+    let asked = 0;
+    pi.on("session_before_compact", () => (++asked === 1 ? new Promise((done) => setTimeout(done, 80)) : undefined));
+  };`;
+  for (const more of [{}, { after: slow }]) {
+    const { first, second, notes, compactions } = await twice(t, STOPPED, more);
+    assert.match(first.error, /provider stopped the summary/);
+    assert.deepEqual([second.success, notes.length, compactions.length], [false, 1, 0]);
+    const good = await twice(t, {}, more);
+    assert.deepEqual([good.first.success, good.second.success, good.notes.length], [true, false, 1]);
+    assert.deepEqual(good.compactions.map(({ summary }) => summary), [good.first.data.summary]);
+  }
 });
 
-test("of two compactions at once one writes a summary, and it stands in the session", { timeout: 20_000 }, async (t) => {
-  const { first, second, notes, compactions } = await twice(t, {});
-  assert.deepEqual([first.success, second.success], [true, false]);
-  assert.equal(new Set(notes.map(({ prompt }) => prompt)).size, notes.length);
-  assert.deepEqual(compactions.map(({ summary }) => summary), [first.data.summary]);
+test("a second compaction that another extension held up until the first summary stood sends nothing", { timeout: 20_000 }, async (t) => {
+  const { first, second, notes, compactions } = await twice(t, {}, { before: `export default (pi) => {
+    let asked = 0, go;
+    const stood = new Promise((done) => { go = done; });
+    pi.on("session_before_compact", () => (++asked === 2 ? stood : undefined));
+    pi.on("session_compact", () => { go(); });
+  };` });
+  assert.deepEqual([first.success, second.success, notes.length, compactions.length], [true, false, 1, 1]);
 });

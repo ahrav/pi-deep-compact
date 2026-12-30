@@ -19,7 +19,7 @@ function setup(answers, { model = MODEL, models = {}, cwd = agentDir } = {}) {
   deepCompact({ on: (name, handler) => { handlers[name] = handler; }, events: { on: (name, handler) => { asks[name] = handler; }, emit: (name, ask) => { asks[name]?.(ask); } }, appendEntry: (type, data) => entries.push({ type: "custom", customType: type, data }) });
   const { stream, requests } = scriptedStream(answers);
   const notes = [], status = [];
-  const ctx = { model, cwd, sessionManager: { getSessionFile: () => "/s/session.jsonl", getEntries: () => entries, getCwd: () => cwd, getHeader: () => ({ cwd }) }, ui: { notify: (text, type) => notes.push([type, text]), setStatus: (_key, text) => status.push(text) }, modelRegistry: { find: (provider, id) => models[`${provider}/${id}`], getAvailable: () => Object.values(models), streamSimple: stream } };
+  const ctx = { model, cwd, sessionManager: { getSessionFile: () => "/s/session.jsonl", getEntries: () => entries, getCwd: () => cwd, getHeader: () => ({ cwd }), getBranch: () => entries }, isIdle: () => true, ui: { notify: (text, type) => notes.push([type, text]), setStatus: (_key, text) => status.push(text) }, modelRegistry: { find: (provider, id) => models[`${provider}/${id}`], getAvailable: () => Object.values(models), streamSimple: stream } };
   return { handlers, asks, entries, ctx, requests, notes, status, run: (event = {}) => handlers.session_before_compact({ preparation: preparation([user("a")]), branchEntries: [], signal: new AbortController().signal, reason: "manual", willRetry: false, ...event }, ctx) };
 }
 
@@ -381,6 +381,63 @@ test("an abort that reaches the second compaction alone ends the first one too",
   // One that comes with its abort does the same.
   const late = setup(() => new Promise(() => {}));
   assert.deepEqual(await Promise.all([late.run(), late.run({ signal: AbortSignal.abort() })]), [{ cancel: true }, { cancel: true }]);
+});
+
+test("a second command by hand waits until pi has taken the result of the first, and no other one does", async () => {
+  for (const [reasons, waits] of [[["manual", "manual"], true], [["manual", "overflow"], false], [["threshold", "manual"], false]]) {
+    const s = setup([SUMMARY]);
+    let idle = false, ended = false;
+    s.ctx.isIdle = () => idle;
+    const [first, second] = reasons.map((reason) => s.run({ reason }));
+    void second.then(() => { ended = true; });
+    await first;
+    await new Promise((next) => setTimeout(next, 30));
+    assert.equal(ended, !waits, reasons.join());
+    idle = true;
+    assert.match(fails(await second), /another compaction of this session was at work/);
+  }
+});
+
+test("a pi that is never idle again does not hold the second command for good", async () => {
+  const s = setup([SUMMARY]);
+  s.ctx.isIdle = () => false;
+  const { now } = performance;
+  const both = [s.run(), s.run()];
+  await both[0];
+  let skip = 0;
+  performance.now = () => now.call(performance) + skip;
+  try {
+    await new Promise((next) => setTimeout(next, 10));
+    skip = 60_000;
+    assert.match(fails(await both[1]), /another compaction of this session was at work/);
+  } finally {
+    performance.now = now;
+  }
+});
+
+test("a compaction that was prepared ahead of another one's summary, and arrives behind it, sends nothing", async () => {
+  const before = [{ type: "compaction", id: "old" }, { type: "message", id: "m", message: { role: "user", content: "a" } }];
+  const s = setup([SUMMARY]);
+  s.ctx.sessionManager.getBranch = () => [...before, { type: "compaction", id: "new" }];
+  assert.match(fails(await s.run({ branchEntries: before })), /compacted meanwhile/);
+  assert.equal(s.requests.length, 0);
+  // A mark or a message that came meanwhile is no summary.
+  s.ctx.sessionManager.getBranch = () => [...before, { type: "custom", id: "c" }, { type: "message", id: "n" }];
+  assert.equal((await s.run({ branchEntries: before })).compaction.summary, SUMMARY);
+});
+
+test("behind a cancel, and behind a throw ahead of the first request, the same extension writes again", async () => {
+  const s = setup((n) => (n === 0 ? new Promise(() => {}) : SUMMARY));
+  const abort = new AbortController();
+  const cancelled = s.run({ signal: abort.signal });
+  while (s.requests.length === 0) await new Promise((next) => setImmediate(next));
+  abort.abort();
+  assert.deepEqual(await cancelled, { cancel: true });
+  const { getEntries } = s.ctx.sessionManager;
+  s.ctx.sessionManager.getEntries = () => { throw new Error("no entries"); };
+  assert.match(fails(await s.run()), /no entries/);
+  s.ctx.sessionManager.getEntries = getEntries;
+  assert.equal((await s.run()).compaction.summary, SUMMARY);
 });
 
 test("a compaction that eidnara answers is left to it beside one that is at work here, and lets no other one in", async () => {

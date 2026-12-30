@@ -20,6 +20,8 @@ const KEPT_TOKENS = 1.6;
 const SUMMARY_SHARE = 0.5;
 /** The window of a model that states none, such as a virtual one. */
 const UNKNOWN_WINDOW = 200_000;
+/** The longest wait of a second compaction for pi to take the result of the first. */
+const TAKEN_MS = 60_000;
 
 const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter((item) => typeof item === "string") : []);
 
@@ -171,20 +173,29 @@ export default function deepCompact(pi: ExtensionAPI): void {
       status(undefined);
     }
   };
-  /** The compaction that is being written, from pi's question to the answer. */
-  let running: { ended: Promise<void>; stop: AbortController } | undefined;
+  /** The compaction that is being written, from the moment at which pi asks this extension to the answer. */
+  let running: { ended: Promise<void>; stop: AbortController; reason: SessionBeforeCompactEvent["reason"] } | undefined;
   /**
    * Behind the compaction that is at work a second one writes nothing: it would send the same messages, also those that a
-   * provider stopped meanwhile. pi lets both through where they are asked for in the same instant. It has one controller for the
-   * two, so an abort reaches the later one alone, and the one that ends first takes that controller from the other.
+   * provider stopped meanwhile. pi lets two commands through that it gets in the same instant. It has one controller for them, so
+   * an abort reaches the later one alone, and the one that ends first takes that controller from the other.
    */
-  const behind = async ({ ended, stop }: NonNullable<typeof running>, signal: AbortSignal) => {
+  const behind = async ({ ended, stop, reason }: NonNullable<typeof running>, event: SessionBeforeCompactEvent, ctx: ExtensionContext) => {
+    const { signal } = event;
     const abort = () => stop.abort();
     if (signal.aborted) abort();
     else signal.addEventListener("abort", abort, { once: true });
     await ended;
+    // pi asks the other extensions behind this one, and then takes the first summary or its failure. It is idle from then on.
+    const last = performance.now() + TAKEN_MS;
+    while (reason === "manual" && event.reason === "manual" && !ctx.isIdle() && performance.now() < last) await new Promise((next) => setTimeout(next, 5));
     signal.removeEventListener("abort", abort);
     return signal.aborted ? { cancel: true } : failed("another compaction of this session was at work, so this one wrote nothing.");
+  };
+  /** True where the session was compacted since pi prepared this compaction, so that its messages have a summary. */
+  const late = ({ branchEntries }: SessionBeforeCompactEvent, ctx: ExtensionContext): boolean => {
+    const known = new Set(branchEntries.map(({ id }) => id));
+    return ctx.sessionManager.getBranch().some(({ type, id }) => type === "compaction" && !known.has(id));
   };
   // A throw here would let pi write a summary of its own.
   pi.on("session_before_compact", async (event, ctx) => {
@@ -194,8 +205,9 @@ export default function deepCompact(pi: ExtensionAPI): void {
     try {
       // No answer from here leaves the one of eidnara standing, whichever of the two pi asks first.
       if (eidnaraFolds({ reason: event.reason, ctx })) return;
-      if (running) return await behind(running, event.signal);
-      running = { ended: new Promise((resolve) => { end = resolve; }), stop };
+      if (running) return await behind(running, event, ctx);
+      if (late(event, ctx)) return failed("the session was compacted meanwhile, so this compaction wrote nothing.");
+      running = { ended: new Promise((resolve) => { end = resolve; }), stop, reason: event.reason };
       return await write({ ...event, signal }, ctx);
     } catch (error) {
       return event.signal.aborted ? { cancel: true } : failed(error instanceof Error ? error.message : String(error));
