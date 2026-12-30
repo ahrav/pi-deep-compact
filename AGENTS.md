@@ -23,7 +23,7 @@ messages stay.
 - After code changes, run `npm test` and `npm run typecheck`.
 - `instructions.ts`, the prompt and the shares in `join.ts`, and the limits in `fold.ts`, `spans.ts` and `config.ts` change only through the eval, on sessions that did not shape the change.
 - Eval output holds text of private sessions. Keep it outside this repository.
-- `evals/run.mjs` and `evals/cache-probe.mjs` call real models, except with `--plan` and `--dry-run`.
+- `evals/run.mjs` calls real models.
 - A change goes to `main` only where the eval shows it better than the version there, on sessions that did not shape it.
 - Never stash or discard working changes. Preserve concurrent user edits.
 - `scripts/forbid-comment-markers.sh` rejects lint-override markers in comments. Rewrite the comment instead. Enable the

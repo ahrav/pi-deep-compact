@@ -44,13 +44,6 @@ of it from its cache. The extension uses this form when all of these hold:
 
 Otherwise, and without `ahead`, each segment is sent by itself at the full input price.
 
-To check your provider, clone this repository and run the probe. It makes two short model calls and costs from a few cents up to
-about 40 cents:
-
-```bash
-npm run cache-probe -- --model amazon-bedrock/global.anthropic.claude-opus-5-6
-```
-
 ## Cost to expect
 
 - After a compaction written ahead, the agent carries about 50,000 more tokens of recent messages. Reading them from the cache

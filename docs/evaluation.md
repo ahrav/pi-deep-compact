@@ -52,68 +52,16 @@ tools, most of what the extension loses against the full history is the reasons 
 
 ## Run it on your sessions
 
-Clone this repository and see the plan and a rough cost first. `--plan` calls no model:
-
 ```bash
-npm run eval -- --sessions ~/.pi/agent/sessions --out ~/deep-compact-eval --count 1 --plan
+npm run eval -- --sessions ~/.pi/agent/sessions --out ~/deep-compact-eval --count 5
 ```
 
-The same command without `--plan` calls the models and can cost over $100. A stopped run continues where it was. The output holds
-text of your sessions, so keep it private.
+The eval takes sessions that passed 600,000 tokens before their first compaction and compares pi with this extension as
+in the first test above. `--min-context`, `--writer`, `--agent`, and `--grader` change the sessions and the models. The
+output holds text of your sessions. One session cost about $40 in model calls in our runs.
 
-The eval replays each session in real pi sessions and compacts it several times. A model writes questions from the full history,
-and a second model checks them. The agent answers from each compacted context, with and without tools, and its answers are graded
-without the name of the version. The report shows correct answers by kind and age, waiting, tokens, and cost.
+Behind a refusal by a provider the run sends nothing more. The next run leaves the session of that request out and goes on with the
+others.
 
-A replay ends at the first stretch where a compaction or a turn of the agent fails or is refused. An answer failure ends the repeat
-at that checkpoint too. Those points and costs stay out of the averages, even when resuming from a saved replay that continued past
-the failure. The report lists what is left out and why. Each arm's tables
-use all of its usable results. Comparisons use only common questions and stretches, with the same weight on both sides. The check of
-rules after the last compaction still needs answers at that last point. Extension errors during answering are listed with
-the arm and point. A hook error alone does not drop a successful answer. If no arm answers in any session, the eval exits with status 2 without writing a new
-report.
-
-A stopped run continues where it was, and an answer that failed on an ordinary fault is asked for again. A replay that failed, and an
-answer that a provider refused, are kept. Take a new `--out` to try an arm again, since grades are kept by the names of the arms.
-
-### Known limits
-
-- The AWS client sends a request to Bedrock up to three times where it ends with a server error, also where the provider refused it.
-  Start the eval with `AWS_MAX_ATTEMPTS=1`, and it goes out once.
-- A refusal ends the requests of a replay or of an answer, but not each one: a request that waits in a hook still goes out, and so does
-  one that an extension sends through `modelRegistry.complete`. The models that write and grade the questions go on with other sessions.
-- A refusal that comes while the session of an answer closes is not seen, and the answer counts.
-- Where pi and an extension both write a summary in one stretch, the stretch counts for the extension.
-- An `--out` directory of an older version can hold answers that the agent did not give. Take a new one.
-
-This is the setup for a 1M window that compacts near 600k tokens:
-
-```bash
-npm run eval -- --sessions ~/.pi/agent/sessions --out ~/deep-compact-eval --count 3 --arms pi,now \
-  --compactions 2 --ask-after 1,2 --window 1000000 --min-tokens 880000 --max-tokens 940000 --plan
-```
-
-### Options
-
-| Option | Meaning |
-|---|---|
-| `--arms` | The versions to compare, separated by commas |
-| `--count`, `--skip` | How many sessions to use, and how many to pass over first |
-| `--compactions`, `--ask-after` | Compactions for each session, and after which of them to ask |
-| `--min-tokens`, `--max-tokens` | The length of the history to replay |
-| `--window` | The context window that the sessions use |
-| `--replicates` | Runs of each version for each session |
-| `--pace` | The longest pause between two turns, in seconds |
-| `--writer`, `--checker`, `--agent`, `--grader` | The models |
-
-### Arms
-
-| Arm | What it tests |
-|---|---|
-| `full`, `recent` | The full history, and the recent messages with an empty summary |
-| `pi` | Pi's compaction |
-| `now`, `waiting` | This extension with `ahead` on, and with its defaults |
-| `medium`, `cheap` | `waiting` with effort `medium`, and with the model that `--cheap` names |
-| `@REF`, `@REF:-ahead` | The extension at a commit, with its defaults or with a switch off |
-| `v0.3` | The extension before it wrote ahead |
-| `pi-tuck`, `eidnara` | Another extension, with its path in the option of the same name |
+The eval compacts each session once. The test under [Writing ahead](#writing-ahead) used another program, which replays several
+compactions. It is not finished and stands on the branch `the-eval-over-several-compactions`.
