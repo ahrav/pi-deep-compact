@@ -213,7 +213,13 @@ async function evaluate(session) {
   /** The answers of one arm at one point, or undefined where its replay failed or the history does not fit the model. */
   const answersOf = async ({ arm, name, tools }, items, checkpoint) => {
     const place = await replayed[name];
-    if (!place || (all[arm].full && tokensOf(stretches.slice(0, checkpoint).flat()) > models.agent.contextWindow * 0.9)) return undefined;
+    if (!place) return undefined;
+    const held = all[arm].full ? tokensOf(stretches.slice(0, checkpoint).flat()) : 0, room = Math.floor(models.agent.contextWindow * 0.9);
+    if (held > room) {
+      // The answers with tools and those without are left out together, so one of the two says it.
+      if (tools === "none") lost(`${name}, answers after ${checkpoint}`)(new Error(`the history has ${held} tokens, and at most ${room} fit the model`));
+      return undefined;
+    }
     try {
       return { arm, tools, name, ...(await child(place, `answers-${checkpoint}-${tools}`, { kind: "answer", name: `${id}-${name}`, arm: all[arm], checkpoint, tools: tools === "tools", questions: items.questions, recall: CONSTRAINT_RECALL })) };
     } catch (error) {
