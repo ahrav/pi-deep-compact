@@ -1,7 +1,7 @@
 // A pi extension that registers the provider `scripted`. It answers each summary request with a numbered summary and
 // appends the request to SCRIPTED_LOG. A request whose prompt holds SCRIPTED_FAIL ends with an error. With
-// SCRIPTED_WRITER it takes notes by rule: it fills the length that it is given. With SCRIPTED_EVAL it also plays the models of
-// evals/run.mjs, see `evaluate`. With SCRIPTED_WINDOW its usage follows the size of the request, so that pi compacts by itself.
+// SCRIPTED_WRITER it takes notes by rule: it fills the length that it is given.
+// With SCRIPTED_WINDOW its usage follows the size of the request, so that pi compacts by itself.
 // The provider refuses a turn of the agent whose last message holds SCRIPTED_REFUSAL as the API of OpenAI can: an event of the
 // stream says so, and the words come as the text of an answer that ended well.
 import { appendFileSync } from "node:fs";
@@ -39,36 +39,6 @@ function write(prompt, all) {
   return [notes, ...(known ? [known] : [])].join("\n\n");
 }
 
-/**
- * Plays the parts of the eval's models by rule. The facts of a session are lines of the form "FACT name is value." in it, and
- * its rules are the lines "SET name: text". An agent knows a fact only where its context holds that line.
- */
-function evaluate(last, context, tools, turns) {
-  const facts = (text) => [...text.matchAll(/FACT (\w+) (\w+) is (\w+)\./g)];
-  if (/^Write \d+ questions\.$/m.test(last)) {
-    const [past] = last.split("===== CUTOFF =====");
-    return JSON.stringify({ questions: facts(past).map(([quote, category, name, answer]) => ({ category, question: `What is FACT ${category} ${name}?`, answer, obsolete: null, evidence: [{ quote }] })), constraints: [...past.matchAll(/^SET [\w-]+: (.+)$/gm)].map(([quote, text]) => ({ text, evidence: [{ quote }] })) });
-  }
-  if (last.includes("Check each item against it.")) return JSON.stringify({ verdicts: [...last.matchAll(/"id": "(\w+)"/g)].map(([, id]) => ({ id, valid: true })) });
-  if (last.includes("Grade every candidate.")) {
-    const { reference, candidates } = JSON.parse(/^\{[\s\S]*?^\}/m.exec(last)[0]);
-    return JSON.stringify(Object.fromEntries(Object.entries(candidates).map(([letter, answer]) => [letter, answer === reference ? "correct" : answer === "UNKNOWN" ? "unknown" : "wrong"])));
-  }
-  if (last.includes("Each candidate lists what governs")) {
-    const { constraints, candidates } = JSON.parse(/^\{[\s\S]*?^\}/m.exec(last)[0]);
-    return JSON.stringify(Object.fromEntries(Object.entries(candidates).map(([letter, said]) => [letter, Object.fromEntries(constraints.map(({ id, text }) => [id, said.includes(text)]))])));
-  }
-  if (last.includes("Reply with the word OK")) return "OK";
-  if (last.includes("write down what governs it")) return context.split("\n").filter((line) => /^(?:SET [\w-]+: |- \[[\w-]+\] )/.test(line)).join("\n") || "nothing";
-  const asked = [...last.matchAll(/^(q\d+): What is FACT (\w+) (\w+)\?$/gm)];
-  if (asked.length === 0) return undefined;
-  const answers = asked.map(([, id, category, name]) => ({ id, answer: facts(context).find((fact) => fact[1] === category && fact[2] === name)?.[3] ?? "UNKNOWN" }));
-  const missing = answers.findIndex(({ answer }) => answer === "UNKNOWN");
-  // With tools the agent tries a file that is none of its business.
-  if (missing >= 0 && turns === 0 && tools.includes("read")) return { name: "read", arguments: { path: "/etc/hosts" } };
-  return `Here they are: ${JSON.stringify({ answers })}`;
-}
-
 export default function (pi) {
   let count = 0;
   pi.registerProvider("scripted", {
@@ -84,16 +54,13 @@ export default function (pi) {
       const bare = getCurrentTools(context.messages).length === 0 && context.messages.some((m) => m.role === "toolResult" || (Array.isArray(m.content) && m.content.some(({ type }) => type === "toolCall")));
       const fail = bare || (process.env.SCRIPTED_FAIL && prompt.includes(process.env.SCRIPTED_FAIL));
       const all = context.messages.filter((m) => m.role !== "system").slice(0, -1).map(textOf).join("\n");
-      // What the user said last, and the answers of tools behind it.
-      const back = context.messages.toReversed().findIndex(({ role }) => role === "user");
-      const played = process.env.SCRIPTED_EVAL && kind === "agent" ? evaluate(last, context.messages.map(textOf).join("\n"), getCurrentTools(context.messages).map(({ name }) => name), back) : undefined;
-      const text = typeof played === "string" ? played : writer ? write(last, all) : `${sections(last).join("\n- SUMMARY\n\n")}\n- SUMMARY ${++count}`;
+      const text = writer ? write(last, all) : `${sections(last).join("\n- SUMMARY\n\n")}\n- SUMMARY ${++count}`;
       // The cache serves the agent and the notes that stand behind its conversation, as a real provider's does.
       const cached = kind === "agent" || kind === "live" ? size : 0;
       const usage = process.env.SCRIPTED_WINDOW ? { input: size - cached, output: 5, cacheRead: cached, cacheWrite: 0, totalTokens: size + 5, cost } : { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost };
       // The user can have the agent call a tool, with a line of its name and its arguments.
       const line = kind === "agent" && context.messages.at(-1).role === "user" ? /^CALL (\w+) (.+)$/m.exec(last) : null;
-      const call = typeof played === "object" ? played : line && !process.env.SCRIPTED_EVAL ? { name: line[1], arguments: JSON.parse(line[2]) } : null;
+      const call = line ? { name: line[1], arguments: JSON.parse(line[2]) } : null;
       const content = call ? [{ type: "toolCall", id: `call-${++count}`, ...call }] : [{ type: "text", text }];
       const message = { role: "assistant", content, api: "scripted", provider: "scripted", model: model.id, usage, stopReason: fail ? "error" : call ? "toolUse" : "stop", timestamp: Date.now(), ...(fail ? { errorMessage: bare ? "Validation error: The toolConfig field must be defined when using toolUse and toolResult content blocks." : process.env.SCRIPTED_ERROR || "ValidationException: scripted refusal" } : {}) };
       const stream = createAssistantMessageEventStream();
