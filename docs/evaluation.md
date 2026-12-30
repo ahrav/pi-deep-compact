@@ -91,7 +91,7 @@ npm run eval -- --sessions ~/.pi/agent/sessions --out ~/deep-compact-eval --coun
 |---|---|
 | `full`, `recent` | The full history, and the recent messages with an empty summary |
 | `pi` | Pi's compaction |
-| `now`, `waiting` | This extension with `ahead` on, and with its defaults |
+| `now`, `waiting` | This extension with its defaults, and with `ahead` off |
 | `medium`, `cheap` | `waiting` with effort `medium`, and with the model that `--cheap` names |
 | `@REF`, `@REF:-ahead` | The extension at a commit, with its defaults or with a switch off |
 | `v0.3` | The extension before it wrote ahead |

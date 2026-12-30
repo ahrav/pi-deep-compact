@@ -25,7 +25,7 @@ comes out about the same with both.
 
 The agent waits while the summary is written. In a test of version 0.3 on five sessions, compacted near 600,000 tokens with Claude
 Opus 5.6, that took 92 seconds on average and $3.72 for each compaction. The setting `ahead` cut it to zero seconds and $1.71 with
-about the same recall. It is off by default, since it can miss [a provider's stop](docs/settings.md#writing-ahead).
+about the same recall. It is on by default.
 
 [Methods and limits of these tests](docs/evaluation.md)
 
@@ -37,13 +37,13 @@ Every setting is optional. To change one, create `~/.pi/agent/deep-compact.json`
 {
   "model": "provider/model-id",
   "maxChars": 150000,
-  "ahead": false
+  "ahead": true
 }
 ```
 
 - `model` writes the summary. The default is the session's model, which also gives the cheapest requests.
 - `maxChars` limits the length of the summary.
-- `ahead` writes the summary while the agent works. Read [what it can miss](docs/settings.md#writing-ahead) before you turn it on.
+- `ahead` writes the summary while the agent works. With `false`, the agent waits for it. See [how the two take turns](docs/settings.md#writing-ahead).
 
 [All settings](docs/settings.md)
 

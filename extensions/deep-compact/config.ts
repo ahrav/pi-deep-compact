@@ -20,7 +20,7 @@ export interface Config {
 /** The switches of the config. The file says `true` or `false`, and the defaults below hold where it says nothing. */
 const SWITCHES = ["resendStopped", "ahead"] as const;
 
-export const DEFAULT_CONFIG: Config = { effort: "high", maxChars: 150_000, timeLimit: 240, resendStopped: false, ahead: false };
+export const DEFAULT_CONFIG: Config = { effort: "high", maxChars: 150_000, timeLimit: 240, resendStopped: false, ahead: true };
 /** The shortest summary that still has room for its sections and its file lists. */
 export const LEAST_CHARS = 4_000;
 

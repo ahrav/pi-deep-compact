@@ -8,6 +8,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { type AssistantMessage, isContextOverflow, isRetryableAssistantError, type Model } from "@earendil-works/pi-ai";
 import { type compact, getAgentDir } from "@earendil-works/pi-coding-agent";
+import type { Fence } from "./fence.ts";
 import { errorText, goesAgain, NAMED } from "./again.ts";
 
 export type Stream = NonNullable<Parameters<typeof compact>[7]>;
@@ -78,7 +79,7 @@ const LOAD_MS = 10_000;
  * file or that test STOP stands alone. Where the file does not load or its test throws, nobody can say what an error
  * was, so each one counts as a stop where stops stay.
  */
-async function wider(agentDir: string, stays: () => boolean): Promise<Reads> {
+export async function wider(agentDir: string, stays: () => boolean): Promise<Reads> {
   const file = join(agentDir, "extensions/model-fallback.ts");
   const doubt: Reads = ({ stopReason }) => (stopReason === "error" && stays() ? "doubt" : undefined);
   if (!existsSync(file)) return () => undefined;
@@ -136,12 +137,12 @@ function stopOf(answer: AssistantMessage, text: string, reads: Reads, refused: b
  * The kind of the stop of a turn that no answer follows, `closed` ahead of the others. A summary would carry that turn's text.
  * A fault, an abort or a full context behind the stop is no answer, so the turns before it are read too.
  * A doubt that the host's own test reads as a stop is `closed`, and counts under every setting.
+ * `entries` begins with the newest one, and is read up to the last answer.
  */
-export async function turnStopped(entries: readonly { type: string; message?: unknown; customType?: string }[], stays: () => boolean): Promise<Kind | undefined> {
-  const reads = await wider(getAgentDir(), stays);
+export function turnStopped(entries: Iterable<{ type: string; message?: unknown; customType?: string }>, reads: Reads): Kind | undefined {
   let found: Kind | undefined;
   let answered = false;
-  for (const { type, message, customType } of entries.toReversed()) {
+  for (const { type, message, customType } of entries) {
     // The mark stands ahead of the turn whose stream refused, and behind the message that the turn answers.
     if (type === "custom" && customType === REFUSED) return "closed";
     if (type !== "message") continue;
@@ -310,9 +311,35 @@ export interface SenderOptions {
   /**
    * The agent sends requests of its own meanwhile. AWS_MAX_ATTEMPTS counts for the whole process, so the variable stays as it
    * is, and a request to Bedrock ends at its first response with an error. The AWS client still repeats a call that brought
-   * no response at all.
+   * no response at all. A request leaves only while none of the agent's is out, and the fence counts it until its
+   * answer begins. So it takes the plain transport and no retry of the adapter: a request that broke off goes out again from here alone.
    */
-  beside?: boolean;
+  beside?: Fence | undefined;
+}
+
+/** The place of one request at the fence. `next` waits for its turn and counts a send, and `begun` takes that one off. */
+function placeAt(beside: Fence | undefined, signal: AbortSignal) {
+  // Counted from here on, so that the agent's next request lets this one go first.
+  let first = beside?.pass(signal);
+  first?.catch(() => {});
+  let off: (() => void) | undefined;
+  const begun = () => {
+    off?.();
+    off = undefined;
+  };
+  return {
+    begun,
+    next: async () => {
+      begun();
+      const mine = first ?? beside?.pass(signal);
+      first = undefined;
+      off = await mine;
+    },
+    end: () => {
+      begun();
+      first?.then((leave) => leave(), () => {});
+    },
+  };
 }
 
 /** The api of pi's adapter that sends through the AWS client. */
@@ -331,7 +358,7 @@ const AWS_API = "bedrock-converse-stream";
  *
  * Behind an abort the answer is what the model had written by then.
  */
-export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_000, beside = false }: SenderOptions): Stream {
+export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_000, beside }: SenderOptions): Stream {
   let test: Promise<Reads> | undefined;
   const stays = () => (typeof stay === "function" ? stay() : stay);
   const stoppedBy = (answer: AssistantMessage, kind: Kind) => new Stopped(`the provider stopped the summary (${errorText(answer) ?? answer.rawStopReason ?? "the model declined"})`, kind);
@@ -344,6 +371,14 @@ export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_0
   };
   return async (first, context, options) => {
     const signal = options?.signal ?? new AbortController().signal;
+    const place = placeAt(beside, signal);
+    try {
+      return await answerTo(first, context, options, signal, place);
+    } finally {
+      place.end();
+    }
+  };
+  async function answerTo(first: AnyModel, context: Parameters<Stream>[1], options: Parameters<Stream>[2], signal: AbortSignal, turn: ReturnType<typeof placeAt>): Promise<Awaited<ReturnType<Stream>>> {
     const size = context.messages.reduce((sum, { content }) => sum + (typeof content === "string" ? content.length : content.reduce((n, part) => n + ("text" in part ? part.text.length : 0), 0)), 0);
     const roomy = next.filter((model) => (model.id !== first.id || model.provider !== first.provider) && (!model.contextWindow || size <= model.contextWindow * 1.2));
     let failure = new Error("no request was sent");
@@ -360,6 +395,7 @@ export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_0
     let denied: unknown;
     const guarded = { ...options, onProviderStreamEvent: (event: unknown, model: AnyModel) => {
       refused ||= refuses(event);
+      turn.begun();
       return options?.onProviderStreamEvent?.(event as never, model as never);
     }, onPayload: async (payload: unknown, model: AnyModel) => {
       let sent: unknown;
@@ -377,6 +413,7 @@ export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_0
     for (const place of [first, ...roomy]) {
       let stops = 0;
       for (let sent = 1; sent <= SENDS; sent++) {
+        await turn.next();
         hold(reads);
         signal.throwIfAborted();
         const model = stays() && place.compat ? { ...place, compat: { ...place.compat, allowedFallbackModels: [] } } : place;
@@ -387,7 +424,7 @@ export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_0
         late.catch(() => {});
         const own = new AbortController();
         const request = () => {
-          running = stream(model, context, !beside ? guarded : { ...guarded, signal: AbortSignal.any([signal, own.signal]), onResponse: async (response, of) => {
+          running = stream(model, context, !beside ? guarded : { ...guarded, transport: "sse", maxRetries: 0, signal: AbortSignal.any([signal, own.signal]), onResponse: async (response, of) => {
             await options?.onResponse?.(response, of);
             if (response.status >= 400 && of.api === AWS_API) own.abort();
           } });
@@ -399,6 +436,7 @@ export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_0
           hold(reads);
           throw error;
         });
+        turn.begun();
         if (denied) throw denied;
         // The abort was this sender's own, and the answer holds the error of the provider.
         const answer = ended.stopReason === "aborted" && own.signal.aborted && !signal.aborted ? { ...ended, stopReason: "error" as const } : ended;
@@ -423,5 +461,5 @@ export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_0
     }
     // No later compaction sends the words again that a model stopped at each of its sends and no other model answered.
     throw spent ? stoppedBy(spent, "closed") : (large ?? failure);
-  };
+  }
 }

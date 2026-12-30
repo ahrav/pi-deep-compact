@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { MODEL, scriptedStream } from "./support.mjs";
+import { fence } from "../extensions/deep-compact/fence.ts";
 import { Barred, followers, isListed, list, Stopped, sender, stopsStay, TooLarge, TooLong } from "../extensions/deep-compact/stops.ts";
 
 const GOOD = "## Goal\n- one";
@@ -544,7 +545,7 @@ test("beside the agent a stop is one request too, and the agent's own calls keep
         assert.equal(process.env.AWS_MAX_ATTEMPTS, undefined);
         own ??= streamSimple(bedrock(agent.url), context, {}).result();
         return streamSimple(requested, words, options);
-      }, stay: true, beside: true, baseDelayMs: 1 });
+      }, stay: true, beside: fence(), baseDelayMs: 1 });
       await assert.rejects(send(bedrock(ours.url), context, {}), (error) => error instanceof Stopped && error.message.includes(text), `${status} ${text}`);
       await own;
       assert.deepEqual([ours.seen.count, agent.seen.count], [1, 3], `${status} ${text}`);
@@ -556,7 +557,7 @@ test("beside the agent a stop is one request too, and the agent's own calls keep
   // An ordinary limit is a fault, and the sender counts its own tries.
   const { seen, url, close } = await endpoint(429, "Too many requests");
   try {
-    const send = sender({ stream: (requested, words, options) => streamSimple(requested, words, options), stay: true, beside: true, baseDelayMs: 1 });
+    const send = sender({ stream: (requested, words, options) => streamSimple(requested, words, options), stay: true, beside: fence(), baseDelayMs: 1 });
     await assert.rejects(send(bedrock(url), context, {}), (error) => !(error instanceof Stopped) && /Too many requests/.test(error.message));
     assert.equal(seen.count, 4);
   } finally {

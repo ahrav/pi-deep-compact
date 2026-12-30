@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import { buildSessionProjection, convertToLlm, SessionManager } from "@earendil-works/pi-coding-agent";
 import { assistant, bedrockPayload, MODEL, result, scriptedStream, usage, user } from "./support.mjs";
 import { extendsPayload } from "../extensions/deep-compact/ahead.ts";
@@ -39,20 +39,23 @@ function world(config, answers, { window = 400_000, reserveTokens = 40_000, enab
   deepCompact(pi);
   const { stream, requests } = scriptedStream((index, prompt, signal) => answers(index, { ...requests[index] }, signal));
   const model = { ...MODEL, contextWindow: window };
-  const state = { tokens: 0, prompt: PROMPT.content, sent: (payload) => payload, used: { input: 4, cacheRead: 325_000 } };
+  const state = { tokens: 0, prompt: PROMPT.content, sent: (payload) => payload, begins: true, used: { input: 4, cacheRead: 325_000 } };
   const ctx = {
     model, cwd: dir, sessionManager: manager, getContextUsage: () => ({ tokens: state.tokens, contextWindow: window }), isProjectTrusted: () => true, getSystemPrompt: () => state.prompt,
     ui: { notify: (text) => notes.push(text), setStatus: () => {} },
     modelRegistry: { find: () => undefined, getAvailable: () => [], streamSimple: async (requested, context, options) => {
       const messages = context.messages[0].role === "system" ? context.messages : [{ role: "system", content: "" }, ...context.messages];
       try { await options.onPayload?.(payloadOf({ messages }), requested); } catch (error) { return { result: async () => ({ role: "assistant", content: [], stopReason: "error", errorMessage: error.message, usage: usage(0) }) }; }
-      return stream(requested, context, options);
+      const answer = stream(requested, context, options);
+      if (state.begins) await options.onProviderStreamEvent?.({ type: "begin" }, requested);
+      return answer;
     } },
   };
   const emit = async (name, event) => { let out; for (const handler of handlers[name] ?? []) out = (await handler({ type: name, ...event }, ctx)) ?? out; return out; };
   /** One turn of the agent: a request with all that stands so far, then what the turn adds. */
   const turn = async (messages, tokens, more = {}) => {
     const entries = () => buildSessionProjection(manager.getBranch());
+    await emit("context", { messages: [] });
     await emit("before_provider_request", { payload: state.sent(payloadOf({ messages: convertToLlm(entries().messages) })) });
     for (const message of messages) manager.appendMessage(message);
     state.tokens = tokens;
@@ -197,6 +200,270 @@ test("a short answer with no heading may decline in any words, so its stretch is
     const id = w.manager.getBranch()[0].id;
     assert.equal(readFileSync(join(process.env.PI_CODING_AGENT_DIR, "deep-compact-stops.txt"), "utf8"), `${id}\n${id} doubt\n`);
   }
+});
+
+const STOPPED = { ...assistant(""), stopReason: "error", errorMessage: "Provider stopped with: content_filtered", rawStopReason: "content_filtered" };
+
+test("behind a turn that the provider stopped, the work beside the agent sends nothing more and puts nothing in place", async () => {
+  // How the requests end that were out as the turn stopped. Each of these sent its stretch once more by itself.
+  const faults = [/stopped a turn that no answer follows/, []];
+  for (const [late, [says, marks]] of [
+    [{ stopReason: "error", errorMessage: "ValidationException: bad request" }, faults], [`## Goal\n${"x".repeat(20)}`, faults], [NOTE("late"), faults],
+    // A short text may be a stop of its own, so it closes the summaries of the session.
+    ["Going on with the next file.", [/is not sent again/, [[true, "doubt"]]]],
+  ]) {
+    const open = [];
+    const w = world({}, (_, request) => new Promise((done) => open.push(() => done(isLive(request) ? late : answer(_, request)))));
+    await fill(w);
+    assert.deepEqual(w.requests.map(isLive), [true, true, true]);
+    await w.turn([STOPPED], 326_000, { outcome: "error" });
+    open.splice(0).forEach((end) => end());
+    await settle();
+    await w.turn([user("go on"), STOPPED], 327_000, { outcome: "error" });
+    assert.equal(w.requests.length, 3);
+    const { compaction } = await w.compact();
+    assert.throws(() => compaction.summary, says);
+    assert.equal(w.requests.length, 3);
+    assert.deepEqual(w.customs("compaction-cap").map(({ stop, kind }) => [stop, kind]), marks);
+  }
+});
+
+test("a stopped turn bars a request that is about to go out, ahead of the end of that turn", async () => {
+  const open = [];
+  const w = world({}, (_, request) => new Promise((done) => open.push(() => done(isLive(request) ? { stopReason: "error", errorMessage: "ValidationException: bad request" } : answer(_, request)))));
+  await fill(w);
+  // The session holds the stopped message, and the event of the turn's end has not come yet.
+  w.manager.appendMessage(STOPPED);
+  open.splice(0).forEach((end) => end());
+  await settle();
+  assert.equal(w.requests.length, 3);
+});
+
+const FAULT = { stopReason: "error", errorMessage: "ValidationException: bad request" };
+
+test("while the agent waits for its own answer no request leaves beside it, and a tool's start or the turn's end lets it go", async () => {
+  for (const go of [
+    async (w) => { w.manager.appendMessage(assistant("", ["c-Z"])); await w.emit("tool_execution_start", { toolCallId: "c-Z", toolName: "bash", args: {} }); },
+    (w) => w.emit("turn_end", { outcome: "completed", entries: [], message: assistant("ok"), toolResults: [], context: { contextEntries: [], contextMessages: [], llmMessages: [] } }),
+    (w) => w.emit("agent_settled", { aborted: false }),
+  ]) {
+    const open = [];
+    const w = world({}, (_, request) => (isLive(request) ? new Promise((done) => open.push(() => done(FAULT))) : answer(_, request)));
+    await fill(w);
+    assert.deepEqual(w.requests.map(isLive), [true, true, true]);
+    await w.emit("context", { messages: [] });
+    open.splice(0).forEach((end) => end());
+    await settle();
+    // A tool of an earlier answer that calls another tool says nothing of the request that is out.
+    await w.emit("tool_execution_start", { toolCallId: "nested", toolName: "bash", args: {} });
+    await settle();
+    assert.equal(w.requests.length, 3);
+    await go(w);
+    await settle();
+    assert.deepEqual(w.requests.slice(3).map(isLive), [false, false, false]);
+  }
+});
+
+test("a stop that pi has not written into the session yet lets no request out", async () => {
+  const open = [];
+  const w = world({}, (_, request) => (isLive(request) ? new Promise((done) => open.push(() => done(FAULT))) : answer(_, request)));
+  await fill(w);
+  await w.emit("context", { messages: [] });
+  // The answer is known here, and the handlers of other extensions hold it up.
+  open.splice(0).forEach((end) => end());
+  await settle();
+  assert.equal(w.requests.length, 3);
+  await w.turn([STOPPED], 326_000, { outcome: "error" });
+  assert.equal(w.requests.length, 3);
+  assert.deepEqual(w.customs("compaction-cap"), []);
+});
+
+test("the agent's request waits for the notes that are about to leave", async () => {
+  const w = world({}, () => new Promise(() => {}));
+  await fill(w, ["A", "B", "C", "D", "E"], 60_000);
+  assert.equal(w.requests.length, 0);
+  // The end of the turn begins the work, and the agent goes on at once.
+  const order = [];
+  const { streamSimple } = w.ctx.modelRegistry;
+  w.ctx.modelRegistry.streamSimple = (...words) => { order.push("note"); return streamSimple(...words); };
+  const entries = buildSessionProjection(w.manager.getBranch());
+  w.state.tokens = 325_000;
+  await w.emit("turn_end", { outcome: "completed", entries: [], message: { ...assistant("ok"), usage: { ...usage(0), ...w.state.used } }, toolResults: [], context: { contextEntries: entries.entries, contextMessages: entries.messages, llmMessages: convertToLlm(entries.messages) } });
+  await w.emit("context", { messages: [] });
+  order.push("agent");
+  await settle();
+  assert.deepEqual(order, ["note", "note", "agent"]);
+  assert.equal(w.requests.length, 2);
+});
+
+test("the agent's request waits too while the work beside it has only begun", async () => {
+  const w = world({}, () => new Promise(() => {}));
+  await fill(w, ["A", "B", "C", "D", "E"], 60_000);
+  // The host's stop test takes a while to load, so no request is counted yet.
+  mkdirSync(join(process.env.PI_CODING_AGENT_DIR, "extensions"));
+  writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "extensions/model-fallback.ts"), "await new Promise((next) => setTimeout(next, 60)); export const stopped = () => false;");
+  const entries = buildSessionProjection(w.manager.getBranch());
+  w.state.tokens = 325_000;
+  await w.emit("turn_end", { outcome: "completed", entries: [], message: { ...assistant("ok"), usage: { ...usage(0), ...w.state.used } }, toolResults: [], context: { contextEntries: entries.entries, contextMessages: entries.messages, llmMessages: convertToLlm(entries.messages) } });
+  assert.equal(w.requests.length, 0);
+  await w.emit("context", { messages: [] });
+  assert.equal(w.requests.length, 2);
+});
+
+for (const reason of ["manual", "threshold", "overflow"]) {
+  test(`a ${reason} compaction does not race a summary still opening its gate`, async () => {
+    const w = world({}, () => STOPPED);
+    w.state.used = { input: 325_000 };
+    await fill(w, SHORT, 60_000);
+    let started, release;
+    const loading = new Promise((done) => { started = done; });
+    const waiting = new Promise((done) => { release = done; });
+    globalThis.openingGateInTest = () => { started(); return waiting; };
+    mkdirSync(join(process.env.PI_CODING_AGENT_DIR, "extensions"));
+    writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "extensions/model-fallback.ts"), "await globalThis.openingGateInTest(); export const stopped = () => false;");
+    try {
+      const entries = buildSessionProjection(w.manager.getBranch());
+      w.state.tokens = 325_000;
+      await w.emit("turn_end", { outcome: "completed", entries: [], message: { ...assistant("ok"), usage: { ...usage(0), ...w.state.used } }, toolResults: [], context: { contextEntries: entries.entries, contextMessages: entries.messages, llmMessages: convertToLlm(entries.messages) } });
+      await loading;
+      const pending = w.compact({ reason });
+      await settle();
+      release();
+      const { compaction } = await pending;
+      await settle();
+      assert.throws(() => compaction.summary, /provider stopped the summary/);
+      const requests = w.requests.map(({ context }) => JSON.stringify(context.messages.map(({ timestamp, ...message }) => message)));
+      assert.equal(new Set(requests).size, 1);
+      assert.equal(requests.length, 1);
+    } finally { release(); delete globalThis.openingGateInTest; }
+  });
+}
+
+test("notes that do not begin in time are ended ahead of the agent's request, and after two such tries no more are made", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const w = world({}, () => new Promise(() => {}));
+    w.state.begins = false;
+    await fill(w, SHORT);
+    for (const tries of [1, 2]) {
+      assert.equal(w.requests.length, tries);
+      const agent = w.emit("context", { messages: [] });
+      await settle();
+      mock.timers.tick(29_000);
+      await settle();
+      assert.equal(w.requests.at(-1).options.signal.aborted, false);
+      mock.timers.tick(1_000);
+      await agent;
+      assert.equal(w.requests.at(-1).options.signal.aborted, true);
+      // A request that ignores its end gives its place back a second later. No note goes out until the agent has its answer.
+      mock.timers.tick(1_000);
+      await settle();
+      assert.equal(w.requests.length, tries);
+      await w.turn([user("go on"), assistant("ok")], 326_000 + tries);
+    }
+    assert.equal(w.requests.length, 2);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("the time that a request waits for the agent does not count for the time limit", async () => {
+  mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  try {
+    const open = [];
+    const w = world({}, (_, request) => (isLive(request) ? new Promise((done) => open.push(() => done(FAULT))) : answer(_, request)));
+    await fill(w);
+    await w.emit("context", { messages: [] });
+    open.splice(0).forEach((end) => end());
+    await settle();
+    // An answer of the agent that takes longer than the whole summary may.
+    for (let i = 0; i < 10; i++) {
+      mock.timers.tick(60_000);
+      await settle();
+    }
+    assert.equal(w.requests.length, 3);
+    w.manager.appendMessage(assistant("", ["c-Z"]));
+    await w.emit("tool_execution_start", { toolCallId: "c-Z", toolName: "bash", args: {} });
+    await settle();
+    assert.deepEqual(w.requests.slice(3).map(isLive), [false, false, false]);
+    const out = await w.turn(round("G"), 335_000);
+    assert.deepEqual(out.entries[0].details.parts, ["A", "C", "E"].map(NOTE));
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("a bar from work that ended does not end the work behind it", async () => {
+  const open = [];
+  const w = world({}, () => new Promise((done) => open.push(() => done(FAULT))));
+  await fill(w);
+  // One request meets the bar. The others do not end, so the work ends a second later, behind the start of the next one.
+  w.manager.appendMessage(STOPPED);
+  open[0]();
+  await settle();
+  await w.turn([STOPPED], 326_000, { outcome: "error" });
+  assert.equal(w.requests.length, 3);
+  await w.turn(round("G"), 327_000);
+  const second = w.requests.slice(3);
+  assert.ok(second.length > 0);
+  await new Promise((next) => setTimeout(next, 1_700));
+  assert.ok(second.every(({ options }) => !options.signal.aborted));
+});
+
+test("behind a stopped turn a compaction does not wait for the work beside the agent", async () => {
+  const w = world({}, () => new Promise(() => {}));
+  await fill(w, SHORT);
+  w.manager.appendMessage(STOPPED);
+  const { compaction } = await w.compact();
+  assert.throws(() => compaction.summary, /stopped a turn that no answer follows/);
+  assert.equal(w.requests.length, 1);
+});
+
+test("a fork's mark that comes while a compaction waits for the summary bars it, and the cost is recorded", async () => {
+  let done;
+  const w = world({}, (_, request) => new Promise((end) => { done = () => end(answer(_, request)); }));
+  await fill(w, SHORT);
+  const compaction = w.compact();
+  await settle();
+  writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "deep-compact-stops.txt"), `${w.manager.getBranch()[0].id}\n`);
+  done();
+  const out = await compaction;
+  assert.throws(() => out.compaction.summary, /is not sent again/);
+  assert.equal(w.requests.length, 1);
+  assert.equal(w.paid.length, 1);
+});
+
+test("the end of a turn that the provider stopped ends the requests that are out", async () => {
+  const signals = [];
+  const w = world({}, (_index, _request, signal) => { signals.push(signal); return new Promise(() => {}); });
+  await fill(w);
+  assert.deepEqual(signals.map(({ aborted }) => aborted), [false, false, false]);
+  await w.turn([STOPPED], 326_000, { outcome: "error" });
+  assert.deepEqual(signals.map(({ aborted }) => aborted), [true, true, true]);
+});
+
+test("a summary that is ready as the provider stops a turn is not put in place, and its cost is recorded", async () => {
+  for (const next of ["turn", "compaction"]) {
+    const w = world({}, answer);
+    await fill(w, SHORT);
+    const sent = w.requests.length;
+    assert.ok(sent > 0);
+    if (next === "turn") assert.equal(await w.turn([user("D"), STOPPED], 335_000, { outcome: "error" }), undefined);
+    else for (const message of [user("D"), STOPPED]) w.manager.appendMessage(message);
+    const { compaction } = await w.compact();
+    assert.throws(() => compaction.summary, /stopped a turn that no answer follows/, next);
+    assert.equal(w.requests.length, sent);
+    assert.equal(w.paid.length, 1);
+  }
+});
+
+test("an answer behind a stopped turn lets the work begin again", async () => {
+  const w = world({}, answer);
+  await fill(w, SHORT.slice(0, 2), 60_000);
+  await w.turn([user("C"), STOPPED], 325_000, { outcome: "error" });
+  assert.equal(w.requests.length, 0);
+  await w.turn(round("D"), 326_000);
+  assert.ok(w.requests.length > 0);
 });
 
 test("a stop beside the agent leaves its mark, and nothing of the session goes out behind it", async () => {

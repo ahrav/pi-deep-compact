@@ -18,10 +18,11 @@
 
 ## Writing ahead
 
-This part applies with [`"ahead": true`](settings.md#writing-ahead).
+This part applies unless [`ahead`](settings.md#writing-ahead) is `false`.
 
 1. The work begins 40,000 tokens before pi's threshold, or a quarter of the threshold before it in a small window.
-2. The finished summary goes in at the end of a turn. All messages after its cut stay word for word.
+2. The agent and the requests for the summary take turns, so that none of them leaves behind a turn that the provider stopped.
+3. The finished summary goes in at the end of a turn. All messages after its cut stay word for word.
 
 If pi compacts first, it waits for the summary on its way. The extension writes a new summary, and reuses the notes that still
 fit, in these cases:

@@ -32,7 +32,7 @@ These count as a stop:
   load, every error counts as a stop
 
 If a provider stopped a turn of the agent, compaction pauses until a later turn has an answer. An empty answer, or one with thinking
-alone, is none. To continue, go back to before that turn with `/tree` and take no branch summary, or start a new session. Where
+alone, is none. A summary that is being written at that moment ends, and one that is ready is not used. To continue, go back to before that turn with `/tree` and take no branch summary, or start a new session. Where
 [repeated sends](#allow-repeated-sends) are allowed, a turn that a content filter or a cyber policy alone stopped pauses nothing.
 
 OpenAI can refuse a turn in words, and pi keeps them as a normal answer. The extension reads the refusal in the stream and leaves

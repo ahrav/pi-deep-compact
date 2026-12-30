@@ -32,6 +32,8 @@ const LEAD_MS = 15_000;
 const MARGIN_MS = 3_000;
 /** How long a failed compaction waits for its other requests, since one of them can still report a stop. */
 const SETTLE_MS = 1_500;
+/** The least time between two looks at a clock that can stand still. */
+const LOOK_MS = 100;
 const rank = (stop: Stopped) => (stop instanceof Barred ? 0 : ["again", "doubt", "closed"].indexOf(stop.kind) + 1);
 /** The share of the summary that pi's file lists may take. */
 const LISTS_SHARE = 0.1;
@@ -138,6 +140,8 @@ export interface FoldOptions {
   focus?: string;
   stream: Stream;
   signal?: AbortSignal;
+  /** The clock of the time limit. It can stand still while the work waits for the agent. */
+  now?: () => number;
   /** The parts of the last compaction's summary, oldest first. */
   earlier?: readonly string[];
   /** The session's file, named where a stretch has no notes. */
@@ -164,7 +168,21 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
   const { model, effort, maxChars, focus, onProgress } = options;
   const parts = options.earlier ?? [];
   const earlier = parts.length > 0;
-  const end = Date.now() + options.timeLimitMs - MARGIN_MS;
+  const now = options.now ?? Date.now;
+  const end = now() + options.timeLimitMs - MARGIN_MS;
+  /** Calls `then` once the clock has moved on by `ms`. */
+  const after = (ms: number, then: () => void): (() => void) => {
+    const until = now() + ms;
+    let timer: NodeJS.Timeout;
+    const look = () => {
+      const left = options.now ? until - now() : 0;
+      if (left <= 0) then();
+      else timer = setTimeout(look, Math.max(left, LOOK_MS)).unref();
+    };
+    // A process that has nothing else to do need not wait for a time limit.
+    timer = setTimeout(look, ms).unref();
+    return () => clearTimeout(timer);
+  };
   const messages = [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages];
   if (messages.length === 0) throw new Error("there is nothing to summarize");
   // The words of the user shape each note, so notes under other words do not count.
@@ -182,9 +200,10 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
   const ask = async (until: number, request: (signal: AbortSignal) => Promise<{ text: string; usage?: Usage }>) => {
     hard.throwIfAborted();
     // A timer can fire a millisecond early.
-    if (Date.now() >= until - 1) return { text: "", cut: true };
-    const clock = AbortSignal.timeout(Math.max(1, Math.ceil(until - Date.now())));
-    const signal = AbortSignal.any([hard, clock]);
+    if (now() >= until - 1) return { text: "", cut: true };
+    const clock = new AbortController();
+    const settled = after(Math.max(1, Math.ceil(until - now())), () => clock.abort(new Error("the time limit of the summary has passed")));
+    const signal = AbortSignal.any([hard, clock.signal]);
     const asked = request(signal);
     running.add(asked);
     try {
@@ -198,9 +217,10 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
         if (!stop || rank(error) > rank(stop)) stop = error;
         failure.abort();
       }
-      if (error instanceof Stopped || hard.aborted || !clock.aborted) throw error;
+      if (error instanceof Stopped || hard.aborted || !clock.signal.aborted) throw error;
       return { text: "", cut: true };
     } finally {
+      settled();
       running.delete(asked);
     }
   };
@@ -256,7 +276,7 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
     const sessionId = randomUUID();
     let begin!: (held: boolean) => void;
     const begun = new Promise<boolean>((resolve) => { begin = resolve; });
-    const timer = setTimeout(() => begin(false), LEAD_MS);
+    const begins = after(LEAD_MS, () => begin(false));
     const write = async ({ headings, share }: (typeof GROUPS)[number], cached: boolean) => {
       const length = Math.floor(limit * share);
       const plain = () => joinPlainly(oldest, headings, length);
@@ -286,7 +306,7 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
     try {
       return (await Promise.all(GROUPS.map(async (group, index) => write(group, index === 0 || (await begun))))).join("\n\n");
     } finally {
-      clearTimeout(timer);
+      begins();
     }
   };
 
@@ -294,7 +314,7 @@ export async function foldCompaction(preparation: Preparation, options: FoldOpti
     const { readFiles, modifiedFiles } = filesOf(preparation.fileOps, messages);
     const lists = fileLists({ readFiles, modifiedFiles }, maxChars * LISTS_SHARE);
     const room = maxChars - (lists ? lists.length + 2 : 0);
-    const until = earlier ? Date.now() + (end - Date.now()) * NOTES_TIME : end;
+    const until = earlier ? now() + (end - now()) * NOTES_TIME : end;
     // The length of the notes follows the length of their stretch.
     const budget = Math.floor(room * (earlier ? NEW_SHARE : 1));
     const least = Math.min(LEAST_NOTE, budget / (2 * stretches.length));

@@ -4,6 +4,9 @@
 // evals/run.mjs, see `evaluate`. With SCRIPTED_WINDOW its usage follows the size of the request, so that pi compacts by itself.
 // The provider refuses a turn of the agent whose last message holds SCRIPTED_REFUSAL as the API of OpenAI can: an event of the
 // stream says so, and the words come as the text of an answer that ended well.
+// The provider stops a turn of the agent whose last message holds SCRIPTED_STOP. With SCRIPTED_LATE each note that stands
+// behind the agent's conversation ends on an ordinary fault, that many milliseconds after its request.
+// SCRIPTED_STOP_PAUSE ends the open notes on a fault when pi reports the stop, then delays persistence for that many milliseconds.
 import { appendFileSync } from "node:fs";
 import { createAssistantMessageEventStream, getCurrentTools } from "@earendil-works/pi-ai";
 
@@ -71,6 +74,17 @@ function evaluate(last, context, tools, turns) {
 
 export default function (pi) {
   let count = 0;
+  const pause = Number(process.env.SCRIPTED_STOP_PAUSE);
+  let sawStop;
+  const observed = pause ? new Promise((done) => { sawStop = done; }) : undefined;
+  if (observed) pi.on("message_end", async ({ message }) => {
+    if (message.role !== "assistant" || message.rawStopReason !== "content_filtered") return;
+    const log = (kind) => appendFileSync(process.env.SCRIPTED_LOG, `${JSON.stringify({ kind })}\n`);
+    log("agent-stop-observed");
+    sawStop();
+    await new Promise((done) => setTimeout(done, pause));
+    log("message-end-finished");
+  });
   pi.registerProvider("scripted", {
     name: "scripted", apiKey: "scripted", baseUrl: "http://127.0.0.1:9", api: "scripted",
     models: [{ id: "m", name: "m", reasoning: true, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: Number(process.env.SCRIPTED_WINDOW || 200_000), maxTokens: 8_000 }],
@@ -97,13 +111,23 @@ export default function (pi) {
       const content = call ? [{ type: "toolCall", id: `call-${++count}`, ...call }] : [{ type: "text", text }];
       const message = { role: "assistant", content, api: "scripted", provider: "scripted", model: model.id, usage, stopReason: fail ? "error" : call ? "toolUse" : "stop", timestamp: Date.now(), ...(fail ? { errorMessage: bare ? "Validation error: The toolConfig field must be defined when using toolUse and toolResult content blocks." : process.env.SCRIPTED_ERROR || "ValidationException: scripted refusal" } : {}) };
       const stream = createAssistantMessageEventStream();
+      const failed = (errorMessage, more = {}) => ({ ...message, content: [], stopReason: "error", errorMessage, ...more });
       const run = async () => {
-        let end = message;
+        let end = kind === "agent" && process.env.SCRIPTED_STOP && last.includes(process.env.SCRIPTED_STOP) ? failed("Provider stopped with: content_filtered", { rawStopReason: "content_filtered" }) : message;
         try {
           await options?.onPayload?.({ system, messages: context.messages.filter((m) => m.role !== "system").map((m) => ({ role: m.role, content: m.content })) }, model);
           if (process.env.SCRIPTED_LOG) appendFileSync(process.env.SCRIPTED_LOG, `${JSON.stringify({ kind, size, prompt: process.env.SCRIPTED_WRITER ? last.slice(-200) : prompt, system: process.env.SCRIPTED_WRITER ? "" : system, reasoning: options?.reasoning })}\n`);
         } catch (error) {
-          end = { ...message, content: [], stopReason: "error", errorMessage: error.message };
+          end = failed(error.message);
+        }
+        // The answer begins here, and a fault can end it later.
+        if (kind !== "agent") await options?.onProviderStreamEvent?.({ type: "begin" }, model);
+        if (observed && kind === "live") {
+          await observed;
+          end = failed("ValidationException: bad request");
+        } else if (process.env.SCRIPTED_LATE && kind === "live") {
+          await new Promise((next) => setTimeout(next, Number(process.env.SCRIPTED_LATE)));
+          end = failed("ValidationException: bad request");
         }
         if (kind === "agent" && process.env.SCRIPTED_REFUSAL && last.includes(process.env.SCRIPTED_REFUSAL)) {
           const words = "I cannot help with this example.";
