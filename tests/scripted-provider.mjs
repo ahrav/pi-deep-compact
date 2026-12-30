@@ -4,6 +4,7 @@
 // evals/run.mjs, see `evaluate`. With SCRIPTED_WINDOW its usage follows the size of the request, so that pi compacts by itself.
 // The provider stops a turn of the agent whose last message holds SCRIPTED_STOP. With SCRIPTED_LATE each note that stands
 // behind the agent's conversation ends on an ordinary fault, that many milliseconds after its request.
+// SCRIPTED_STOP_PAUSE ends the open notes on a fault when pi reports the stop, then delays persistence for that many milliseconds.
 import { appendFileSync } from "node:fs";
 import { createAssistantMessageEventStream, getCurrentTools } from "@earendil-works/pi-ai";
 
@@ -71,6 +72,17 @@ function evaluate(last, context, tools, turns) {
 
 export default function (pi) {
   let count = 0;
+  const pause = Number(process.env.SCRIPTED_STOP_PAUSE);
+  let sawStop;
+  const observed = pause ? new Promise((done) => { sawStop = done; }) : undefined;
+  if (observed) pi.on("message_end", async ({ message }) => {
+    if (message.role !== "assistant" || message.rawStopReason !== "content_filtered") return;
+    const log = (kind) => appendFileSync(process.env.SCRIPTED_LOG, `${JSON.stringify({ kind })}\n`);
+    log("agent-stop-observed");
+    sawStop();
+    await new Promise((done) => setTimeout(done, pause));
+    log("message-end-finished");
+  });
   pi.registerProvider("scripted", {
     name: "scripted", apiKey: "scripted", baseUrl: "http://127.0.0.1:9", api: "scripted",
     models: [{ id: "m", name: "m", reasoning: true, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: Number(process.env.SCRIPTED_WINDOW || 200_000), maxTokens: 8_000 }],
@@ -106,7 +118,10 @@ export default function (pi) {
         } catch (error) {
           end = failed(error.message);
         }
-        if (process.env.SCRIPTED_LATE && kind === "live") {
+        if (observed && kind === "live") {
+          await observed;
+          end = failed("ValidationException: bad request");
+        } else if (process.env.SCRIPTED_LATE && kind === "live") {
           await new Promise((next) => setTimeout(next, Number(process.env.SCRIPTED_LATE)));
           end = failed("ValidationException: bad request");
         }

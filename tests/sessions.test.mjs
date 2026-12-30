@@ -85,3 +85,15 @@ test("behind a turn that the provider stopped a real pi sends no note, and it pu
   assert.match(failed.join(), /stopped a turn that no answer follows/);
   assert.equal(compactions.length, 0);
 });
+
+test("no note goes out after pi has reported a stop that it has not yet persisted", async () => {
+  const commands = [...Array.from({ length: 8 }, (_, i) => say(i + 1, "go on", 60_000)), say(9, "STOP HERE", 23), { type: "compact" }];
+  const { failed, compactions, requests } = await session(commands, { config: {}, settings: { compaction: { reserveTokens: 40_000 } }, env: { SCRIPTED_PACE: "300", SCRIPTED_STOP_PAUSE: "500", SCRIPTED_STOP: "STOP HERE" } });
+  const kinds = requests.map(({ kind }) => kind);
+  const seen = kinds.indexOf("agent-stop-observed"), finished = kinds.indexOf("message-end-finished");
+  assert.ok(seen >= 0 && finished > seen);
+  assert.ok(kinds.slice(0, seen).includes("live"), "notes were out as the stop arrived");
+  assert.deepEqual(kinds.slice(seen + 1), ["message-end-finished"]);
+  assert.match(failed.join(), /stopped a turn that no answer follows/);
+  assert.equal(compactions.length, 0);
+});

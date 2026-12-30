@@ -24,7 +24,7 @@ function setup(answers, { model = MODEL, models = {}, cwd = agentDir } = {}) {
 }
 
 test("it registers the compaction hook, and beside it only what the work ahead needs", () => {
-  assert.deepEqual(Object.keys(setup([]).handlers).sort(), ["agent_settled", "before_provider_request", "session_before_compact", "session_compact", "session_shutdown", "session_tree", "turn_end"]);
+  assert.deepEqual(Object.keys(setup([]).handlers).sort(), ["agent_settled", "before_provider_request", "context", "session_before_compact", "session_compact", "session_shutdown", "session_tree", "tool_execution_start", "turn_end"]);
   writeFileSync(join(agentDir, "deep-compact.json"), '{"ahead":false}');
   assert.deepEqual(Object.keys(setup([]).handlers), ["session_before_compact"]);
 });
@@ -417,6 +417,31 @@ test("behind a stopped turn no summary goes out, under each reason of a compacti
   assert.equal(await run([filtered]), "none");
   assert.equal(await run([turn({ content: [{ type: "text", text: "done" }] })]), SUMMARY);
   assert.equal(await run([turn({ stopReason: "error", errorMessage: "429 rate limit" })]), SUMMARY);
+});
+
+test("the word that stops stay holds from opening, even while the host test loads", async () => {
+  writeFileSync(join(agentDir, "deep-compact.json"), '{"ahead":false,"resendStopped":true}');
+  const list = join(agentDir, "stops-stay-dirs.txt");
+  writeFileSync(list, agentDir);
+  const file = join(agentDir, "extensions/model-fallback.ts");
+  mkdirSync(join(agentDir, "extensions"));
+  let started, release;
+  const loading = new Promise((resolve) => { started = resolve; });
+  const wait = new Promise((resolve) => { release = resolve; });
+  globalThis.deepCompactTestAtImport = () => { started(); return wait; };
+  writeFileSync(file, "await globalThis.deepCompactTestAtImport(); export const stopped = () => false;");
+  try {
+    const s = setup([SUMMARY]);
+    const result = s.run({ ...at(1_000), reason: "manual", branchEntries: [turn({ ...stopped })] });
+    await Promise.race([loading, result.then(() => { throw new Error("the host test did not load"); })]);
+    writeFileSync(list, "");
+    release();
+    assert.match(fails(await result), /stopped a turn that no answer follows/);
+    assert.equal(s.requests.length, 0);
+  } finally {
+    release();
+    delete globalThis.deepCompactTestAtImport;
+  }
 });
 
 test("behind a stopped turn the word that stops stay ends the sends of a summary at work", async () => {

@@ -8,6 +8,7 @@ messages stay.
 | `extensions/deep-compact/index.ts` | The `session_before_compact` handler: config, model, length, status |
 | `extensions/deep-compact/gate.ts` | What keeps a session from sending, and the mark of a failure |
 | `extensions/deep-compact/ahead.ts` | The summary beside the agent, and requests that read its cache |
+| `extensions/deep-compact/fence.ts` | Holds the requests beside the agent while its own request is out |
 | `extensions/deep-compact/fold.ts` | Notes, time limit, the parts of the summary |
 | `extensions/deep-compact/spans.ts` | What of a message reaches the model, the segments, the notes that are held for a later try |
 | `extensions/deep-compact/join.ts` | The sections, the request that shortens the oldest parts, the same with no model |
@@ -39,11 +40,11 @@ Tests fail when one of these breaks.
 - A finished note is written once. A failure keeps it in its entry, and the next try sends only the stretches without one.
 - The summary, with its file lists, never passes `maxChars`, whatever the model writes and however many compactions came before.
 - The new notes and the newest parts stay byte for byte while the summary fits. The oldest parts are shortened first.
-- The whole ends inside `timeLimit`. Behind it the summary says which messages have no notes and which file holds them.
+- The whole ends inside `timeLimit`. Beside the agent the time in which a request waits for the agent's answer does not count. Behind it the summary says which messages have no notes and which file holds them.
 - After one failure or an abort by the user no request starts, no partial answer is taken, and no progress is reported.
 - Only a stop by the content filter or the cyber policy alone may go out again, see `again.ts`. Every other one is sent once, under every setting. The AWS client below pi sends no request again by itself, so each send here is one request there. Beside the agent that holds for each request that gets a response: the process-wide AWS_MAX_ATTEMPTS stays untouched there. One that a model stopped at each of its sends is closed where no other model answered.
 - Where stops stay, a stopped request is sent once, and no later compaction of the session, its source or its forks sends one. Doubt counts as a stop.
-- Behind a turn that a provider stopped, no compaction sends a request until a later turn has an answer, since a summary carries the turn's text. A fault, an abort or a full context is no answer. A stop that may go out again counts only where stops stay. The agent goes on beside the work, so its last turn is read again ahead of each request and at the end of each turn.
+- Behind a turn that a provider stopped, no compaction sends a request until a later turn has an answer, since a summary carries the turn's text. A fault, an abort or a full context is no answer. A stop that may go out again counts only where stops stay. The agent goes on beside the work, so its last turn is read again ahead of each request and at the end of each turn. Beside the agent no request leaves while the agent's own is out: nobody knows yet whether the provider stops that one, and pi writes the answer into the session only behind the handlers of every extension.
 - Stops stay unless `resendStopped` is `true` in a `deep-compact.json` that reads. Even then one source that says so is enough: the setting, the session's directory, the process's directory. Each is asked at the moment of a send, and one that stands and does not read says so too.
 - With `ahead`, a request goes behind the agent's conversation only where its payload begins with all of the agent's last one, and where the provider's cache served or took that one. A summary that is ready stands only for the messages it was written from. A fault beside the agent leaves no mark, and an abort of the agent ends all work beside it.
 - This extension is the one writer. A failure ends the compaction as pi's own failure does and leaves one entry, `compaction-cap`. The next automatic try comes at a tenth more context.

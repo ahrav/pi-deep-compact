@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -53,6 +53,7 @@ function world(config, answers, { window = 400_000, reserveTokens = 40_000, enab
   /** One turn of the agent: a request with all that stands so far, then what the turn adds. */
   const turn = async (messages, tokens, more = {}) => {
     const entries = () => buildSessionProjection(manager.getBranch());
+    await emit("context", { messages: [] });
     await emit("before_provider_request", { payload: state.sent(payloadOf({ messages: convertToLlm(entries().messages) })) });
     for (const message of messages) manager.appendMessage(message);
     state.tokens = tokens;
@@ -194,6 +195,8 @@ test("a short answer with no heading may decline in any words, so its stretch is
     const { compaction } = await w.compact();
     assert.throws(() => compaction.summary, /is not sent again/);
     assert.equal(w.requests.length, 1);
+    const id = w.manager.getBranch()[0].id;
+    assert.equal(readFileSync(join(process.env.PI_CODING_AGENT_DIR, "deep-compact-stops.txt"), "utf8"), `${id}\n${id} doubt\n`);
   }
 });
 
@@ -232,6 +235,117 @@ test("a stopped turn bars a request that is about to go out, ahead of the end of
   open.splice(0).forEach((end) => end());
   await settle();
   assert.equal(w.requests.length, 3);
+});
+
+const FAULT = { stopReason: "error", errorMessage: "ValidationException: bad request" };
+
+test("while the agent waits for its own answer no request leaves beside it, and a tool's start or the turn's end lets it go", async () => {
+  for (const go of [
+    async (w) => { w.manager.appendMessage(assistant("", ["c-Z"])); await w.emit("tool_execution_start", { toolCallId: "c-Z", toolName: "bash", args: {} }); },
+    (w) => w.emit("turn_end", { outcome: "completed", entries: [], message: assistant("ok"), toolResults: [], context: { contextEntries: [], contextMessages: [], llmMessages: [] } }),
+    (w) => w.emit("agent_settled", { aborted: false }),
+  ]) {
+    const open = [];
+    const w = world({}, (_, request) => (isLive(request) ? new Promise((done) => open.push(() => done(FAULT))) : answer(_, request)));
+    await fill(w);
+    assert.deepEqual(w.requests.map(isLive), [true, true, true]);
+    await w.emit("context", { messages: [] });
+    open.splice(0).forEach((end) => end());
+    await settle();
+    // A tool of an earlier answer that calls another tool says nothing of the request that is out.
+    await w.emit("tool_execution_start", { toolCallId: "nested", toolName: "bash", args: {} });
+    await settle();
+    assert.equal(w.requests.length, 3);
+    await go(w);
+    await settle();
+    assert.deepEqual(w.requests.slice(3).map(isLive), [false, false, false]);
+  }
+});
+
+test("a stop that pi has not written into the session yet lets no request out", async () => {
+  const open = [];
+  const w = world({}, (_, request) => (isLive(request) ? new Promise((done) => open.push(() => done(FAULT))) : answer(_, request)));
+  await fill(w);
+  await w.emit("context", { messages: [] });
+  // The answer is known here, and the handlers of other extensions hold it up.
+  open.splice(0).forEach((end) => end());
+  await settle();
+  assert.equal(w.requests.length, 3);
+  await w.turn([STOPPED], 326_000, { outcome: "error" });
+  assert.equal(w.requests.length, 3);
+  assert.deepEqual(w.customs("compaction-cap"), []);
+});
+
+test("the agent's request waits for the notes that are about to leave", async () => {
+  const w = world({}, () => new Promise(() => {}));
+  await fill(w, ["A", "B", "C", "D", "E"], 60_000);
+  assert.equal(w.requests.length, 0);
+  // The end of the turn begins the work, and the agent goes on at once.
+  const order = [];
+  const { streamSimple } = w.ctx.modelRegistry;
+  w.ctx.modelRegistry.streamSimple = (...words) => { order.push("note"); return streamSimple(...words); };
+  const entries = buildSessionProjection(w.manager.getBranch());
+  w.state.tokens = 325_000;
+  await w.emit("turn_end", { outcome: "completed", entries: [], message: { ...assistant("ok"), usage: { ...usage(0), ...w.state.used } }, toolResults: [], context: { contextEntries: entries.entries, contextMessages: entries.messages, llmMessages: convertToLlm(entries.messages) } });
+  await w.emit("context", { messages: [] });
+  order.push("agent");
+  await settle();
+  assert.deepEqual(order, ["note", "note", "agent"]);
+  assert.equal(w.requests.length, 2);
+});
+
+test("the agent's request waits too while the work beside it has only begun", async () => {
+  const w = world({}, () => new Promise(() => {}));
+  await fill(w, ["A", "B", "C", "D", "E"], 60_000);
+  // The host's stop test takes a while to load, so no request is counted yet.
+  mkdirSync(join(process.env.PI_CODING_AGENT_DIR, "extensions"));
+  writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "extensions/model-fallback.ts"), "await new Promise((next) => setTimeout(next, 60)); export const stopped = () => false;");
+  const entries = buildSessionProjection(w.manager.getBranch());
+  w.state.tokens = 325_000;
+  await w.emit("turn_end", { outcome: "completed", entries: [], message: { ...assistant("ok"), usage: { ...usage(0), ...w.state.used } }, toolResults: [], context: { contextEntries: entries.entries, contextMessages: entries.messages, llmMessages: convertToLlm(entries.messages) } });
+  assert.equal(w.requests.length, 0);
+  await w.emit("context", { messages: [] });
+  assert.equal(w.requests.length, 2);
+});
+
+test("a bar from work that ended does not end the work behind it", async () => {
+  const open = [];
+  const w = world({}, () => new Promise((done) => open.push(() => done(FAULT))));
+  await fill(w);
+  // One request meets the bar. The others do not end, so the work ends a second later, behind the start of the next one.
+  w.manager.appendMessage(STOPPED);
+  open[0]();
+  await settle();
+  await w.turn([STOPPED], 326_000, { outcome: "error" });
+  assert.equal(w.requests.length, 3);
+  await w.turn(round("G"), 327_000);
+  const second = w.requests.slice(3);
+  assert.ok(second.length > 0);
+  await new Promise((next) => setTimeout(next, 1_700));
+  assert.ok(second.every(({ options }) => !options.signal.aborted));
+});
+
+test("behind a stopped turn a compaction does not wait for the work beside the agent", async () => {
+  const w = world({}, () => new Promise(() => {}));
+  await fill(w, SHORT);
+  w.manager.appendMessage(STOPPED);
+  const { compaction } = await w.compact();
+  assert.throws(() => compaction.summary, /stopped a turn that no answer follows/);
+  assert.equal(w.requests.length, 1);
+});
+
+test("a fork's mark that comes while a compaction waits for the summary bars it, and the cost is recorded", async () => {
+  let done;
+  const w = world({}, (_, request) => new Promise((end) => { done = () => end(answer(_, request)); }));
+  await fill(w, SHORT);
+  const compaction = w.compact();
+  await settle();
+  writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "deep-compact-stops.txt"), `${w.manager.getBranch()[0].id}\n`);
+  done();
+  const out = await compaction;
+  assert.throws(() => out.compaction.summary, /is not sent again/);
+  assert.equal(w.requests.length, 1);
+  assert.equal(w.paid.length, 1);
 });
 
 test("the end of a turn that the provider stopped ends the requests that are out", async () => {

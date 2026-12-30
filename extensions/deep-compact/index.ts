@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { type CompactionEntry, type ExtensionAPI, type ExtensionContext, getAgentDir, type SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
 import { workAhead } from "./ahead.ts";
 import { type Config, DEFAULT_CONFIG, LEAST_CHARS, readConfig } from "./config.ts";
+import type { Fence } from "./fence.ts";
 import { type Compaction, type Details, type FoldOptions, foldCompaction, joinParts, type Preparation, splitFileLists } from "./fold.ts";
 import { type Gate, heldOn, openGate } from "./gate.ts";
 import { followers, sender } from "./stops.ts";
@@ -104,7 +105,7 @@ export default function deepCompact(pi: ExtensionAPI): void {
    * Writes the summary of a span. A session with no model is left to pi. `beside` stands for a summary that is written while
    * the agent works.
    */
-  const compose = async ({ preparation: given, branchEntries }: Pick<SessionBeforeCompactEvent, "preparation" | "branchEntries">, ctx: ExtensionContext, gate: Gate, more: Partial<FoldOptions>, beside = false): Promise<Compaction | undefined> => {
+  const compose = async ({ preparation: given, branchEntries }: Pick<SessionBeforeCompactEvent, "preparation" | "branchEntries">, ctx: ExtensionContext, gate: Gate, more: Partial<FoldOptions>, beside?: Fence): Promise<Compaction | undefined> => {
     const registry = ctx.modelRegistry;
     const { config, model } = setUp(ctx, beside ? undefined : (message) => ctx.ui.notify(`deep-compact: ${message}`, "warning"));
     if (!model) return undefined;
@@ -117,6 +118,7 @@ export default function deepCompact(pi: ExtensionAPI): void {
       earlier,
       sessionFile: ctx.sessionManager.getSessionFile() ?? "",
       stream: sender({ stream: (requested, context, options) => registry.streamSimple(requested, context, options), next: followers(getAgentDir(), registry.getAvailable()), stay: gate.stay, bar: gate.bar, beside }),
+      ...(beside && { now: beside.now }),
       ...more,
     });
   };

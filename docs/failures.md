@@ -26,15 +26,18 @@ session.
 These count as a stop:
 
 - a content filter, a cyber policy, a refusal, or a guardrail
-- a short answer without a heading, or an error that may be a stop
+- a short answer without a heading, or an error that may be a stop. The model can also write such a text for no such reason, and
+  then the session and its forks get no further summary either
 - an error that `stopped(message)` in `~/.pi/agent/extensions/model-fallback.ts` recognizes. If that file exists and fails to
   load, every error counts as a stop
 
 If a provider stopped a turn of the agent, compaction pauses until a later turn has an answer. A summary that is being written at
-that moment ends, and one that is ready is not used. To continue, go back to before that
-turn with `/tree` and take no branch summary, or start a new session.
+that moment ends, and one that is ready is not used. To continue, go back to before that turn with `/tree` and take no branch
+summary, or start a new session. Where [repeated sends](#allow-repeated-sends) are allowed, a turn that a content filter or a
+cyber policy alone stopped pauses nothing.
 
-`~/.pi/agent/deep-compact-stops.txt` lists the stopped sessions by the id of their first entry.
+`~/.pi/agent/deep-compact-stops.txt` lists the stopped sessions by the id of their first entry. A second line has the id with
+`closed` for a certain stop that never goes out again, or with `doubt` for one that is not certain.
 
 ### Allow repeated sends
 

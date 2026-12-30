@@ -19,7 +19,8 @@
 ## Writing ahead
 
 1. The work begins 40,000 tokens before pi's threshold, or a quarter of the threshold before it in a small window.
-2. The finished summary goes in at the end of a turn. All messages after its cut stay word for word.
+2. While the agent waits for its own answer, no new request for the summary goes out. Those that are out already go on.
+3. The finished summary goes in at the end of a turn. All messages after its cut stay word for word.
 
 If pi compacts first, it waits for the summary on its way. The extension writes a new summary, and reuses the notes that still
 fit, in these cases:

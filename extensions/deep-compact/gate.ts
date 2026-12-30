@@ -24,6 +24,11 @@ const sinceCompaction = (branch: readonly SessionEntry[]): readonly SessionEntry
 /** The finished notes that the last failure since the last compaction of this branch left. */
 export const heldOn = (branch: readonly SessionEntry[]): Note[] => notesOf(marks(sinceCompaction(branch)).at(-1)?.notes);
 
+/** The entries of the branch from its end back to its start, read as far as they are asked for. */
+export function* backwards(session: Pick<ExtensionContext["sessionManager"], "getLeafEntry" | "getEntry">): Generator<SessionEntry> {
+  for (let entry = session.getLeafEntry(); entry; entry = entry.parentId ? session.getEntry(entry.parentId) : undefined) yield entry;
+}
+
 export interface Gate {
   /** Why no summary may go out now. */
   refusal?: string;
@@ -39,9 +44,9 @@ export interface Gate {
 
 /**
  * `patient` holds a try back until the context has grown by a tenth since the last failure. `turns` gives the branch as it stands,
- * for work beside an agent that goes on. While a compaction runs the agent waits, and BRANCH is that branch.
+ * the newest entry first, for work beside an agent that goes on. While a compaction runs the agent waits, and `branch` is that one.
  */
-export async function openGate(pi: ExtensionAPI, ctx: ExtensionContext, branch: readonly SessionEntry[], { tokens, patient, turns = () => branch }: { tokens: number; patient: boolean; turns?: () => readonly SessionEntry[] }): Promise<Gate> {
+export async function openGate(pi: ExtensionAPI, ctx: ExtensionContext, branch: readonly SessionEntry[], { tokens, patient, turns = () => branch.toReversed() }: { tokens: number; patient: boolean; turns?: () => Iterable<SessionEntry> }): Promise<Gate> {
   const agentDir = getAgentDir();
   const settings = join(agentDir, "deep-compact.json");
   // Asked again at each send, and the first yes holds for the whole compaction. A reload meanwhile takes `ctx` away, and the session stays the same.
@@ -55,9 +60,11 @@ export async function openGate(pi: ExtensionAPI, ctx: ExtensionContext, branch: 
     const closed = !stay();
     return marks(session.sessionManager.getEntries()).some((mark) => mark.stop && (mark.kind === "closed" || !closed)) || isListed(agentDir, origin, closed);
   };
-  const reads = await wider(agentDir, stay);
+  // The first rule that keeps stops holds before the host test loads. A mark may already forbid this try.
+  const markedAtOpen = marked();
+  const reads = markedAtOpen ? () => undefined : await wider(agentDir, stay);
   const barred = (): string | undefined => {
-    if (marked()) return BARRED;
+    if (markedAtOpen || marked()) return BARRED;
     const turn: Kind | undefined = turnStopped(turns(), reads);
     return turn === "closed" || (turn !== undefined && stay()) ? TURN : undefined;
   };
@@ -84,7 +91,7 @@ export async function openGate(pi: ExtensionAPI, ctx: ExtensionContext, branch: 
       const stop = error instanceof Stopped;
       if (error instanceof Barred || (cancelled && !(stop && (error.kind !== "again" || stay())))) return;
       try {
-        if (stop) list(agentDir, origin, error.kind === "closed");
+        if (stop) list(agentDir, origin, error.kind);
       } catch {
         // The entry below holds the stop for this session.
       }

@@ -4,11 +4,12 @@
  */
 import { getCurrentSystemMessage, getCurrentSystemPrompt, type Message as Words, type Model, normalizeContext } from "@earendil-works/pi-ai";
 import { buildSessionProjection, type ContextUsage, estimateTokens, type ExtensionAPI, type ExtensionContext, findCutPoint, getAgentDir, type ProjectedSessionEntry, type SessionBeforeCompactEvent, type SessionEntry, SettingsManager, type TurnEndEvent } from "@earendil-works/pi-coding-agent";
+import { type Fence, fence } from "./fence.ts";
 import { type Compaction, type FoldOptions, fileOpsOf, type Live, type Preparation } from "./fold.ts";
-import { type Gate, heldOn, openGate } from "./gate.ts";
+import { backwards, type Gate, heldOn, openGate } from "./gate.ts";
 import { LIVE } from "./instructions.ts";
 import { keyOf, type Message, type Note } from "./spans.ts";
-import { Stopped, sender } from "./stops.ts";
+import { Barred, Stopped, sender } from "./stops.ts";
 
 /**
  * Tokens ahead of the threshold at which the work begins. Coding sessions grew by 11,000 tokens at the median in the four minutes
@@ -34,7 +35,7 @@ export interface Host {
   elsewhere: (ctx: ExtensionContext) => boolean;
   /** The model that writes the summary. */
   writer: (ctx: ExtensionContext) => Model<any> | undefined;
-  compose: (span: Span, ctx: ExtensionContext, gate: Gate, more: Partial<FoldOptions>, beside: boolean) => Promise<Compaction | undefined>;
+  compose: (span: Span, ctx: ExtensionContext, gate: Gate, more: Partial<FoldOptions>, beside: Fence) => Promise<Compaction | undefined>;
 }
 
 /** The part of a payload that a provider's cache reads ahead of the messages. */
@@ -106,6 +107,13 @@ export function workAhead(pi: ExtensionAPI, host: Host) {
   let payload: unknown;
   let sentAt = 0;
   let opening = false;
+  const agent = fence();
+  /** The last answer of the agent as its request went out. */
+  let answered: string | undefined;
+  const lastAnswer = (ctx: ExtensionContext): string | undefined => {
+    for (const entry of backwards(ctx.sessionManager)) if (entry.type === "message" && entry.message.role === "assistant") return entry.id;
+    return undefined;
+  };
   /** Counts up where all work ends, so that work which was about to begin sees it. */
   let era = 0;
 
@@ -150,7 +158,7 @@ export function workAhead(pi: ExtensionAPI, host: Host) {
     const sessionId = ctx.sessionManager.getSessionId();
     const registry = ctx.modelRegistry;
     const thinkingBudgets = settings.getThinkingBudgets();
-    const send = sender({ stream: (requested, context, options) => registry.streamSimple(requested, context, options), stay: gate.stay, bar: gate.bar, beside: true });
+    const send = sender({ stream: (requested, context, options) => registry.streamSimple(requested, context, options), stay: gate.stay, bar: gate.bar, beside: agent });
     // An extension can replace the prompt for a run. The session keeps the one from before, and the payload tells which was sent.
     const head = getCurrentSystemMessage(said);
     const replaced: Words[] = [{ role: "system", content: forced, ...(head?.toolsAdded && { toolsAdded: head.toolsAdded }), timestamp: head?.timestamp ?? 0 }, ...said.filter(({ role }) => role !== "system")];
@@ -196,7 +204,7 @@ export function workAhead(pi: ExtensionAPI, host: Host) {
     const { sessionManager } = ctx;
     const branch: SessionEntry[] = sessionManager.getBranch();
     const now = era;
-    const gate = await openGate(pi, ctx, branch, { tokens, patient: true, turns: () => sessionManager.getBranch() });
+    const gate = await openGate(pi, ctx, branch, { tokens, patient: true, turns: () => backwards(sessionManager) });
     if (gate.refusal !== undefined || now !== era) return;
 
     const summary = event.context.contextEntries.find(({ sourceEntry, messages }) => sourceEntry.type === "compaction" && messages.length > 0)?.sourceEntry;
@@ -210,7 +218,7 @@ export function workAhead(pi: ExtensionAPI, host: Host) {
     const found = notes;
     const own: Job = {
       firstKeptEntryId: span.firstKeptEntryId, key: keyOf(span.messages, ""), threshold, of: { provider: model.provider, model: model.id }, stop: controller, gate,
-      result: host.compose({ preparation, branchEntries: branch }, ctx, gate, { live, held: [...heldOn(branch), ...found], onNote: (note) => found.push(note), signal: controller.signal }, true).then(
+      result: host.compose({ preparation, branchEntries: branch }, ctx, gate, { live, held: [...heldOn(branch), ...found], onNote: (note) => found.push(note), signal: controller.signal }, agent).then(
         (out) => {
           // One that is not wanted any more has its cost all the same.
           if (controller.signal.aborted) paid(own.of, out);
@@ -219,7 +227,9 @@ export function workAhead(pi: ExtensionAPI, host: Host) {
         },
         (error: unknown) => {
           if (job === own) job = undefined;
-          // A fault beside the agent holds no compaction back, and the count ends the tries. A stop leaves its mark.
+          // A fault beside the agent holds no compaction back, and the count ends the tries. A stop leaves its mark. A bar was
+          // no try, and it can come from work that ended long ago.
+          if (error instanceof Barred) return undefined;
           if (!controller.signal.aborted) failures++;
           if (error instanceof Stopped) {
             gate.leave(error, { cancelled: controller.signal.aborted });
@@ -257,7 +267,8 @@ export function workAhead(pi: ExtensionAPI, host: Host) {
     if (job || opening || failures >= MOST_FAILURES) return undefined;
     opening = true;
     // The agent goes on meanwhile. What fails here is tried again behind a later turn, or by the compaction itself.
-    void begin(event, ctx, settings, { tokens: usage.tokens, threshold, keepRecentTokens }).catch(() => {}).finally(() => { opening = false; });
+    const leave = agent.enter();
+    void begin(event, ctx, settings, { tokens: usage.tokens, threshold, keepRecentTokens }).catch(() => {}).finally(() => { leave(); opening = false; });
     return undefined;
   };
 
@@ -266,8 +277,24 @@ export function workAhead(pi: ExtensionAPI, host: Host) {
     payload = event.payload;
     sentAt = Date.now();
   });
-  pi.on("turn_end", (event, ctx) => onTurnEnd(event, ctx));
-  pi.on("agent_settled", (event) => { if (event.aborted) stop(); });
+  // The last event ahead of each request of the agent. pi waits for it.
+  pi.on("context", async (_event, ctx) => {
+    answered = lastAnswer(ctx);
+    await agent.shut(ctx.signal);
+  });
+  // The first event behind an answer that calls a tool. A tool can call another one, so the session is asked for the answer.
+  pi.on("tool_execution_start", (_event, ctx) => { if (lastAnswer(ctx) !== answered) agent.open(); });
+  pi.on("turn_end", (event, ctx) => {
+    try {
+      return onTurnEnd(event, ctx);
+    } finally {
+      agent.open();
+    }
+  });
+  pi.on("agent_settled", (event) => {
+    if (event.aborted) stop();
+    agent.open();
+  });
   for (const name of ["session_compact", "session_tree", "session_shutdown"] as const) pi.on(name as "session_compact", () => reset());
 
   return {
@@ -286,6 +313,8 @@ export function workAhead(pi: ExtensionAPI, host: Host) {
       const gone = new Promise<undefined>((resolve) => signal.addEventListener("abort", () => resolve(undefined), { once: true }));
       const out = signal.aborted ? undefined : await Promise.race([own.result, gone]);
       if (signal.aborted) stop();
+      // The mark of a fork can come during the wait.
+      if (ended(own)) return undefined;
       const good = out && stands(own, buildSessionProjection([...branchEntries]).entries);
       if (job === own) job = undefined;
       if (out && !good) paid(own.of, out);
