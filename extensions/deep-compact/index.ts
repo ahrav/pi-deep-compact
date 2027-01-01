@@ -118,7 +118,7 @@ export default function deepCompact(pi: ExtensionAPI): void {
       timeLimitMs: config.timeLimit * 1_000,
       earlier,
       sessionFile: ctx.sessionManager.getSessionFile() ?? "",
-      stream: sender({ stream: (requested, context, options) => registry.streamSimple(requested, context, options), next: followers(getAgentDir(), registry.getAvailable()), stay: gate.stay, bar: gate.bar, beside }),
+      stream: sender({ stream: (requested, context, options) => registry.streamSimple(requested, context, options), next: followers(getAgentDir(), registry.getAvailable()), stay: gate.stay, bar: gate.bar, route: gate.route, beside }),
       ...more,
     });
   };

@@ -9,6 +9,7 @@ import { pathToFileURL } from "node:url";
 import { type AssistantMessage, isContextOverflow, isRetryableAssistantError, type Model } from "@earendil-works/pi-ai";
 import { type compact, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { errorText, goesAgain, NAMED } from "./again.ts";
+import { requestName, type Route } from "./route.ts";
 
 export type Stream = NonNullable<Parameters<typeof compact>[7]>;
 type AnyModel = Model<any>;
@@ -30,6 +31,9 @@ export class Stopped extends Error {
 
 /** A stop from before keeps the request from being sent. It brings no new stop, so it leaves no mark. */
 export class Barred extends Stopped {}
+
+/** An extension gave back the stop of an earlier request before this one was sent. The provider that was asked stopped nothing, so the turns go on. */
+export class Unsent extends Error {}
 
 /** The answer reached the model's output limit. */
 export class TooLong extends Error {}
@@ -56,7 +60,7 @@ const TRANSPORT = /(?:NGHTTP2_)?REFUSED_STREAM|connection\W{0,2}refused|refused 
 /** Words of a limit. A provider that blocks a login for a while uses one word of a stop too, and that word alone. */
 const LIMITED = /\b429\b|rate.?limit|throttl|too many requests|temporar/i;
 /** The name of a host that was not found, and the caller of a rejected login. A name judges no request. */
-const NAMES = /\bgetaddrinfo \w+ \S+|\bUser: \S+(?= is not authorized to perform)/gi;
+export const NAMES = /\bgetaddrinfo \w+ \S+|\bUser: \S+(?= is not authorized to perform)/gi;
 /** The words that pi writes ahead of a provider's stop reason. */
 const REASON = /\b(?:provider stopped with|provider finish_reason|response incomplete|native_finish_reason|interaction ended with status):? *([\w.-]+)/gi;
 /** A stop reason that stands in an error text. */
@@ -70,8 +74,16 @@ const textOf = (answer: AssistantMessage) => answer.content.map((part) => (part.
 
 /** Whether an answer is a stop. `doubt`: the test failed where stops stay. Undefined: there is no word on it. */
 type Reads = (answer: AssistantMessage) => boolean | "doubt" | undefined;
-/** How long the file of `wider` may take to load. */
+/** How long a file of the host may take to load. */
 const LOAD_MS = 10_000;
+
+/** What an extension file of the agent directory exports. `false` where no such file stands, undefined where it does not load. */
+export async function load(agentDir: string, name: string): Promise<object | false | undefined> {
+  const file = join(agentDir, "extensions", name);
+  if (!existsSync(file)) return false;
+  const slow = new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), LOAD_MS).unref());
+  return Promise.race([import(pathToFileURL(file).href) as Promise<object>, slow]).catch(() => undefined);
+}
 
 /**
  * The stop test of `extensions/model-fallback.ts` in the agent directory, which reads more forms than STOP. Without that
@@ -79,13 +91,11 @@ const LOAD_MS = 10_000;
  * was, so each one counts as a stop where stops stay.
  */
 async function wider(agentDir: string, stays: () => boolean): Promise<Reads> {
-  const file = join(agentDir, "extensions/model-fallback.ts");
   const doubt: Reads = ({ stopReason }) => (stopReason === "error" && stays() ? "doubt" : undefined);
-  if (!existsSync(file)) return () => undefined;
-  const slow = new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), LOAD_MS).unref());
-  const loaded = await Promise.race([import(pathToFileURL(file).href) as Promise<{ stopped?: unknown }>, slow]).catch(() => undefined);
+  const loaded = await load(agentDir, "model-fallback.ts");
+  if (loaded === false) return () => undefined;
   if (!loaded) return doubt;
-  const { stopped } = loaded;
+  const { stopped } = loaded as { stopped?: unknown };
   if (typeof stopped !== "function") return () => undefined;
   return (answer) => {
     try {
@@ -247,6 +257,26 @@ export function list(agentDir: string, id: string | undefined, kind: Kind = "aga
   if (id !== undefined) appendFileSync(listOf(agentDir), `${id}\n${kind === "again" ? "" : `${id} ${kind}\n`}`);
 }
 
+/** The makers whose models stopped a summary of the session, of its source or of a fork. A version that does not know these lines passes them over. */
+export function leftMakers(agentDir: string, id: string | undefined): Set<string> {
+  const mark = `${id} left `;
+  try {
+    const lines = id === undefined ? [] : (textAt(listOf(agentDir)) ?? "").split("\n");
+    return new Set(lines.filter((line) => line.startsWith(mark)).map((line) => line.slice(mark.length)));
+  } catch {
+    return new Set();
+  }
+}
+
+export function leaveMaker(agentDir: string, id: string | undefined, maker: string): void {
+  if (id === undefined || leftMakers(agentDir, id).has(maker)) return;
+  try {
+    appendFileSync(listOf(agentDir), `${id} left ${maker}\n`);
+  } catch {
+    return;
+  }
+}
+
 /**
  * The models that follow the first, most preferred first: the words `provider/model` of FILTER_RECOVERY_ORDER, else the
  * ids in `extensions/model-ladder.json` of the agent directory. An id alone means the first available model of that id.
@@ -306,6 +336,8 @@ export interface SenderOptions {
   stay?: boolean | (() => boolean);
   /** Asked at the same moments. It throws where the session may send no summary. */
   bar?: () => void;
+  /** The way to another provider behind a stop. It goes ahead of `stay`: where the host's extension takes a stop, the request goes on. */
+  route?: Route | undefined;
   baseDelayMs?: number;
   /**
    * The agent sends requests of its own meanwhile. AWS_MAX_ATTEMPTS counts for the whole process, so the variable stays as it
@@ -324,6 +356,8 @@ const AWS_API = "bedrock-converse-stream";
  * - A stop: with `stay` it ends all sending, and so does each stop of another kind than `again`. Else the request goes out
  *   up to three more times on the same model, then to the next model that has room for it.
  *   Where a model stopped it at each send and no other model answered, it is closed.
+ * - A stop that `route` takes: the same request goes once to each next provider, until one answers.
+ * - A model of a provider that stopped text of this session gets nothing.
  * - An ordinary fault, such as a limit or a cut connection: up to three more times with a growing wait, then the next model.
  * - An answer that ends on its length: `TooLong`, so that the caller asks for less.
  * - A request that exceeds the context window: the next model with room for it, then `TooLarge`, so that the caller sends less.
@@ -331,7 +365,7 @@ const AWS_API = "bedrock-converse-stream";
  *
  * Behind an abort the answer is what the model had written by then.
  */
-export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_000, beside = false }: SenderOptions): Stream {
+export function sender({ stream, next = [], stay = false, bar, route, baseDelayMs = 2_000, beside = false }: SenderOptions): Stream {
   let test: Promise<Reads> | undefined;
   const stays = () => (typeof stay === "function" ? stay() : stay);
   const stoppedBy = (answer: AssistantMessage, kind: Kind) => new Stopped(`the provider stopped the summary (${errorText(answer) ?? answer.rawStopReason ?? "the model declined"})`, kind);
@@ -346,7 +380,8 @@ export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_0
     const signal = options?.signal ?? new AbortController().signal;
     const size = context.messages.reduce((sum, { content }) => sum + (typeof content === "string" ? content.length : content.reduce((n, part) => n + ("text" in part ? part.text.length : 0), 0)), 0);
     const roomy = next.filter((model) => (model.id !== first.id || model.provider !== first.provider) && (!model.contextWindow || size <= model.contextWindow * 1.2));
-    let failure = new Error("no request was sent");
+    // This one stands where each model is of a provider that the session has left.
+    let failure: Error = new Barred("each provider that could write the summary stopped text of this session, so nothing was sent. Go on in a new session.");
     let large: TooLarge | undefined;
     /** The stop of a model that had all its sends. */
     let spent: AssistantMessage | undefined;
@@ -358,6 +393,8 @@ export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_0
     // here nor behind a virtual model, whose own model pi puts in later.
     // The payload is the last thing ahead of the send, so the rules are read there again. A provider can turn a throw into an answer.
     let denied: unknown;
+    /** The model that a payload was made for, behind a virtual one too. */
+    let made: AnyModel | undefined;
     const guarded = { ...options, onProviderStreamEvent: (event: unknown, model: AnyModel) => {
       refused ||= refuses(event);
       return options?.onProviderStreamEvent?.(event as never, model as never);
@@ -370,17 +407,34 @@ export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_0
         denied = error;
         throw error;
       }
+      made = model;
       if (typeof sent !== "object" || sent === null || !("fallbacks" in sent) || !stays()) return sent;
       const { fallbacks: _, ...rest } = sent;
       return rest;
     } };
-    for (const place of [first, ...roomy]) {
+    const keyOf = ({ provider, id }: AnyModel) => `${provider}/${id}`;
+    const tried = new Set<string>();
+    let queue = [first, ...roomy];
+    let passed = false;
+    /** Puts the model that the session went to ahead of the others. One that had its sends for this request gets no more of them. */
+    const turn = async () => {
+      const target = await Promise.race([route?.target(), gone]);
+      if (target && !tried.has(keyOf(target))) queue = [target, ...queue.filter((model) => keyOf(model) !== keyOf(target))];
+    };
+    for (let place = queue.shift(); place; place = queue.shift()) {
       let stops = 0;
       for (let sent = 1; sent <= SENDS; sent++) {
+        // Another request of this summary can have been stopped there meanwhile.
+        if (route?.left(place)) {
+          await turn();
+          if (route.left(place)) break;
+        }
+        tried.add(keyOf(place));
         hold(reads);
         signal.throwIfAborted();
         const model = stays() && place.compat ? { ...place, compat: { ...place.compat, allowedFallbackModels: [] } } : place;
         refused = false;
+        made = undefined;
         let running!: ReturnType<Stream>;
         const late = new Promise<never>((_, reject) => signal.addEventListener("abort", () => setTimeout(() => reject(new Error("the request did not end")), GRACE_MS).unref(), { once: true }));
         // A stream function that throws at once leaves nobody who waits for this one.
@@ -404,7 +458,16 @@ export function sender({ stream, next = [], stay = false, bar, baseDelayMs = 2_0
         const answer = ended.stopReason === "aborted" && own.signal.aborted && !signal.aborted ? { ...ended, stopReason: "error" as const } : ended;
         const text = textOf(answer);
         const stop = stopOf(answer, text, reads, refused);
-        if (!stop && !signal.aborted && answer.stopReason === "stop" && text) return running;
+        if (!stop && !signal.aborted && answer.stopReason === "stop" && text) {
+          if (passed) route?.finished(place, requestName(context.messages));
+          return running;
+        }
+        const passing = refused ? undefined : route?.pass({ answer, sent: made, asked: place, request: requestName(context.messages), stop: stop !== undefined });
+        if (await (signal.aborted ? passing : Promise.race([passing, gone]))) {
+          passed = true;
+          await turn();
+          break;
+        }
         // A stop can come beside an abort, and it counts there too.
         ends.push({ answer, text, refused, stop });
         hold(reads);
