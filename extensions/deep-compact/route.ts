@@ -7,7 +7,7 @@
 import { createHash } from "node:crypto";
 import type { AssistantMessage, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { leaveMaker, leftMakers, load, NAMES, Stopped } from "./stops.ts";
+import { leaveMaker, leftMakers, load, NAMES, Stopped, Unsent } from "./stops.ts";
 
 type AnyModel = Model<any>;
 type Session = Pick<ExtensionContext, "cwd" | "sessionManager">;
@@ -35,6 +35,7 @@ export interface Ended {
   sent: AnyModel | undefined;
   asked: AnyModel;
   request: string;
+  stop: boolean;
 }
 
 export interface Route {
@@ -53,9 +54,10 @@ export interface Route {
 export const requestName = (messages: readonly { role: string; content?: unknown }[]): string =>
   createHash("sha256").update(JSON.stringify(messages.map(({ role, content }) => [role, content]))).digest("hex").slice(0, 16);
 
+const CLEAR = /^(?:false|no|none|safe|low|negligible|[\d.]*)$/i;
 /** `wordsIn` treats field names along the path to a `true` value as provider words, so `{ violence: { filtered: true } }` contributes `violence`. */
 const wordsIn = (value: unknown, path = ""): string[] => {
-  if (typeof value === "string") return [value];
+  if (typeof value === "string") return CLEAR.test(value.trim()) ? [value] : [value, path];
   if (value === true) return [path];
   return typeof value === "object" && value !== null ? Object.entries(value).flatMap(([key, held]) => (key === "requestId" ? [] : wordsIn(held, `${path} ${key}`))) : [];
 };
@@ -77,7 +79,7 @@ export function routeOf(pi: ExtensionAPI, ctx: ExtensionContext, recovery: Recov
     const maker = recovery.makerOf(id);
     return gone.has(maker) || recovery.stoppedBy(sessionManager.getEntries()).has(maker);
   };
-  const tell = (ask: { end?: AssistantMessage; request: string; finished?: string; moved?: Promise<boolean> }) => {
+  const tell = (ask: { end?: Partial<AssistantMessage>; request: string; finished?: string; unsummed?: string; moved?: Promise<boolean> }) => {
     const data = Object.assign(ask, { ctx });
     pi.events.emit("filter-recovery:summary", data);
     return data.moved;
@@ -96,15 +98,21 @@ export function routeOf(pi: ExtensionAPI, ctx: ExtensionContext, recovery: Recov
       await moving;
       return to;
     },
-    pass: async ({ answer, sent, asked, request }) => {
+    pass: async ({ answer, sent, asked, request, stop }) => {
       const closed = (why: string) => new Stopped(`${why} (${typeof answer.errorMessage === "string" ? answer.errorMessage : (answer.rawStopReason ?? "no text")})`, "closed");
       if (namesHarm(answer)) throw closed("the provider named another harm");
-      if (recovery.reasonOf(answer) === undefined) return false;
+      const named = recovery.reasonOf(answer) !== undefined;
+      if (!named && (!stop || sent)) return false;
       const maker = recovery.makerOf((sent ?? asked).id);
       const ids = idsIn(answer);
       // The router ends the request when a provider wrapper returns a stored stop before dispatch.
       const stored = !sent || ids.some((id) => known.has(id)) || (recovery.makerOf(answer.model) !== maker && left({ ...sent, id: answer.model }));
-      if (stored) throw closed("an earlier stop came back without a send");
+      if (stored) {
+        if (gone.size + recovery.stoppedBy(sessionManager.getEntries()).size === 0) throw closed("an earlier stop came back without a send");
+        const at = ctx.model?.id ?? asked.id;
+        tell({ end: {}, request, unsummed: at });
+        throw new Unsent(`the context was not summarised. An extension gave back the end of an earlier request, and nothing was sent. The session goes on at ${at} with all its messages`);
+      }
       for (const id of ids) known.add(id);
       const added = [maker, recovery.makerOf(asked.id)].filter((name) => !gone.has(name));
       for (const name of added) gone.add(name);

@@ -35,11 +35,11 @@ const replace = (text) => writeFileSync(join(agentDir, "extensions/content-filte
 
 /** `answers(model, n, prompt)` gives the end of a request. An end with `unsent` comes back before the payload is built. */
 async function setup(answers, { listens = true, entries = [], model = "a-1", available = ids, origin = randomUUID(), setModel } = {}) {
-  const handlers = {}, asks = {}, requests = [], stops = [];
+  const handlers = {}, asks = {}, requests = [], stops = [], unsummed = [];
   const branch = [{ type: "session_info", id: origin }, ...entries];
   const pi = {
     on: (name, handler) => { handlers[name] = handler; },
-    events: { on: (name, handler) => { asks[name] = handler; }, emit: (name, ask) => { if (name === "filter-recovery:summary" && ask.end) stops.push(ask.end.model); asks[name]?.(ask); } },
+    events: { on: (name, handler) => { asks[name] = handler; }, emit: (name, ask) => { if (name === "filter-recovery:summary" && ask.unsummed) unsummed.push(ask.unsummed); else if (name === "filter-recovery:summary" && ask.end) stops.push(ask.end.model); asks[name]?.(ask); } },
     appendEntry: (customType, data) => branch.push({ type: "custom", id: `x${branch.length}`, customType, data }),
     setModel: setModel ?? (async (next) => { await new Promise((go) => setTimeout(go, 10)); ctx.model = next; return true; }),
   };
@@ -60,14 +60,14 @@ async function setup(answers, { listens = true, entries = [], model = "a-1", ava
   };
   deepCompact(pi);
   if (listens) (await import(HOST)).default(pi);
-  const run = async ({ messages = [user("the same words")], signal = new AbortController().signal } = {}) => {
-    const out = await handlers.session_before_compact({ preparation: preparation(messages), branchEntries: [...branch], signal, reason: "manual", willRetry: false }, ctx);
+  const run = async ({ messages = [user("the same words")], signal = new AbortController().signal, reason = "manual" } = {}) => {
+    const out = await handlers.session_before_compact({ preparation: preparation(messages), branchEntries: [...branch], signal, reason, willRetry: false }, ctx);
     let error;
     try { void out.compaction?.summary; } catch (caught) { error = caught.message; }
     return { ...out, error };
   };
   const data = (name) => branch.filter(({ customType }) => customType === name).map(({ data: held }) => held);
-  return { ctx, pi, branch, requests, stops, run, data, stream, sent: () => requests.map(({ id }) => id).join(" ") };
+  return { ctx, pi, branch, requests, stops, unsummed, run, data, stream, sent: () => requests.map(({ id }) => id).join(" ") };
 }
 const at = (maker, end) => (id) => (id.startsWith(maker) ? end : undefined);
 
@@ -115,7 +115,7 @@ test("a stop that names another harm in any field closes the request at its firs
   const ends = {
     "the text": { ...filtered, errorMessage: `Provider stopped with: content_filtered. ${"and so on ".repeat(900)}weapons` }, "a word that the host lacks": { ...filtered, errorMessage: "content_filter [code biosecurity]" },
     "the reason": { ...filtered, rawStopReason: "violence" }, "a field": details({ category: "violence" }), "a list below a field": details({ why: [{ name: "self-harm" }] }),
-    "the name of a field": details({ violence: { filtered: true } }), "a server fault": { stopReason: "error", errorMessage: "ServiceUnavailableException: Service unavailable [code weapon]" }, "the error beside the text": { ...filtered, diagnostics: [{ type: "x", timestamp: 1, error: { message: "weapons" } }] },
+    "the name of a field": details({ violence: { filtered: true } }), "the level of a field": details({ violence: { filtered: "no", severity: "high" } }), "a server fault": { stopReason: "error", errorMessage: "ServiceUnavailableException: Service unavailable [code weapon]" }, "the error beside the text": { ...filtered, diagnostics: [{ type: "x", timestamp: 1, error: { message: "weapons" } }] },
   };
   for (const settings of [{}, { resendStopped: true }]) for (const [where, end] of Object.entries(ends)) {
     config(settings);
@@ -126,7 +126,7 @@ test("a stop that names another harm in any field closes the request at its firs
     assert.equal(s.ctx.model.id, "a-1", where);
     assert.equal(s.data("compaction-cap")[0].stop, true, where);
   }
-  for (const end of [details({ violence: { filtered: false }, requestId: "weapon-1" }), { stopReason: "error", errorMessage: "getaddrinfo ENOTFOUND weapon.example" }, { stopReason: "error", errorMessage: "biography.txt: bad request" }]) {
+  for (const end of [details({ violence: { filtered: false, severity: "safe", score: 0.01 }, requestId: "weapon-1" }), { stopReason: "error", errorMessage: "getaddrinfo ENOTFOUND weapon.example" }, { stopReason: "error", errorMessage: "biography.txt: bad request" }]) {
     const passes = await setup((id, n) => (n === 0 ? end : undefined));
     assert.equal((await passes.run()).compaction.summary, SUMMARY, JSON.stringify(end));
   }
@@ -160,16 +160,39 @@ test("without the host's file, with an older one, and with nobody who answers, a
   }
 });
 
-test("a stored stop that comes back without a send ends the request, and the host hears of it once at most", async () => {
+test("a stored stop that comes back without a send leaves the context whole, and the turns go on at the new provider", async () => {
   const requestId = (id) => ({ diagnostics: [{ type: "x", timestamp: 1, details: { requestId: id } }] });
   const first = { ...filtered, ...requestId("one"), model: "a-1" };
   const later = { "no payload": { ...first, model: "b-1", ...requestId("two"), unsent: true }, "a known id": { ...first, model: "b-1" }, "another model": { ...first, ...requestId("two") } };
   for (const [form, end] of Object.entries(later)) {
     const s = await setup((id) => (id === "a-1" ? first : end));
-    assert.match((await s.run()).error, /without a send/, form);
+    assert.match((await s.run()).error, /the context was not summarised.*The session goes on at b-1/, form);
     assert.ok(s.requests.length <= 2, form);
     assert.deepEqual(s.stops, ["a-1"], form);
+    assert.deepEqual(s.unsummed, ["b-1"], form);
+    assert.equal(s.ctx.model.id, "b-1", form);
+    assert.deepEqual(s.data("compaction-cap").map(({ stop, unsummed }) => [stop, unsummed]), [[false, true]], form);
+    const { length } = s.requests;
+    assert.match((await s.run({ reason: "threshold" })).error, /next try comes at/, form);
+    assert.equal(s.requests.length, length, form);
   }
+});
+
+test("a stop without a send closes the session where no provider has stopped anything on record, and a sent one always does", async () => {
+  const told = { stopReason: "error", errorMessage: "The summaries of this session stay stopped. [Stopped by the provider for the request's content]" };
+  const left = [{ type: "custom", customType: "host:left", data: { model: "a-1" } }];
+  const resumed = await setup(() => ({ ...told, unsent: true }), { entries: left, model: "b-1" });
+  assert.match((await resumed.run()).error, /not summarised/);
+  assert.equal(resumed.data("compaction-cap")[0].stop, false);
+  for (const [form, end, more] of [["no record", { ...told, unsent: true }, {}], ["no record, the words of a filter", { ...filtered, unsent: true }, {}], ["sent", told, { entries: left, model: "b-1" }]]) {
+    const s = await setup(() => end, more);
+    assert.ok((await s.run()).error, form);
+    assert.deepEqual(s.data("compaction-cap").map(({ stop }) => stop), [true], form);
+    assert.deepEqual([...s.stops, ...s.unsummed], [], form);
+  }
+  const harm = await setup(() => ({ ...filtered, errorMessage: "content_filter, weapons", unsent: true }), { entries: left, model: "b-1" });
+  assert.match((await harm.run()).error, /another harm/);
+  assert.equal(harm.data("compaction-cap")[0].stop, true);
 });
 
 test("a host that reports a move and stays at the same provider ends the request", async () => {

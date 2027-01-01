@@ -72,7 +72,9 @@ that this extension asks for, a summary that a content filter or a cyber policy 
 - A provider that stopped text of the session gets no later summary of it, in a fork too. Ordinary faults go to the models of the
   other providers.
 - A stop that names any other harm closes the session, in whatever field of the error the name stands.
-- An old stop that comes back without a send ends the request.
+- Another extension can keep a stop and give it back in the place of every later summary. Nothing is sent then. The session goes on at
+  the next provider with all its messages, and the error says that the context was not summarised. The next try comes at a tenth
+  more context. At the end of the window each prompt ends with pi's error, so hand the work over to a new session before that.
 - If no provider is left, the session is closed, and the error says so.
 
 Where your extension takes a stop, `resendStopped`, `PI_STOPS_STAY` and `stops-stay-dirs.txt` do not apply to that stop. Without the file, with

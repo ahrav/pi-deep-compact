@@ -32,6 +32,9 @@ export class Stopped extends Error {
 /** A stop from before keeps the request from being sent. It brings no new stop, so it leaves no mark. */
 export class Barred extends Stopped {}
 
+/** An extension gave back the stop of an earlier request before this one was sent. The provider that was asked stopped nothing, so the turns go on. */
+export class Unsent extends Error {}
+
 /** The answer reached the model's output limit. */
 export class TooLong extends Error {}
 
@@ -459,7 +462,7 @@ export function sender({ stream, next = [], stay = false, bar, route, baseDelayM
           if (passed) route?.finished(place, requestName(context.messages));
           return running;
         }
-        const passing = refused ? undefined : route?.pass({ answer, sent: made, asked: place, request: requestName(context.messages) });
+        const passing = refused ? undefined : route?.pass({ answer, sent: made, asked: place, request: requestName(context.messages), stop: stop !== undefined });
         if (await (signal.aborted ? passing : Promise.race([passing, gone]))) {
           passed = true;
           await turn();

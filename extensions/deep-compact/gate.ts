@@ -7,11 +7,11 @@ import { type ExtensionAPI, type ExtensionContext, getAgentDir, type SessionEntr
 import { resends } from "./config.ts";
 import { type Route, recoveryOf, routeOf } from "./route.ts";
 import type { Note } from "./spans.ts";
-import { Barred, isListed, type Kind, list, Stopped, stopsStay, turnStopped } from "./stops.ts";
+import { Barred, isListed, type Kind, list, Stopped, stopsStay, turnStopped, Unsent } from "./stops.ts";
 
 /** The entry that a failure leaves in the session. An older bounded writer of summaries left the same one. */
 const ENTRY = "compaction-cap";
-type Failure = { stop: boolean; kind?: Kind; tokens: number; notes?: readonly Note[] };
+type Failure = { stop: boolean; kind?: Kind; unsummed?: true; tokens: number; notes?: readonly Note[] };
 
 const BARRED = "the provider stopped a summary of this session, and it is not sent again. Go on in a new session.";
 const TURN = "the provider stopped a turn that no answer follows, and a summary would send its text again. Go back to before that turn with /tree and take no summary there, or go on in a new session.";
@@ -88,7 +88,7 @@ export async function openGate(pi: ExtensionAPI, ctx: ExtensionContext, branch: 
         // The entry below holds the stop for this session.
       }
       try {
-        pi.appendEntry(ENTRY, { stop, ...(stop && { kind: error.kind }), tokens, ...(notes.length > 0 && { notes }) } satisfies Failure);
+        pi.appendEntry(ENTRY, { stop, ...(stop && { kind: error.kind }), ...(error instanceof Unsent && { unsummed: true as const }), tokens, ...(notes.length > 0 && { notes }) } satisfies Failure);
       } catch {
         // The end of the compaction stands where the session takes no entry.
       }

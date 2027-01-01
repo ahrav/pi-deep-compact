@@ -35,7 +35,9 @@ pi.events.on("filter-recovery:summary", (ask) => {
 });
 ```
 
-`ask.request` is a digest of the request's words. The event comes once for each request that a provider stopped. A regular
+`ask.request` is a digest of the request's words. The event comes once for each request that a provider stopped. It also comes with
+`ask.unsummed`, the id of the session's model, and an empty `ask.end`, where an old stop came back without a send and the session goes on
+without a summary. A regular
 expression under `globalThis[Symbol.for("filter-recovery.harm")]` names other harms. This extension reads it against every field of an
 error.
 
