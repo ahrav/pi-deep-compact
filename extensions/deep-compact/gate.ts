@@ -5,6 +5,7 @@
 import { join } from "node:path";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { resends } from "./config.ts";
+import { type Route, recoveryOf, routeOf } from "./route.ts";
 import type { Note } from "./spans.ts";
 import { Barred, isListed, type Kind, list, Stopped, stopsStay, turnStopped } from "./stops.ts";
 
@@ -31,6 +32,8 @@ export interface Gate {
   stay: () => boolean;
   /** Throws where the session may send nothing any more. The word, or the mark of a fork, can come during a compaction. */
   bar: () => void;
+  /** The way of a stopped summary to another provider, where the host's extension keeps one. */
+  route?: Route | undefined;
   /** Leaves the mark of a failure. A cancel leaves none, except for a stop that must stay. */
   leave: (error: unknown, more: { cancelled: boolean; notes?: readonly Note[] }) => void;
 }
@@ -50,11 +53,15 @@ export async function openGate(pi: ExtensionAPI, ctx: ExtensionContext, branch: 
     const closed = !stay();
     return marks(session.sessionManager.getEntries()).some((mark) => mark.stop && (mark.kind === "closed" || !closed)) || isListed(agentDir, origin, closed);
   };
+  const recovery = await recoveryOf(agentDir);
+  // A stopped turn that is on its way to another provider holds no summary up. `route` keeps the summary from the one that stopped it.
+  const onItsWay = recovery?.stopsStay?.(session) === false;
+  const judged = onItsWay ? branch.filter((entry) => entry.type !== "message" || recovery.reasonOf(entry.message) === undefined) : branch;
   let turn: Kind | undefined;
   const turnBars = () => turn === "closed" || (turn !== undefined && stay());
   const refusal = async (): Promise<string | undefined> => {
     if (barred()) return BARRED;
-    turn = await turnStopped(branch, stay);
+    turn = await turnStopped(judged, stay);
     if (turnBars()) return TURN;
     const last = marks(sinceCompaction(branch)).at(-1);
     // A move in the tree leads back to the same conversation past the mark, and its size tells it there.
@@ -67,6 +74,7 @@ export async function openGate(pi: ExtensionAPI, ctx: ExtensionContext, branch: 
   return {
     ...(refused !== undefined && { refusal: refused }),
     stay,
+    route: recovery && routeOf(pi, ctx, recovery, { agentDir, origin }),
     bar: () => {
       if (barred()) throw new Barred(BARRED);
       if (turnBars()) throw new Barred(TURN);

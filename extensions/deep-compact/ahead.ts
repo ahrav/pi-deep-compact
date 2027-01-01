@@ -142,7 +142,7 @@ export function workAhead(pi: ExtensionAPI, host: Host) {
     const sessionId = ctx.sessionManager.getSessionId();
     const registry = ctx.modelRegistry;
     const thinkingBudgets = settings.getThinkingBudgets();
-    const send = sender({ stream: (requested, context, options) => registry.streamSimple(requested, context, options), stay: gate.stay, bar: gate.bar, beside: true });
+    const send = sender({ stream: (requested, context, options) => registry.streamSimple(requested, context, options), stay: gate.stay, bar: gate.bar, route: gate.route, beside: true });
     // An extension can replace the prompt for a run. The session keeps the one from before, and the payload tells which was sent.
     const head = getCurrentSystemMessage(said);
     const replaced: Words[] = [{ role: "system", content: forced, ...(head?.toolsAdded && { toolsAdded: head.toolsAdded }), timestamp: head?.timestamp ?? 0 }, ...said.filter(({ role }) => role !== "system")];

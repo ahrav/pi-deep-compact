@@ -7,7 +7,7 @@ and the next try asks only for the missing ones. Pi tries again when the context
 |---|---|
 | Rate limit, lost connection, or another ordinary fault | Sends the request up to three more times, then tries the next model |
 | A segment is too long for the model | Tries the next model with room. If there is none, sends the segment once more at half its size |
-| A provider stops the request because of its content | Sends it once. See [provider stops](#provider-stops) |
+| A provider stops the request because of its content | Sends it once to that provider. See [provider stops](#provider-stops) and [another provider](#another-provider) |
 | You cancel | Writes no summary |
 | Pi gets two compact commands in the same instant | The one that reaches this extension first writes. The other one ends with an error and sends nothing, with the limits under [two at once](#two-compactions-at-once) |
 
@@ -58,7 +58,26 @@ the entry `deep-compact-refused` in the session, so that such a turn counts as s
 or from a time when the extension was not loaded, has no such entry.
 
 `~/.pi/agent/deep-compact-stops.txt` lists the stopped sessions by the id of their first entry. A second line has the id with
-`closed` for a certain stop that never goes out again, or with `doubt` for one that is not certain.
+`closed` for a certain stop that never goes out again, or with `doubt` for one that is not certain. A line with `left` names a
+provider that stopped a summary which [another provider](#another-provider) may still write.
+
+### Another provider
+
+An extension of yours can take a session to another provider behind a stop. With
+`~/.pi/agent/extensions/content-filter-recovery.ts` in place, and [the exports and the event](other-extensions.md#another-provider-behind-a-stop)
+that this extension asks for, a summary that a content filter or a cyber policy stopped goes on:
+
+- The same request goes to the provider that your extension names next, with the same words. Each provider gets it once. Requests
+  for other segments that were answered are kept.
+- A provider that stopped text of the session gets no later summary of it, in a fork too. Ordinary faults go to the models of the
+  other providers.
+- A stop that names any other harm closes the session, in whatever field of the error the name stands.
+- An old stop that comes back without a send ends the request.
+- If no provider is left, the session is closed, and the error says so.
+
+Where your extension takes a stop, `resendStopped`, `PI_STOPS_STAY` and `stops-stay-dirs.txt` do not apply to that stop. Without the file, with
+a version that lacks an export, and where nobody answers the event, a stop follows the rules above. Read the terms of each
+provider first.
 
 ### Allow repeated sends
 

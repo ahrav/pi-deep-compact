@@ -9,7 +9,7 @@ Put these in `~/.pi/agent/deep-compact.json`. Every field is optional.
 | `maxChars` | `150000` | Characters of the whole summary, file lists included. At least 4000 |
 | `timeLimit` | `240` | Seconds that one compaction may take. At least 20 |
 | `ahead` | `false` | Write the summary [while the agent works](#writing-ahead). Run `/reload` after a change |
-| `resendStopped` | `false` | Send a request again that only a content filter or a cyber policy stopped. See [failures](failures.md#provider-stops) |
+| `resendStopped` | `false` | Send a request again to the same provider that only a content filter or a cyber policy stopped. See [failures](failures.md#provider-stops) |
 
 Pi's own `compaction.reserveTokens` and `compaction.keepRecentTokens` still decide when to compact and which messages stay. Text
 after `/compact` goes to every request.
